@@ -36,6 +36,10 @@ Target board: classic ESP32 (not S2/S3/C3). Pins are constants at the top of the
 - The `.ino` must sit in a folder with the same name (as in this repo).
 - Last verified compile: 62% flash, 15% RAM.
 
+## Simulate it (Wokwi)
+
+No board yet? The `wokwi/` folder runs the firmware in the Wokwi simulator with the OLED on the real pins. See [wokwi/README.md](wokwi/README.md) for the steps and for what the simulator cannot do (touch sensor, microphone, speaker, and most Wi-Fi/UDP paths).
+
 ## Tests
 
 `firmware/EGO_One_Alpha_v0_9_0/test_firmware_regression.py` checks the firmware source for known regressions (I2S port split, touch/mic guards, and others). It does not run on the device.
