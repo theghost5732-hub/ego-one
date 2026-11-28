@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "author": "Mohamed Rabia",
+  "editor": "wokwi",
+  "parts": [
+    { "type": "board-esp32-devkit-c-v4", "id": "esp", "top": 0, "left": 0, "attrs": {} },
+    { "type": "board-ssd1306", "id": "oled", "top": -140, "left": 130, "attrs": { "i2cAddress": "0x3c" } },
+    { "type": "wokwi-pushbutton", "id": "touch", "top": 120, "left": 260, "attrs": { "color": "green" } },
+    { "type": "wokwi-resistor", "id": "pulldown", "top": 200, "left": 260, "attrs": { "value": "10000" } }
+  ],
+  "connections": [
+    [ "esp:TX", "$serialMonitor:RX", "", [] ],
+    [ "esp:RX", "$serialMonitor:TX", "", [] ],
+    [ "oled:GND", "esp:GND.2", "black", [ "v-20", "h-100" ] ],
+    [ "oled:VCC", "esp:3V3", "red", [ "v-30", "h-160" ] ],
+    [ "oled:SDA", "esp:21", "green", [ "v-10", "h-60" ] ],
+    [ "oled:SCL", "esp:22", "blue", [ "v-10", "h-50" ] ],
+    [ "touch:1.l", "esp:3V3", "red", [] ],
+    [ "touch:2.l", "esp:4", "orange", [] ],
+    [ "pulldown:1", "esp:4", "orange", [] ],
+    [ "pulldown:2", "esp:GND.1", "black", [] ]
+  ],
+  "dependencies": {}
+}
