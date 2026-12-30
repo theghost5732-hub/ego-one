@@ -125,3 +125,78 @@ The ports are original code, MIT like the rest of the repository. `ego-router`
 links crates.io crates (MIT/Apache-2.0 dual licensed: `serde`, `serde_json`,
 `tiny_http`, `ureq`), which is compatible with this repository's MIT licence.
 No source was copied from GPL/AGPL projects.
+
+# v1.0.0 engine: the second-generation ports
+
+The ports above track firmware v0.9.0. The firmware has since gained a real engine,
+`src/ego_faces.cpp` v1.0.0: 4x4 supersampled coverage with ordered 4x4 Bayer
+dithering, springs instead of lerps, real eyelids with slant, a pupil that moves and
+dilates, brows with height and tilt, saccades, breathing and squash/stretch. Those
+ports were re-done against it.
+
+| v1.0.0 port | Where |
+|---|---|
+| Rust | `rust/ego-faces` (`engine.rs`, `raster.rs`, `presets.rs`, CLI) |
+| C | `c/include/ego_faces_v2.h`, `c/src/ego_faces_v2.c`, `c/tests/harness_v2.c` |
+| MicroPython | `micropython/ego_face2.py`, `micropython/tools/parity2.py` |
+
+## How parity is proved
+
+The C++ engine is compiled on the host and renders the same scene as each port:
+
+- **50 presets**: seed 1, expression set, 180 update steps of 33 ms, then one render.
+- **240 animation frames**: seed 7, a fixed script (blink, double blink, gaze,
+  speaking, thinking, wink, back to idle), one frame per 33 ms.
+
+Each frame is an XBM 128x64 page-major buffer of 1024 bytes, exactly what
+`u8g2.drawXBMP()` consumes. Comparison is byte-for-byte, reported as an FNV-1a hash
+and as a count of differing pixels out of 8192.
+
+### Results
+
+| Port | Presets identical | Animation frames identical | Differing pixels |
+|---|---|---|---|
+| Rust (`ego-faces`) | 50 / 50 | 240 / 240 | 0 |
+| C (`ego_faces_v2`) | 50 / 50 | 240 / 240 | 0 |
+| MicroPython (`ego_face2`) | 50 / 50 | 240 / 240 | 0 |
+
+The C and Rust ports also reproduce every float parameter `snapshot()` exposes, to
+four decimals, for all 50 presets.
+
+Two things worth stating plainly:
+
+- **49 unique preset frames, not 50.** `wink_left` and `wink_right` settle to the
+  same face: a wink is a 900 ms gesture and the harness hashes the frame after ~6 s.
+  That is the C++ engine's own behaviour, reproduced by the ports.
+- **MicroPython matched on CPython**, whose floats are 64-bit, although the C++ uses
+  32-bit floats. The values are small and the dither thresholds have enough margin
+  that the extra precision never flipped a pixel across these 290 frames. MicroPython
+  on the ESP32 uses single-precision floats like the C++, so the ESP32 path is the
+  closer one and the CPython result is the stricter test. A frame sitting exactly on
+  a threshold could still differ, which is why the measurement is a pixel count and
+  not a permanent claim of bit-exactness.
+
+## Speed, honestly
+
+The MicroPython port is a tuning tool, not a 30 FPS renderer. On CPython it draws a
+frame in about 20 ms; on an ESP32 the same pure-Python rasterizer is far slower than
+the C++ engine, so expect a few frames per second. Its value is that behaviour can be
+changed from the REPL with no compile step. Where frame rate matters on the device,
+the C core (`c/src/ego_faces_v2.c`) is the one to compile into the firmware.
+
+## Reproduce
+
+```sh
+# C++ reference frames
+g++ -std=c++17 -O2 -I. -o dump dump.cpp ego_faces.cpp -lm && ./dump /tmp/cpp_frames
+
+# Rust
+cd rust && cargo test -p ego-faces
+cd rust && ./target/debug/ego-faces compare /tmp/cpp_presets.txt
+
+# C
+cd c && make v2 && ./build/harness_v2 presets | diff - /tmp/cpp_presets.txt && echo identical
+
+# MicroPython
+cd micropython && python3 tools/parity2.py --frames /tmp/cpp_frames
+```

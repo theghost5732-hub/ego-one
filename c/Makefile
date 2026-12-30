@@ -27,6 +27,14 @@ $(BUILD)/test_face: tests/test_face.c $(CORE) | $(BUILD)
 $(BUILD)/test_proto: tests/test_proto.c $(CORE) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ tests/test_proto.c $(CORE) $(LDLIBS)
 
+$(BUILD)/ego_faces_v2.o: src/ego_faces_v2.c include/ego_faces_v2.h include/ego_faces_v2_presets.h | $(BUILD)
+	$(CC) $(CFLAGS) -c -o $@ src/ego_faces_v2.c
+
+$(BUILD)/harness_v2: tests/harness_v2.c $(BUILD)/ego_faces_v2.o | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ tests/harness_v2.c $(BUILD)/ego_faces_v2.o $(LDLIBS)
+
+v2: $(BUILD)/harness_v2
+
 test: $(TESTS)
 	@$(BUILD)/test_face
 	@$(BUILD)/test_proto
