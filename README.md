@@ -39,6 +39,13 @@ Not implemented yet: external I2S amplifier backend, camera, motors, Spotify, de
 
 `MQTT [ON|OFF]` and the status JSON expose a TLS-only broker link: `WiFiClientSecure` with the root CA from `secrets.h`, CONNECT/SUBSCRIBE/PUBLISH/PINGREQ implemented in `ego_mqtt.cpp` (QoS 0, strict decoding, bounded buffers), exponential backoff on every failure, status published every 30 s and on connect. Commands arriving on `ego/<id>/cmd` must still carry `AUTH <token> `, because a broker identity is not the device's pairing. Copy `secrets.h.example` to `secrets.h` (git-ignored) to enable it; without that file the firmware builds and MQTT stays off.
 
+## WebSocket over TLS, mDNS, heartbeat, provisioning (v1.4.0)
+
+- `WS [ON|OFF]`: RFC 6455 text frames over `WiFiClientSecure`, handshake `Sec-WebSocket-Accept` verified, masked client frames, fragmented and oversized frames refused, exponential backoff, `AUTH <token> ` required on every command frame. Codec and handshake math in `ego_ws.cpp`, tested natively (SHA-1 vectors, the RFC 6455 accept example, frame round trips, 200k fuzz inputs).
+- `MDNS`: advertises `ego-one.local` and an `_ego._tcp` service with firmware version and device id, started on every successful Wi-Fi connect.
+- Heartbeat in the `STATUS` JSON: `rssi`, `host_last_seen_s`, `commands_ok`, `commands_rejected`, `mqtt`, `ws`, `mdns`, `ota`, `ota_pending`.
+- `PROVISION START|STOP|STATUS`: opens an open AP named `EGO-One-XXXX` with a five-minute window and a single form; nothing is stored unless the pairing token matches, and the password is never logged. On success it writes NVS and restarts into station mode.
+
 ## Hardware
 
 | Part | Pin (ESP32) |

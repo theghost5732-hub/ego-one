@@ -89,9 +89,11 @@
 #include <HTTPClient.h>
 #include <Update.h>
 #include <esp_ota_ops.h>
+#include <ESPmDNS.h>
 #include <mbedtls/pk.h>
 #include <WiFiClientSecure.h>
 #include "ego_mqtt.h"
+#include "ego_ws.h"
 
 #if __has_include("secrets.h")
 #include "secrets.h"
@@ -106,6 +108,16 @@
 #define EGO_MQTT_USER ""
 #define EGO_MQTT_PASSWORD ""
 static const char EGO_MQTT_ROOT_CA[] = "";
+#endif
+#ifndef EGO_WS_ENABLED
+#define EGO_WS_ENABLED 0
+#endif
+#if !EGO_WS_ENABLED
+#define EGO_WS_HOST ""
+#define EGO_WS_PORT 0
+#define EGO_WS_PATH "/robot"
+#define EGO_WS_USER ""
+#define EGO_WS_PASSWORD ""
 #endif
 
 // Face engine: expressions, animation and the 1-bit rasterizer.
@@ -377,6 +389,15 @@ static void egoMqttDisconnect(const char* reason);
 static void egoMqttTick(uint32_t now);
 static void egoMqttPublishStatus();
 static void egoMqttHandleIncoming();
+static bool egoWsConnect();
+static void egoWsDisconnect(const char* reason);
+static void egoWsTick(uint32_t now);
+static void egoWsSend(const char* text);
+static void egoWsHandleIncoming();
+static void egoMdnsStart();
+static void egoProvisionTick(uint32_t now);
+static bool egoProvisionStart();
+static void egoProvisionStop(const char* reason);
 
 // Maps the firmware state machine onto the face engine's timing moods.
 static ego::faces::Mood faceMoodForState(EgoState state) {
@@ -432,6 +453,27 @@ uint8_t mqttPacketId = 1;
 char mqttDeviceId[24] = {0};
 char mqttTopicStatus[64] = {0};
 char mqttTopicCommand[64] = {0};
+// ---- WebSocket over TLS (v1.3.0) ----
+WiFiClientSecure wsClient;
+ego::mqtt::Backoff wsBackoff(3000, 60000);
+bool wsEnabled = EGO_WS_ENABLED ? true : false;
+bool wsConnected = false;
+uint32_t wsNextAttemptAt = 0;
+uint32_t wsLastSendAt = 0;
+uint32_t wsFramesOut = 0;
+uint32_t wsFramesIn = 0;
+uint32_t wsReconnects = 0;
+char wsPath[48] = EGO_WS_PATH;
+// ---- mDNS, heartbeat and Wi-Fi provisioning (v1.4.0) ----
+bool mdnsStarted = false;
+uint32_t lastHostCommandAt = 0;
+uint32_t commandsAccepted = 0;
+uint32_t commandsRejected = 0;
+bool provisioningActive = false;
+uint32_t provisioningStartedAt = 0;
+uint32_t provisioningUntil = 0;
+WiFiServer provisioningServer(80);
+char provisioningSsid[24] = {0};
 char pairToken[33] = {0};
 char lastNonce[33] = {0};
 uint8_t activePersona = 0;
@@ -652,6 +694,8 @@ static bool parseIntPair(const char* text, int& a, int& b) {
 
 void processHostCommand(const char* command) {
   if (!command || !*command) return;
+  lastHostCommandAt = millis();
+  commandsAccepted++;
   if (egoHandleExtended(command)) return;
   // Face-engine commands: EYES, SQUINT, MOUTH, BLINK, BLINK2, WINK.
   if (ego::faces::handleCommand(command)) {
@@ -873,6 +917,8 @@ void processHostCommand(const char* command) {
   Serial.println("SLEEP | WAKE | BATTERY | TOKEN [ROTATE] | STATUS | SELFTEST | TEST");
   Serial.println("OTA UPDATE <https url> | OTA STATUS | OTA CONFIRM");
   Serial.println("MQTT [ON|OFF] (status JSON; TLS only, credentials in secrets.h)");
+  Serial.println("WS [ON|OFF] (WebSocket over TLS, same AUTH rule)");
+  Serial.println("MDNS | PROVISION START|STOP|STATUS (AP setup window, needs the pairing token)");
     Serial.println("Security monitor is passive RX-only; pauses during audio and resumes when idle.");
   Serial.println("Long touch toggles real microphone capture; configure AUDIOHOST first.");
   } else if (strcmp(command, "FACELIST") == 0) {
@@ -1769,6 +1815,44 @@ static void egoDispatch(const ego::Command& cmd) {
     deviceAsleep = false; lastActivityAt = millis(); setState(EgoState::IDLE); setExpressionByName("waking_up");
     Serial.println("OK awake"); return;
   }
+  if (strcmp(name, "PROVISION") == 0) {
+    if (cmd.argCount > 0 && strcmp(cmd.args[0], "START") == 0) {
+      Serial.println(egoProvisionStart() ? "OK provisioning started" : "ERR provisioning failed");
+      return;
+    }
+    if (cmd.argCount > 0 && strcmp(cmd.args[0], "STOP") == 0) { egoProvisionStop("manual"); Serial.println("OK provisioning stopped"); return; }
+    char json[200];
+    ego::JsonWriter writer(json, sizeof(json));
+    writer.beginObject();
+    writer.key("active"); writer.boolean(provisioningActive);
+    writer.key("ssid"); writer.string(provisioningSsid);
+    writer.key("remaining_ms"); writer.number((long)((int32_t)(provisioningUntil - millis()) > 0 ? (int32_t)(provisioningUntil - millis()) : 0));
+    writer.key("mdns"); writer.boolean(mdnsStarted);
+    writer.endObject();
+    Serial.print("OK "); Serial.println(writer.ok() ? json : "{\"error\":\"too big\"}");
+    return;
+  }
+  if (strcmp(name, "MDNS") == 0) {
+    egoMdnsStart();
+    Serial.printf("OK mdns=%s host=ego-one.local ip=%s\n", mdnsStarted ? "up" : "down",
+                  WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString().c_str() : "-");
+    return;
+  }
+  if (strcmp(name, "WS") == 0) {
+    if (cmd.argCount > 0 && strcmp(cmd.args[0], "ON") == 0) { wsEnabled = true; wsNextAttemptAt = millis(); Serial.println("OK ws enabled"); return; }
+    if (cmd.argCount > 0 && strcmp(cmd.args[0], "OFF") == 0) { egoWsDisconnect("manual"); wsEnabled = false; Serial.println("OK ws disabled"); return; }
+    char json[200];
+    ego::JsonWriter writer(json, sizeof(json));
+    writer.beginObject();
+    writer.key("enabled"); writer.boolean(wsEnabled);
+    writer.key("connected"); writer.boolean(wsConnected);
+    writer.key("out"); writer.number((long)wsFramesOut);
+    writer.key("in"); writer.number((long)wsFramesIn);
+    writer.key("reconnects"); writer.number((long)wsReconnects);
+    writer.endObject();
+    Serial.print("OK "); Serial.println(writer.ok() ? json : "{\"error\":\"too big\"}");
+    return;
+  }
   if (strcmp(name, "MQTT") == 0) {
     if (cmd.argCount > 0 && strcmp(cmd.args[0], "ON") == 0) { mqttEnabled = true; mqttNextAttemptAt = millis(); Serial.println("OK mqtt enabled"); return; }
     if (cmd.argCount > 0 && strcmp(cmd.args[0], "OFF") == 0) { egoMqttDisconnect("manual"); mqttEnabled = false; Serial.println("OK mqtt disabled"); return; }
@@ -1814,6 +1898,13 @@ static void egoDispatch(const ego::Command& cmd) {
     if (percent == 255) writer.string("unknown"); else writer.number((long)percent);
     writer.key("persona"); writer.string(EGO_PERSONAS[activePersona]);
     writer.key("timers"); writer.number((long)timerStore.count());
+    writer.key("mdns"); writer.boolean(mdnsStarted);
+    writer.key("rssi"); writer.number((long)(WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0));
+    writer.key("host_last_seen_s"); writer.number((long)((millis() - lastHostCommandAt) / 1000UL));
+    writer.key("commands_ok"); writer.number((long)commandsAccepted);
+    writer.key("commands_rejected"); writer.number((long)unpairedCommandsDropped);
+    writer.key("mqtt"); writer.boolean(mqttConnected);
+    writer.key("ws"); writer.boolean(wsConnected);
     writer.key("ota"); writer.string(ego::ota::stateName(otaLastState));
     writer.key("ota_pending"); writer.boolean(otaRollback.pending);
     writer.key("router");
@@ -1877,7 +1968,7 @@ static bool egoHandleExtended(const char* raw) {
   if (!ego::parseCommand(buffer, length, cmd)) return false;
   const char* name = cmd.name;
   static const char* const extended[] = {"ROUTER", "TIMER", "NOTIFY", "PERSONA", "MOOD",
-                                         "SLEEP", "WAKE", "BATTERY", "TOKEN", "SELFTEST", "TEST", "STATUS", "OTA", "MQTT"};
+                                         "SLEEP", "WAKE", "BATTERY", "TOKEN", "SELFTEST", "TEST", "STATUS", "OTA", "MQTT", "WS", "MDNS", "PROVISION"};
   bool handled = false;
   for (size_t i = 0; i < sizeof(extended) / sizeof(extended[0]); ++i) {
     if (strcmp(name, extended[i]) == 0) { handled = true; break; }
@@ -2255,6 +2346,321 @@ static void egoMqttTick(uint32_t now) {
   }
 }
 
+
+// --------------------------- WebSocket over TLS ---------------------------
+// Same command surface as the other transports, one text frame per message.
+// The TLS socket carries the browser dashboard when the host is not on the LAN;
+// every command frame must still start with "AUTH <token> ".
+static void egoWsSend(const char* text) {
+  if (!wsConnected || text == nullptr) return;
+  uint8_t frame[ego::ws::kMaxFramePayload + 16];
+  const size_t length = ego::ws::encodeFrame(frame, sizeof(frame), ego::ws::Opcode::TEXT, text,
+                                             strlen(text), esp_random());
+  if (length > 0 && wsClient.write(frame, length) == length) {
+    wsFramesOut++;
+    wsLastSendAt = millis();
+  }
+}
+
+static bool egoWsConnect() {
+  if (!wsEnabled || WiFi.status() != WL_CONNECTED) return false;
+  if (strlen(EGO_WS_HOST) == 0 || EGO_WS_PORT == 0) return false;
+  wsClient.setCACert(EGO_MQTT_ROOT_CA);
+  wsClient.setTimeout(6);
+  if (!wsClient.connect(EGO_WS_HOST, EGO_WS_PORT)) {
+    Serial.println("[WS] TLS connect failed");
+    return false;
+  }
+  uint8_t randomBytes[ego::ws::kKeyBytes];
+  for (size_t i = 0; i < sizeof(randomBytes); ++i) randomBytes[i] = (uint8_t)(esp_random() & 0xff);
+  char key[ego::ws::kKeyBase64Length + 1];
+  if (!ego::ws::makeKey(randomBytes, key)) { wsClient.stop(); return false; }
+  char request[320];
+  const size_t length = ego::ws::buildHandshake(request, sizeof(request), EGO_WS_HOST, wsPath, key,
+                                                EGO_WS_PORT);
+  if (length == 0 || wsClient.write((const uint8_t*)request, length) != length) {
+    wsClient.stop();
+    return false;
+  }
+  // Read the HTTP response headers and check the accept value.
+  char headers[384];
+  size_t used = 0;
+  const uint32_t deadline = millis() + 6000;
+  while (millis() < deadline && used < sizeof(headers) - 1) {
+    if (wsClient.available() > 0) {
+      const int value = wsClient.read();
+      if (value < 0) break;
+      headers[used++] = (char)value;
+      headers[used] = '\0';
+      if (strstr(headers, "\r\n\r\n") != nullptr) break;
+    }
+  }
+  headers[used] = '\0';
+  const char* accept = strstr(headers, "Sec-WebSocket-Accept:");
+  if (strstr(headers, "101") == nullptr || accept == nullptr) {
+    Serial.println("[WS] handshake rejected");
+    wsClient.stop();
+    return false;
+  }
+  char acceptValue[64];
+  size_t index = 0;
+  const char* cursor = accept + strlen("Sec-WebSocket-Accept:");
+  while (*cursor == ' ') ++cursor;
+  while (*cursor != '\0' && *cursor != '\r' && *cursor != '\n' && index + 1 < sizeof(acceptValue)) {
+    acceptValue[index++] = *cursor++;
+  }
+  acceptValue[index] = '\0';
+  if (!ego::ws::verifyAccept(key, acceptValue)) {
+    Serial.println("[WS] bad Sec-WebSocket-Accept");
+    wsClient.stop();
+    return false;
+  }
+  wsConnected = true;
+  wsBackoff.reset();
+  Serial.printf("[WS] connected to %s:%d%s\n", EGO_WS_HOST, EGO_WS_PORT, wsPath);
+  char hello[64];
+  snprintf(hello, sizeof(hello), "{\"hello\":\"ego-one\",\"fw\":\"%s\"}", FIRMWARE_VERSION);
+  egoWsSend(hello);
+  return true;
+}
+
+static void egoWsDisconnect(const char* reason) {
+  if (!wsConnected) return;
+  uint8_t frame[8];
+  const size_t length = ego::ws::encodeFrame(frame, sizeof(frame), ego::ws::Opcode::CLOSE, nullptr, 0,
+                                             esp_random());
+  if (length > 0) wsClient.write(frame, length);
+  wsClient.stop();
+  wsConnected = false;
+  wsNextAttemptAt = millis() + wsBackoff.next();
+  wsReconnects++;
+  Serial.printf("[WS] disconnected (%s)\n", reason ? reason : "?");
+}
+
+static void egoWsHandleIncoming() {
+  uint8_t buffer[ego::ws::kMaxFramePayload + 16];
+  size_t used = 0;
+  while (wsClient.available() > 0 && used < sizeof(buffer)) {
+    const int value = wsClient.read();
+    if (value < 0) break;
+    buffer[used++] = (uint8_t)value;
+  }
+  if (used == 0) return;
+  ego::ws::Frame frame;
+  size_t consumed = 0;
+  if (!ego::ws::decodeFrame(buffer, used, frame, consumed)) {
+    egoWsDisconnect("malformed frame");
+    return;
+  }
+  wsFramesIn++;
+  if (frame.opcode == ego::ws::Opcode::PING) {
+    uint8_t pong[32];
+    const size_t length = ego::ws::encodeFrame(pong, sizeof(pong), ego::ws::Opcode::PONG,
+                                               frame.payload, frame.payloadLength, esp_random());
+    if (length > 0) wsClient.write(pong, length);
+    return;
+  }
+  if (frame.opcode == ego::ws::Opcode::CLOSE) { egoWsDisconnect("peer close"); return; }
+  if (frame.opcode != ego::ws::Opcode::TEXT) return;
+
+  if (strncmp(frame.payload, "AUTH ", 5) == 0) {
+    char expected[40];
+    snprintf(expected, sizeof(expected), "AUTH %s ", pairToken);
+    if (strncmp(frame.payload, expected, strlen(expected)) == 0) {
+      processHostCommand(frame.payload + strlen(expected));
+    } else {
+      unpairedCommandsDropped++;
+      Serial.println("[WS] command with bad token ignored");
+    }
+  } else {
+    unpairedCommandsDropped++;
+    Serial.println("[WS] command without AUTH ignored");
+  }
+}
+
+static void egoWsTick(uint32_t now) {
+  if (!wsEnabled) return;
+  if (!wsConnected) {
+    if ((int32_t)(now - wsNextAttemptAt) < 0) return;
+    if (!egoWsConnect()) { wsNextAttemptAt = now + wsBackoff.next(); return; }
+  }
+  if (!wsClient.connected()) { egoWsDisconnect("socket closed"); return; }
+  egoWsHandleIncoming();
+  if ((uint32_t)(now - wsLastSendAt) >= 30000UL) {
+    char payload[ego::ws::kMaxFramePayload];
+    ego::JsonWriter writer(payload, sizeof(payload));
+    writer.beginObject();
+    writer.key("fw"); writer.string(FIRMWARE_VERSION);
+    writer.key("state"); writer.string(stateName(currentState));
+    writer.key("face"); writer.string(expressionName(currentExpression));
+    writer.key("heap"); writer.number((long)ESP.getFreeHeap());
+    writer.key("wifi"); writer.boolean(WiFi.status() == WL_CONNECTED);
+    writer.endObject();
+    if (writer.ok()) egoWsSend(payload);
+  }
+}
+
+
+// ------------------- mDNS, heartbeat and provisioning ----------------------
+static void egoMdnsStart() {
+  if (mdnsStarted || WiFi.status() != WL_CONNECTED) return;
+  if (!MDNS.begin("ego-one")) {
+    Serial.println("[MDNS] start failed");
+    return;
+  }
+  MDNS.addService("ego", "tcp", UDP_PORT);
+  MDNS.addServiceTxt("ego", "tcp", "fw", (const char*)FIRMWARE_VERSION);
+  MDNS.addServiceTxt("ego", "tcp", "id", (const char*)mqttDeviceId);
+  mdnsStarted = true;
+  Serial.printf("[MDNS] ego-one.local -> %s\n", WiFi.localIP().toString().c_str());
+}
+
+// Wi-Fi provisioning without a reflash: the device raises its own AP, serves one
+// small form, and needs the pairing token before it will store anything. The AP
+// is open on purpose (a phone cannot type a WPA2 key you have not shown it), so
+// the token is the gate and the window is time-boxed.
+static bool egoProvisionStart() {
+  if (provisioningActive) return true;
+  uint8_t mac[6] = {0};
+  WiFi.macAddress(mac);
+  snprintf(provisioningSsid, sizeof(provisioningSsid), "EGO-One-%02X%02X", mac[4], mac[5]);
+  stopMicrophone();
+  stopSpeaker();
+  WiFi.mode(WIFI_AP);
+  if (!WiFi.softAP(provisioningSsid)) {
+    Serial.println("[PROV] softAP failed");
+    return false;
+  }
+  provisioningServer.begin();
+  provisioningServer.setNoDelay(true);
+  provisioningActive = true;
+  provisioningStartedAt = millis();
+  provisioningUntil = provisioningStartedAt + 300000UL;  // five minutes
+  Serial.printf("[PROV] AP %s open at %s, window 5 min\n", provisioningSsid,
+                WiFi.softAPIP().toString().c_str());
+  Serial.println("[PROV] open http://192.168.4.1/ and paste the pairing token");
+  return true;
+}
+
+static void egoProvisionStop(const char* reason) {
+  if (!provisioningActive) return;
+  provisioningServer.end();
+  WiFi.softAPdisconnect(true);
+  WiFi.mode(WIFI_STA);
+  provisioningActive = false;
+  Serial.printf("[PROV] stopped (%s)\n", reason ? reason : "?");
+  startWifiFromSavedCredentials();
+}
+
+static void egoProvisionTick(uint32_t now) {
+  if (!provisioningActive) return;
+  if ((int32_t)(now - provisioningUntil) >= 0) { egoProvisionStop("window expired"); return; }
+
+  WiFiClient client = provisioningServer.available();
+  if (!client) return;
+  client.setTimeout(2);
+  char request[512];
+  size_t used = 0;
+  uint32_t deadline = millis() + 2000;
+  while (client.connected() && millis() < deadline && used < sizeof(request) - 1) {
+    if (client.available() > 0) {
+      const int value = client.read();
+      if (value < 0) break;
+      request[used++] = (char)value;
+      if (used >= 4 && strstr(request, "\r\n\r\n") != nullptr) break;
+    }
+  }
+  request[used] = '\0';
+
+  if (strncmp(request, "GET / ", 6) == 0 || strncmp(request, "GET /?", 6) == 0) {
+    char page[640];
+    snprintf(page, sizeof(page),
+             "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
+             "<html><body style='font-family:sans-serif'><h3>EGO One setup</h3>"
+             "<form method='POST' action='/save'>"
+             "SSID<br><input name='s' maxlength='32'><br>Password<br>"
+             "<input name='p' type='password' maxlength='64'><br>"
+             "Pairing token<br><input name='t' maxlength='32'><br><br>"
+             "<input type='submit' value='Save and restart'></form>"
+             "<p>Device %s</p></body></html>", provisioningSsid);
+    client.print(page);
+    client.stop();
+    return;
+  }
+  if (strncmp(request, "POST /save", 10) == 0) {
+    // Body follows the headers; read it with the same bounded loop.
+    char body[256];
+    size_t bodyUsed = 0;
+    const char* separator = strstr(request, "\r\n\r\n");
+    if (separator != nullptr) {
+      const char* rest = separator + 4;
+      while (*rest != '\0' && bodyUsed < sizeof(body) - 1) body[bodyUsed++] = *rest++;
+    }
+    while (client.connected() && bodyUsed < sizeof(body) - 1 && millis() < deadline) {
+      if (client.available() > 0) {
+        const int value = client.read();
+        if (value < 0) break;
+        body[bodyUsed++] = (char)value;
+      }
+    }
+    body[bodyUsed] = '\0';
+
+    char ssid[33] = {0};
+    char password[65] = {0};
+    char token[33] = {0};
+    bool haveSsid = false, havePassword = false, haveToken = false;
+    char* field = body;
+    while (field != nullptr && *field != '\0') {
+      char* pair = strchr(field, '&');
+      if (pair != nullptr) *pair = '\0';
+      char* equals = strchr(field, '=');
+      if (equals != nullptr) {
+        *equals = '\0';
+        const char* value = equals + 1;
+        char* destination = nullptr;
+        size_t capacity = 0;
+        if (strcmp(field, "s") == 0) { destination = ssid; capacity = sizeof(ssid); haveSsid = true; }
+        else if (strcmp(field, "p") == 0) { destination = password; capacity = sizeof(password); havePassword = true; }
+        else if (strcmp(field, "t") == 0) { destination = token; capacity = sizeof(token); haveToken = true; }
+        if (destination != nullptr) {
+          size_t written = 0;
+          for (const char* c = value; *c != '\0' && written + 1 < capacity; ++c) {
+            // Minimal form decoding: %XX and '+'.
+            if (*c == '+') destination[written++] = ' ';
+            else if (*c == '%' && c[1] != '\0' && c[2] != '\0') {
+              char hexPair[3] = {c[1], c[2], 0};
+              destination[written++] = (char)strtol(hexPair, nullptr, 16);
+              c += 2;
+            } else destination[written++] = *c;
+          }
+          destination[written] = '\0';
+        }
+      }
+      field = pair ? pair + 1 : nullptr;
+    }
+
+    const bool tokenOk = haveToken && pairToken[0] != '\0' && strcmp(token, pairToken) == 0;
+    if (!haveSsid || strlen(ssid) == 0 || !havePassword || strlen(password) < 8 || !tokenOk) {
+      client.print("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"
+                   "Bad request: SSID, a password of 8+ characters and the pairing token are required.");
+      client.stop();
+      Serial.println("[PROV] rejected: bad form or wrong token");
+      return;
+    }
+    preferences.begin("ego-net", false);
+    preferences.putString("ssid", ssid);
+    preferences.putString("pass", password);
+    preferences.end();
+    client.print("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nSaved. Restarting...");
+    client.stop();
+    Serial.println("[PROV] credentials stored; restarting");
+    delay(800);
+    ESP.restart();
+  }
+  client.print("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+  client.stop();
+}
+
 // ------------------------------ Network -----------------------------------
 void startWifiFromSavedCredentials() {
   stopSecurityMonitor("Wi-Fi reconfiguration");
@@ -2289,6 +2695,7 @@ void updateNetwork(uint32_t now) {
     if (justReconnected) {
       wifiWasConnected = true;
       Serial.print("[WIFI] connected ip="); Serial.println(WiFi.localIP());
+      egoMdnsStart();
     }
     if (!udpStarted) {
       if (udp.begin(UDP_PORT)) {
@@ -2441,6 +2848,8 @@ void loop() {
   egoFeatureTick(now);
   egoOtaRollbackTick(now);
   egoMqttTick(now);
+  egoWsTick(now);
+  egoProvisionTick(now);
   updateNetwork(now);
   updateSecurityMonitor(now);
   updateMicrophone();

@@ -121,6 +121,43 @@ class MqttTls(unittest.TestCase):
         self.assertIn('secrets.h', (ROOT / '.gitignore').read_text(encoding='utf-8'))
 
 
+class WebSocketTls(unittest.TestCase):
+    def test_ws_is_tls_only(self):
+        self.assertIn('wsClient.setCACert(EGO_MQTT_ROOT_CA);', CODE)
+        self.assertNotIn('wsClient.setInsecure', CODE)
+
+    def test_ws_verifies_accept(self):
+        self.assertIn('ego::ws::verifyAccept(key, acceptValue)', CODE)
+        self.assertIn('bad Sec-WebSocket-Accept', CODE)
+
+    def test_ws_commands_require_auth(self):
+        body = CODE.split('static void egoWsHandleIncoming() {', 1)[1].split('static void egoWsTick(', 1)[0]
+        self.assertIn('AUTH ', body)
+        self.assertIn('pairToken', body)
+
+
+class DiscoveryAndProvisioning(unittest.TestCase):
+    def test_mdns_name(self):
+        self.assertIn('MDNS.begin("ego-one")', CODE)
+
+    def test_heartbeat_fields(self):
+        for field in ('host_last_seen_s', 'commands_ok', 'commands_rejected', 'rssi', 'mqtt', 'ws'):
+            self.assertIn(f'"{field}"', CODE)
+
+    def test_provisioning_requires_token(self):
+        body = CODE.split('static void egoProvisionTick(uint32_t now) {', 1)[1].split('// ------------------------------ Network', 1)[0]
+        self.assertIn('strcmp(token, pairToken) == 0', body)
+
+    def test_provisioning_window_is_time_boxed(self):
+        self.assertIn('300000UL', CODE)
+        self.assertIn('window expired', CODE)
+
+    def test_provisioning_never_logs_password(self):
+        body = CODE.split('static void egoProvisionTick(uint32_t now) {', 1)[1].split('// ------------------------------ Network', 1)[0]
+        self.assertNotIn('Serial.print(password)', body)
+        self.assertNotIn('Serial.println(password)', body)
+
+
 class Features(unittest.TestCase):
     def test_50_expression_presets_retained(self):
         # The preset table lives in the face engine module (v1.0.0 refactor).
