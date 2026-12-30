@@ -13,7 +13,7 @@ robot (ESP32)  --UDP 4210 / serial-->  host bridge (localhost)  -->  provider
                                                                       (with a key)
 ```
 
-## 1. Firmware side (implemented, v1.1.0)
+## 1. Firmware side (implemented, v1.4.0)
 
 Commands arrive on the same channel as the rest of the protocol (UDP 4210 with
 `AUTH <token> <command>` once paired, or USB serial) and are parsed by the
