@@ -162,3 +162,20 @@ dashboard/
   honest state until the serial `INFO` line confirms the expression.
 * Discovery uses a broadcast `PING`; a network that blocks broadcast, or a robot that
   is already paired to another host, will not answer.
+
+## What this dashboard does, and what still needs the real board
+
+It gives you one place to drive EGO One: the face (all 50 presets, live preview, gestures),
+the robot's own model router, signed OTA, timers, persona, mood, notifications, the Wi-Fi
+provisioning window, pairing-token rotation, and the command log with the channel each
+command left on (UDP, serial, or MQTT). The face preview is the firmware's own renderer,
+verified byte-for-byte, so what you see is what the panel draws.
+
+None of it has driven a real EGO One yet. Everything above was verified against a
+protocol-accurate mock robot, a local MQTT broker, and the compiled face engine. On a real
+board, these are still unproven: that the firmware accepts the commands as sent, real PONG
+latency, serial `INFO` parsing on the actual console, a MEDIA frame on the actual OLED,
+`OTA UPDATE` against a real manifest URL, the provisioning AP window, token pairing end to
+end, and MQTT to a real broker (a public broker was unreachable from the build
+environment: the TLS handshake completed, but it never answered the CONNECT). The APK is
+built and signed but has not been installed on a phone.
