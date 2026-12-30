@@ -195,6 +195,9 @@ class MockRobot:
         if line.startswith("SECURITY THRESHOLD "):
             self.sec_threshold = int(line.split()[2])
             return None
+        if line.startswith("ROUTER "):
+            self._router(line[7:])
+            return None
         if line in ("BLINK", "BLINK2"):
             self._note("gesture " + line)
             return None
@@ -217,6 +220,50 @@ class MockRobot:
         return None
 
     # -------------------------------------------------------------- serial side
+    def _router(self, rest):
+        """Minimal firmware-v1.1.0 router model, enough for bridge tests."""
+        if not hasattr(self, "router"):
+            self.router = {"status": "idle", "providers": [], "provider": None,
+                           "model": None, "requests": 0, "reply": "", "deltas": 0}
+        parts = rest.split(" ", 3)
+        head = parts[0]
+        if head == "ADD" and len(parts) >= 4:
+            pid, model, needs_key, available = parts[1], parts[2], parts[3].split(" ")[0], ""
+            self.router["providers"].append({"id": pid, "model": model, "needs_key": needs_key})
+            if self.router["provider"] is None:
+                self.router["provider"] = pid
+                self.router["model"] = model
+        elif head == "SELECT" and len(parts) >= 2:
+            self.router["provider"] = parts[1]
+            if len(parts) >= 3:
+                self.router["model"] = parts[2]
+        elif head == "ASK":
+            self.router["status"] = "busy"
+            self.router["requests"] += 1
+            self.router["reply"] = rest[4:] if len(rest) > 4 else ""
+        elif head == "DELTA":
+            chunk = rest[6:] if len(rest) > 6 else ""
+            if len(self.router["reply"]) + len(chunk) > 384:
+                self._note("ERR delta rejected")
+            else:
+                self.router["reply"] += chunk
+                self.router["deltas"] += 1
+        elif head == "DONE":
+            self.router["status"] = "idle"
+        elif head == "ERROR":
+            self.router["status"] = "error"
+        elif head == "FAILOVER":
+            ids = [p["id"] for p in self.router["providers"]]
+            if ids:
+                idx = ids.index(self.router["provider"]) if self.router["provider"] in ids else -1
+                self.router["provider"] = ids[(idx + 1) % len(ids)]
+        elif head == "STATUS":
+            self._note("ROUTER STATUS " + json.dumps({
+                "status": self.router["status"], "providers": len(self.router["providers"]),
+                "provider": self.router["provider"], "model": self.router["model"],
+                "requests": self.router["requests"],
+            }))
+
     def _pty_loop(self):
         buf = b""
         while self.running and self.pty_master is not None:

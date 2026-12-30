@@ -516,6 +516,10 @@ main { position: relative; z-index: 1; padding: clamp(14px, 3vw, 28px) clamp(12p
 .provider-status.bad { color: var(--bad); }
 .provider-actions { display: flex; gap: 6px; }
 
+.robot-router { margin-top: 18px; border-top: 1px solid rgba(201, 162, 77, 0.14); padding-top: 14px; }
+.card-head.sub { margin-top: 4px; border-bottom-color: rgba(201, 162, 77, 0.1); }
+.card-head.sub h2 { font-size: 15px; }
+.chat-via { margin: 6px 0 10px; }
 .add-provider { margin-top: 14px; border-top: 1px solid rgba(201, 162, 77, 0.12); padding-top: 12px; }
 .add-provider summary {
   cursor: pointer;

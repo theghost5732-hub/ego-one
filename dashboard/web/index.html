@@ -145,6 +145,31 @@
         كل مزوّد هنا بيتفحص فعلياً على <span class="mono">/models</span> بتاعه — مفيش حالة مزوّدة وهمية.
       </p>
       <div class="providers" id="providerList"></div>
+      <div class="robot-router" id="robotRouter">
+        <div class="card-head sub"><h2>راوتر الروبوت</h2><span class="src-badge" id="rrStatus" data-src="local">—</span></div>
+        <p class="hint">
+          الفيرموير v1.1.0 فيه راوتر موديلات جواه: <span class="mono">ROUTER LIST / ADD / SELECT / ASK / DELTA / DONE / FAILOVER</span>.
+          الأزرار دي بتبعت أوامر حقيقية للروبوت، والردود بتظهر في السجلات (السيريال بيرجّعها).
+        </p>
+        <div class="kv" id="rrKv"></div>
+        <div class="row gap">
+          <button class="btn ghost small" type="button" data-router="LIST">LIST</button>
+          <button class="btn ghost small" type="button" data-router="STATUS">STATUS</button>
+          <button class="btn ghost small" type="button" data-router="FAILOVER">FAILOVER</button>
+        </div>
+        <form id="routerForm" class="form-grid">
+          <label>ID <input name="id" required placeholder="web"></label>
+          <label>Model <input name="model" placeholder="claude-web"></label>
+          <label>محتاج مفتاح <input name="needs_key" placeholder="0"></label>
+          <label>متاح <input name="available" placeholder="1"></label>
+          <button class="btn ghost" type="submit">ROUTER ADD</button>
+        </form>
+        <form id="routerSelectForm" class="row gap">
+          <input class="input mono" name="id" placeholder="ROUTER SELECT <id> [model]">
+          <button class="btn gold" type="submit">SELECT</button>
+        </form>
+      </div>
+
       <details class="add-provider">
         <summary>ضيف مزوّد</summary>
         <form id="providerForm" class="form-grid">
@@ -167,6 +192,7 @@
       <div class="card-head"><h2>شات مع EGO</h2><span class="mono dim" id="chatProvider">—</span></div>
       <p class="hint">الردود بتيجي من المزوّد النشط على المضيف، والأوامر اللي بتتبعت للروبوت بتظهر كـchips — كلها من البروتوكول الحقيقي.</p>
       <div class="chat-log" id="chatLog"></div>
+      <label class="toggle chat-via"><input type="checkbox" id="chatViaRobot"><span>بث الرد على راوتر الروبوت (ASK/DELTA/DONE)</span></label>
       <form class="chat-form" id="chatForm">
         <textarea id="chatInput" rows="1" placeholder="اكتب لـEGO…" autocomplete="off"></textarea>
         <button class="btn gold" type="submit" id="chatSend">ابعت</button>
