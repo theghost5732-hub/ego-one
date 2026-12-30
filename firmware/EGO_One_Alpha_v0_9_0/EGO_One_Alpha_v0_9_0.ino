@@ -90,6 +90,23 @@
 #include <Update.h>
 #include <esp_ota_ops.h>
 #include <mbedtls/pk.h>
+#include <WiFiClientSecure.h>
+#include "ego_mqtt.h"
+
+#if __has_include("secrets.h")
+#include "secrets.h"
+#endif
+#ifndef EGO_MQTT_ENABLED
+#define EGO_MQTT_ENABLED 0
+#endif
+#if !EGO_MQTT_ENABLED
+// No secrets.h: the firmware still builds and MQTT simply stays off.
+#define EGO_MQTT_HOST ""
+#define EGO_MQTT_PORT 0
+#define EGO_MQTT_USER ""
+#define EGO_MQTT_PASSWORD ""
+static const char EGO_MQTT_ROOT_CA[] = "";
+#endif
 
 // Face engine: expressions, animation and the 1-bit rasterizer.
 // Compiled from the same src/ego_faces.cpp that the host preview tool uses.
@@ -354,6 +371,12 @@ static void egoOtaStatus();
 static void egoOtaConfirm();
 static void egoOtaBootCheck(uint32_t now);
 static bool egoOtaFetchManifest(const char* url, ego::ota::Manifest& out);
+static void egoMqttInitTopics();
+static bool egoMqttConnect();
+static void egoMqttDisconnect(const char* reason);
+static void egoMqttTick(uint32_t now);
+static void egoMqttPublishStatus();
+static void egoMqttHandleIncoming();
 
 // Maps the firmware state machine onto the face engine's timing moods.
 static ego::faces::Mood faceMoodForState(EgoState state) {
@@ -395,6 +418,20 @@ ego::ota::RollbackGuard otaRollback;
 ego::ota::Job otaJob;
 ego::ota::State otaLastState = ego::ota::State::IDLE;
 char otaLastVersion[ego::ota::kVersionLength] = {0};
+// ---- MQTT over TLS (v1.3.0) ----
+WiFiClientSecure mqttClient;
+ego::mqtt::Backoff mqttBackoff(2000, 60000);
+bool mqttEnabled = EGO_MQTT_ENABLED ? true : false;
+bool mqttConnected = false;
+uint32_t mqttNextAttemptAt = 0;
+uint32_t mqttLastPublishAt = 0;
+uint32_t mqttPacketsOut = 0;
+uint32_t mqttPacketsIn = 0;
+uint32_t mqttReconnects = 0;
+uint8_t mqttPacketId = 1;
+char mqttDeviceId[24] = {0};
+char mqttTopicStatus[64] = {0};
+char mqttTopicCommand[64] = {0};
 char pairToken[33] = {0};
 char lastNonce[33] = {0};
 uint8_t activePersona = 0;
@@ -835,6 +872,7 @@ void processHostCommand(const char* command) {
   Serial.println("TIMER ADD <seconds> [label]|LIST|CLEAR | NOTIFY <text> | PERSONA calm|playful|focused | MOOD SET <n>|IMPULSE <n> [ms]");
   Serial.println("SLEEP | WAKE | BATTERY | TOKEN [ROTATE] | STATUS | SELFTEST | TEST");
   Serial.println("OTA UPDATE <https url> | OTA STATUS | OTA CONFIRM");
+  Serial.println("MQTT [ON|OFF] (status JSON; TLS only, credentials in secrets.h)");
     Serial.println("Security monitor is passive RX-only; pauses during audio and resumes when idle.");
   Serial.println("Long touch toggles real microphone capture; configure AUDIOHOST first.");
   } else if (strcmp(command, "FACELIST") == 0) {
@@ -1731,6 +1769,24 @@ static void egoDispatch(const ego::Command& cmd) {
     deviceAsleep = false; lastActivityAt = millis(); setState(EgoState::IDLE); setExpressionByName("waking_up");
     Serial.println("OK awake"); return;
   }
+  if (strcmp(name, "MQTT") == 0) {
+    if (cmd.argCount > 0 && strcmp(cmd.args[0], "ON") == 0) { mqttEnabled = true; mqttNextAttemptAt = millis(); Serial.println("OK mqtt enabled"); return; }
+    if (cmd.argCount > 0 && strcmp(cmd.args[0], "OFF") == 0) { egoMqttDisconnect("manual"); mqttEnabled = false; Serial.println("OK mqtt disabled"); return; }
+    char json[220];
+    ego::JsonWriter writer(json, sizeof(json));
+    writer.beginObject();
+    writer.key("enabled"); writer.boolean(mqttEnabled);
+    writer.key("connected"); writer.boolean(mqttConnected);
+    writer.key("device"); writer.string(mqttDeviceId);
+    writer.key("topic_status"); writer.string(mqttTopicStatus);
+    writer.key("out"); writer.number((long)mqttPacketsOut);
+    writer.key("in"); writer.number((long)mqttPacketsIn);
+    writer.key("reconnects"); writer.number((long)mqttReconnects);
+    writer.key("next_retry_ms"); writer.number((long)((int32_t)(mqttNextAttemptAt - millis()) > 0 ? (int32_t)(mqttNextAttemptAt - millis()) : 0));
+    writer.endObject();
+    Serial.print("OK "); Serial.println(writer.ok() ? json : "{\"error\":\"too big\"}");
+    return;
+  }
   if (strcmp(name, "OTA") == 0) {
     const char* action = cmd.argCount > 0 ? cmd.args[0] : "STATUS";
     if (strcmp(action, "STATUS") == 0) { egoOtaStatus(); return; }
@@ -1821,7 +1877,7 @@ static bool egoHandleExtended(const char* raw) {
   if (!ego::parseCommand(buffer, length, cmd)) return false;
   const char* name = cmd.name;
   static const char* const extended[] = {"ROUTER", "TIMER", "NOTIFY", "PERSONA", "MOOD",
-                                         "SLEEP", "WAKE", "BATTERY", "TOKEN", "SELFTEST", "TEST", "STATUS", "OTA"};
+                                         "SLEEP", "WAKE", "BATTERY", "TOKEN", "SELFTEST", "TEST", "STATUS", "OTA", "MQTT"};
   bool handled = false;
   for (size_t i = 0; i < sizeof(extended) / sizeof(extended[0]); ++i) {
     if (strcmp(name, extended[i]) == 0) { handled = true; break; }
@@ -2030,6 +2086,175 @@ static void egoOtaRollbackTick(uint32_t now) {
   Serial.println("[OTA][ROLLBACK] no other partition to fall back to; staying put");
 }
 
+
+// ---------------------------- MQTT over TLS -------------------------------
+// The broker connection is TLS with the CA from secrets.h; plain TCP is never
+// used. Commands arriving on ego/<id>/cmd must still carry "AUTH <token> ",
+// because the broker only proves the publisher's broker identity, not ours.
+static void egoMqttInitTopics() {
+  uint8_t mac[6] = {0};
+  WiFi.macAddress(mac);
+  snprintf(mqttDeviceId, sizeof(mqttDeviceId), "ego-%02x%02x%02x", mac[3], mac[4], mac[5]);
+  snprintf(mqttTopicStatus, sizeof(mqttTopicStatus), "ego/%s/status", mqttDeviceId);
+  snprintf(mqttTopicCommand, sizeof(mqttTopicCommand), "ego/%s/cmd", mqttDeviceId);
+}
+
+static bool egoMqttConnect() {
+  if (!mqttEnabled || WiFi.status() != WL_CONNECTED) return false;
+  if (strlen(EGO_MQTT_HOST) == 0 || EGO_MQTT_PORT == 0) return false;
+  mqttClient.setCACert(EGO_MQTT_ROOT_CA);
+  mqttClient.setTimeout(6);
+  if (!mqttClient.connect(EGO_MQTT_HOST, EGO_MQTT_PORT)) {
+    Serial.println("[MQTT] TLS connect failed");
+    return false;
+  }
+  uint8_t packet[ego::mqtt::kMaxPacketLength];
+  const size_t length = ego::mqtt::buildConnect(packet, sizeof(packet), mqttDeviceId,
+                                                EGO_MQTT_USER, EGO_MQTT_PASSWORD, 45);
+  if (length == 0 || mqttClient.write(packet, length) != length) {
+    Serial.println("[MQTT] CONNECT write failed");
+    mqttClient.stop();
+    return false;
+  }
+  mqttPacketsOut++;
+  // Wait for CONNACK (2 + 2 bytes) with a bounded timeout.
+  const uint32_t deadline = millis() + 5000;
+  uint8_t response[8];
+  size_t received = 0;
+  while (millis() < deadline && received < 4) {
+    if (mqttClient.available() > 0) response[received++] = (uint8_t)mqttClient.read();
+  }
+  ego::mqtt::PacketType type;
+  ego::mqtt::Publish publish;
+  size_t consumed = 0;
+  uint8_t code = 0;
+  if (received < 4 || !ego::mqtt::decodePacket(response, received, type, publish, consumed, code) ||
+      type != ego::mqtt::PacketType::CONNACK || code != 0) {
+    Serial.println("[MQTT] CONNACK rejected");
+    mqttClient.stop();
+    return false;
+  }
+  const size_t subscribe = ego::mqtt::buildSubscribe(packet, sizeof(packet), mqttTopicCommand,
+                                                     mqttPacketId++);
+  if (subscribe > 0) {
+    mqttClient.write(packet, subscribe);
+    mqttPacketsOut++;
+  }
+  mqttConnected = true;
+  mqttLastPublishAt = 0;
+  mqttBackoff.reset();
+  Serial.printf("[MQTT] connected to %s:%d as %s\n", EGO_MQTT_HOST, EGO_MQTT_PORT, mqttDeviceId);
+  egoMqttPublishStatus();
+  return true;
+}
+
+static void egoMqttDisconnect(const char* reason) {
+  if (!mqttConnected) return;
+  uint8_t packet[4];
+  const size_t length = ego::mqtt::buildDisconnect(packet, sizeof(packet));
+  if (length > 0) mqttClient.write(packet, length);
+  mqttClient.stop();
+  mqttConnected = false;
+  const uint32_t delayMs = mqttBackoff.next();
+  mqttNextAttemptAt = millis() + delayMs;
+  mqttReconnects++;
+  Serial.printf("[MQTT] disconnected (%s), retry in %u ms\n", reason ? reason : "?",
+                (unsigned)delayMs);
+}
+
+static void egoMqttPublishStatus() {
+  if (!mqttConnected) return;
+  char payload[ego::mqtt::kMaxPayloadLength];
+  ego::JsonWriter writer(payload, sizeof(payload));
+  writer.beginObject();
+  writer.key("fw"); writer.string(FIRMWARE_VERSION);
+  writer.key("state"); writer.string(stateName(currentState));
+  writer.key("face"); writer.string(expressionName(currentExpression));
+  writer.key("heap"); writer.number((long)ESP.getFreeHeap());
+  writer.key("uptime_s"); writer.number((long)(millis() / 1000UL));
+  writer.key("wifi"); writer.boolean(WiFi.status() == WL_CONNECTED);
+  writer.key("router");
+  switch (routerState.status()) {
+    case ego::RouterStatus::IDLE: writer.string("idle"); break;
+    case ego::RouterStatus::BUSY: writer.string("busy"); break;
+    case ego::RouterStatus::ERROR: writer.string("error"); break;
+    default: writer.string("offline"); break;
+  }
+  writer.endObject();
+  if (!writer.ok()) return;
+  uint8_t packet[ego::mqtt::kMaxPacketLength];
+  const size_t length = ego::mqtt::buildPublish(packet, sizeof(packet), mqttTopicStatus, payload, true);
+  if (length > 0 && mqttClient.write(packet, length) == length) {
+    mqttPacketsOut++;
+    mqttLastPublishAt = millis();
+  }
+}
+
+static void egoMqttHandleIncoming() {
+  uint8_t buffer[ego::mqtt::kMaxPacketLength + 8];
+  size_t used = 0;
+  while (mqttClient.available() > 0 && used < sizeof(buffer)) {
+    const int value = mqttClient.read();
+    if (value < 0) break;
+    buffer[used++] = (uint8_t)value;
+    if (used < 2) continue;
+    size_t remaining = 0, lengthBytes = 0;
+    if (!ego::mqtt::readRemainingLength(buffer + 1, used - 1, remaining, lengthBytes)) continue;
+    if (used < 1 + lengthBytes + remaining) continue;  // wait for the rest
+    ego::mqtt::PacketType type;
+    ego::mqtt::Publish publish;
+    size_t consumed = 0;
+    uint8_t code = 0;
+    if (!ego::mqtt::decodePacket(buffer, used, type, publish, consumed, code)) {
+      egoMqttDisconnect("malformed packet");
+      return;
+    }
+    mqttPacketsIn++;
+    if (type == ego::mqtt::PacketType::PUBLISH) {
+      // Broker-authenticated is not device-authenticated: require AUTH <token>.
+      if (strncmp(publish.payload, "AUTH ", 5) == 0) {
+        char expected[40];
+        snprintf(expected, sizeof(expected), "AUTH %s ", pairToken);
+        if (strncmp(publish.payload, expected, strlen(expected)) == 0) {
+          processHostCommand(publish.payload + strlen(expected));
+        } else {
+          unpairedCommandsDropped++;
+          Serial.println("[MQTT] command with bad token ignored");
+        }
+      } else {
+        unpairedCommandsDropped++;
+        Serial.println("[MQTT] command without AUTH ignored");
+      }
+    }
+    memmove(buffer, buffer + consumed, used - consumed);
+    used -= consumed;
+  }
+}
+
+static void egoMqttTick(uint32_t now) {
+  if (!mqttEnabled) return;
+  if (!mqttConnected) {
+    if ((int32_t)(now - mqttNextAttemptAt) < 0) return;
+    if (!egoMqttConnect()) {
+      mqttNextAttemptAt = now + mqttBackoff.next();
+      return;
+    }
+  }
+  if (!mqttClient.connected()) {
+    egoMqttDisconnect("socket closed");
+    return;
+  }
+  egoMqttHandleIncoming();
+  if ((uint32_t)(now - mqttLastPublishAt) >= 30000UL) egoMqttPublishStatus();
+  static uint32_t lastPing = 0;
+  if ((uint32_t)(now - lastPing) >= 20000UL) {
+    lastPing = now;
+    uint8_t packet[4];
+    const size_t length = ego::mqtt::buildPingReq(packet, sizeof(packet));
+    if (length > 0) mqttClient.write(packet, length);
+  }
+}
+
 // ------------------------------ Network -----------------------------------
 void startWifiFromSavedCredentials() {
   stopSecurityMonitor("Wi-Fi reconfiguration");
@@ -2197,6 +2422,7 @@ void setup() {
     Serial.println("[AUTH] pairing token generated (send TOKEN over serial to read it)");
   }
   egoOtaBootCheck(millis());
+  egoMqttInitTopics();
   lastActivityAt = millis();
   egoPersonaApply(0);
   routerState.reset();
@@ -2214,6 +2440,7 @@ void loop() {
   handleSerialCommands();
   egoFeatureTick(now);
   egoOtaRollbackTick(now);
+  egoMqttTick(now);
   updateNetwork(now);
   updateSecurityMonitor(now);
   updateMicrophone();

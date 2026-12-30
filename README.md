@@ -35,6 +35,10 @@ Not implemented yet: external I2S amplifier backend, camera, motors, Spotify, de
 
 `OTA UPDATE <https url>` downloads `<url>.manifest`, streams the image into `Update` while hashing it, and commits only when the size, the SHA-256 and an RSA-2048 signature over the image all verify against the public key in the sketch. A failure calls `Update.abort()`, so nothing bootable is written. After a successful write the new image is on probation for 90 s: without `OTA CONFIRM` the boot partition is switched back and the device restarts. See `tools/ota/README.md` for key setup and signing (`tools/ota/sign.py`).
 
+## MQTT over TLS (v1.3.0)
+
+`MQTT [ON|OFF]` and the status JSON expose a TLS-only broker link: `WiFiClientSecure` with the root CA from `secrets.h`, CONNECT/SUBSCRIBE/PUBLISH/PINGREQ implemented in `ego_mqtt.cpp` (QoS 0, strict decoding, bounded buffers), exponential backoff on every failure, status published every 30 s and on connect. Commands arriving on `ego/<id>/cmd` must still carry `AUTH <token> `, because a broker identity is not the device's pairing. Copy `secrets.h.example` to `secrets.h` (git-ignored) to enable it; without that file the firmware builds and MQTT stays off.
+
 ## Hardware
 
 | Part | Pin (ESP32) |

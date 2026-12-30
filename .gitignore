@@ -27,3 +27,5 @@ rust/target/
 c/build/
 micropython/frames/
 >>>>>>> origin/main
+# local secrets (MQTT credentials, CA bundles)
+firmware/EGO_One_Alpha_v0_9_0/secrets.h
