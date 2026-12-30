@@ -60,6 +60,9 @@ class MockRobot:
         self.spk = False
         self.sec = False
         self.sec_threshold = 10
+        self.persona = "calm"
+        self.timers = 0
+        self.notify = ""
         self.sock = None
         self.thread = None
         self.running = False
@@ -134,7 +137,8 @@ class MockRobot:
                 "fw": VERSION, "state": self.state, "face": self.face,
                 "heap": 148512, "uptime_s": 42, "wifi": True, "ip": self.host,
                 "mic": self.mic, "spk": self.spk, "battery": "unknown",
-                "persona": "calm", "timers": 0, "router": "idle",
+                "persona": self.persona, "timers": self.timers, "router": "idle",
+                "ota": "idle", "ota_pending": False,
             })
         if line == "PING":
             return (f"PONG EGO_ONE {VERSION} {self.host} "
@@ -194,6 +198,22 @@ class MockRobot:
             return None
         if line.startswith("SECURITY THRESHOLD "):
             self.sec_threshold = int(line.split()[2])
+            return None
+        if line.startswith("TIMER "):
+            rest = line[6:]
+            if rest.startswith("ADD"):
+                self.timers += 1
+            elif rest.startswith("CLEAR"):
+                self.timers = 0
+            return None
+        if line.startswith("PERSONA"):
+            arg = line[8:].strip()
+            if arg:
+                self.persona = arg
+            return None
+        if line.startswith("MOOD ") or line.startswith("NOTIFY ") or line in ("SLEEP", "WAKE"):
+            return None
+        if line.startswith("MQTT") or line.startswith("OTA"):
             return None
         if line.startswith("ROUTER "):
             self._router(line[7:])

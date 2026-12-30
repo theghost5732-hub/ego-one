@@ -189,6 +189,9 @@ def build() -> dict:
         },
         "presets": parse_presets(source),
         "mouths": parse_string_array(source, "kMouthNames"),
+        "personas": (re.search(r"EGO_PERSONAS\[[^\]]*\]\s*=\s*\{([^}]*)\}", source).group(1).count('"') // 2
+                     and re.findall(r'"([a-z]+)"', re.search(r"EGO_PERSONAS\[[^\]]*\]\s*=\s*\{([^}]*)\}", source).group(1)))
+                    if "EGO_PERSONAS[" in source else [],
         "mouthOrder": MOUTH_ORDER,
         "moods": parse_enum(source, "Mood"),
         "moodExpressions": parse_moods(source),
@@ -196,7 +199,9 @@ def build() -> dict:
         "screens": parse_enum(source, "ScreenMode"),
         "help": help_lines,
         "capabilities": {
-            "ota": bool(re.search(r"\bArduinoOTA\b|Update\.begin", source)),
+            "ota": bool(re.search(r"ego_ota\.h|OTA UPDATE", source)),
+            "otaSigned": bool(re.search(r"ego_ota\.h", source)),
+            "mqtt": bool(re.search(r"ego_mqtt\.h", source)),
             "mdns": bool(re.search(r"\bMDNS\b|ESPmDNS", source)),
             # The sense pin is a compile-time define; -1 means "not wired".
             "batteryTelemetry": bool(re.search(r"#define\s+EGO_BATTERY_SENSE_PIN\s+(\d+)", source)

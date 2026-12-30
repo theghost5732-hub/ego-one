@@ -149,6 +149,17 @@ class BridgeTest(unittest.TestCase):
         time.sleep(0.3)
         self.assertIn("ROUTER STATUS", self.robot.commands)
 
+    def test_06d_robot_panels_send_real_commands(self):
+        before = self.robot.timers
+        self.post("/api/command", {"command": "TIMER ADD 60 tea"})
+        self.post("/api/command", {"command": "PERSONA playful"})
+        self.post("/api/command", {"command": "MOOD SET 40"})
+        time.sleep(0.4)
+        self.assertIn("TIMER ADD 60 tea", self.robot.commands)
+        self.assertIn("PERSONA playful", self.robot.commands)
+        self.assertEqual(self.robot.timers, before + 1)
+        self.assertEqual(self.robot.persona, "playful")
+
     def test_07_chat_without_provider_is_a_clean_error(self):
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             self.post("/api/chat", {"message": "hi"})

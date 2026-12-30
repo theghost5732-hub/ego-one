@@ -43,6 +43,7 @@
   <button class="tab is-active" data-view="face"><span>الوجه</span></button>
   <button class="tab" data-view="models"><span>الموديلات</span></button>
   <button class="tab" data-view="chat"><span>المحادثة</span></button>
+  <button class="tab" data-view="robot"><span>الروبوت</span></button>
   <button class="tab" data-view="logs"><span>السجلات</span></button>
   <button class="tab" data-view="link"><span>الاتصال</span></button>
 </nav>
@@ -200,6 +201,72 @@
     </div>
   </section>
 
+  <!-- ============================= ROBOT ============================= -->
+  <section class="view" id="view-robot">
+    <div class="link-grid">
+
+      <div class="card">
+        <div class="card-head"><h2>الطاقة</h2><span class="src-badge" id="sleepBadge">—</span></div>
+        <div class="row gap">
+          <button class="btn ghost" type="button" data-robot="SLEEP">SLEEP</button>
+          <button class="btn ghost" type="button" data-robot="WAKE">WAKE</button>
+        </div>
+        <p class="hint">النوم بيحوّل الحالة لـIDLE وبيخلي الوش «sleepy». الفيرموير مابيبلّغش عن حالة النوم في STATUS، فالبادج بيوضح آخر أمر اتبعت.</p>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2>المؤقتات</h2><span class="mono dim" id="timerCount">—</span></div>
+        <form id="timerForm" class="stack">
+          <div class="row gap">
+            <input class="input mono" name="seconds" placeholder="ثواني (1..86400)" inputmode="numeric">
+            <input class="input" name="label" placeholder="اسم (اختياري)">
+          </div>
+          <div class="row gap">
+            <button class="btn gold" type="submit">TIMER ADD</button>
+            <button class="btn ghost" type="button" data-robot="TIMER LIST">LIST</button>
+            <button class="btn ghost" type="button" data-robot="TIMER CLEAR">CLEAR</button>
+          </div>
+        </form>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2>الشخصية والمزاج</h2><span class="mono dim" id="personaNow">—</span></div>
+        <div class="chip-row" id="personaRow"></div>
+        <label class="field-label">MOOD SET <span class="mono dim">قيمة المزاج</span></label>
+        <div class="row gap">
+          <input class="input mono" id="moodValue" placeholder="0..100" inputmode="numeric">
+          <button class="btn ghost" type="button" id="btnMood">SET</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2>إشعار على الوش</h2></div>
+        <form id="notifyForm" class="row gap">
+          <input class="input" name="text" placeholder="NOTIFY <text>">
+          <button class="btn gold" type="submit">NOTIFY</button>
+        </form>
+        <p class="hint">بيكتب نص على شاشة الروبوت مؤقتاً. الحد الأقصى للنص بيتحدد في الفيرموير.</p>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2>MQTT</h2><span class="src-badge" id="mqttBadge">—</span></div>
+        <div class="row gap">
+          <button class="btn ghost" type="button" data-robot="MQTT ON">ON</button>
+          <button class="btn ghost" type="button" data-robot="MQTT OFF">OFF</button>
+          <button class="btn ghost" type="button" data-robot="MQTT">STATUS</button>
+        </div>
+        <p class="hint" id="mqttHint">—</p>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2>توكن الاقتران</h2><span class="src-badge" id="tokenBadge">سيريال فقط</span></div>
+        <button class="btn ghost" type="button" id="btnTokenRotate">TOKEN ROTATE</button>
+        <p class="hint">بيدوّر التوكن ويطرد كل المضيفين المقترنين — بعدها لازم تدخل التوكن الجديد في تبويب الاتصال. التوكن عمره ما بيتطبع على الشبكة، فالأمر ده سيريال فقط.</p>
+      </div>
+
+    </div>
+  </section>
+
   <!-- ============================== LOGS ============================== -->
   <section class="view" id="view-logs">
     <div class="card">
@@ -270,6 +337,15 @@
         <div class="card-head"><h2>التحديث (OTA)</h2><span class="src-badge" id="otaBadge">—</span></div>
         <p class="hint" id="otaHint">—</p>
         <div class="kv" id="otaKv"></div>
+        <form id="otaForm" class="stack">
+          <input class="input mono" name="url" placeholder="https://…/manifest.json">
+          <div class="row gap">
+            <button class="btn gold" type="submit">OTA UPDATE</button>
+            <button class="btn ghost" type="button" data-robot="OTA STATUS">OTA STATUS</button>
+            <button class="btn ghost" type="button" data-robot="OTA CONFIRM">OTA CONFIRM</button>
+          </div>
+        </form>
+        <p class="hint">التحديث موقّع بـRSA-2048 والفيرموير بيرجع لنسخته لو التحديث ماشتغلش خلال ٩٠ ثانية. محتاج <span class="mono">OTA CONFIRM</span> بعد ما يتأكد إنه شغال.</p>
         <p class="hint">قدرات الفيرموير المستخرجة من السورس نفسه (مش تخمين).</p>
         <div class="kv" id="capsKv"></div>
       </div>
