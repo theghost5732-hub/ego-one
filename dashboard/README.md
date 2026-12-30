@@ -129,7 +129,13 @@ node dashboard/tests/native_mode_check.mjs /tmp/shots
 
 `face_parity.mjs` compiles the firmware's `ego_faces.cpp`, renders 50 stills plus a
 12-frame animation through both the C++ and `web/face.js`, and fails on any pixel that
-differs. `test_bridge.py` runs `tools/mock_robot.py` (a protocol-accurate fake with a pty
+differs. `test_bridge.py` also covers the MQTT channel against `tests/fake_broker.py`: subscribe,
+status-to-telemetry, publishing, the transport switch, and **TLS** - a self-signed broker
+certificate is generated with openssl, the bridge verifies it against the CA it is given,
+and a bridge started without that CA is proven to refuse the handshake instead of
+connecting anyway. A public broker is still untested.
+
+`test_bridge.py` runs `tools/mock_robot.py` (a protocol-accurate fake with a pty
 serial console) and drives the bridge's API. The two Node scripts drive real Chrome
 over CDP: they click controls, capture screenshots, fail on any console error, and the
 native one injects a stub `EgoNative` so the APK's code path is exercised too.

@@ -30,7 +30,12 @@ def _string(text):
 
 
 class FakeBroker:
-    def __init__(self, port=0):
+    def __init__(self, port=0, certfile=None, keyfile=None):
+        self.context = None
+        if certfile:
+            import ssl
+            self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            self.context.load_cert_chain(certfile, keyfile)
         self.server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.server.bind(("127.0.0.1", port))
@@ -49,6 +54,11 @@ class FakeBroker:
                 conn, _ = self.server.accept()
             except OSError:
                 return
+            if self.context is not None:
+                try:
+                    conn = self.context.wrap_socket(conn, server_side=True)
+                except Exception:
+                    continue
             self.client = conn
             threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
 
