@@ -138,7 +138,9 @@ class MockRobot:
                 "heap": 148512, "uptime_s": 42, "wifi": True, "ip": self.host,
                 "mic": self.mic, "spk": self.spk, "battery": "unknown",
                 "persona": self.persona, "timers": self.timers, "router": "idle",
-                "ota": "idle", "ota_pending": False,
+                "ota": "idle", "ota_pending": False, "mdns": True, "rssi": -57,
+                "host_last_seen_s": 1, "commands_ok": len(self.commands),
+                "commands_rejected": 0, "mqtt": "off", "ws": "off",
             })
         if line == "PING":
             return (f"PONG EGO_ONE {VERSION} {self.host} "
@@ -212,6 +214,8 @@ class MockRobot:
                 self.persona = arg
             return None
         if line.startswith("MOOD ") or line.startswith("NOTIFY ") or line in ("SLEEP", "WAKE"):
+            return None
+        if line.startswith("PROVISION") or line.startswith("MDNS"):
             return None
         if line.startswith("MQTT") or line.startswith("OTA"):
             return None

@@ -189,6 +189,8 @@ def build() -> dict:
         },
         "presets": parse_presets(source),
         "mouths": parse_string_array(source, "kMouthNames"),
+        "mdnsHost": (re.search(r'MDNS\.begin\("([^"]+)"\)', source).group(1) + ".local")
+                    if re.search(r'MDNS\.begin\("([^"]+)"\)', source) else None,
         "personas": (re.search(r"EGO_PERSONAS\[[^\]]*\]\s*=\s*\{([^}]*)\}", source).group(1).count('"') // 2
                      and re.findall(r'"([a-z]+)"', re.search(r"EGO_PERSONAS\[[^\]]*\]\s*=\s*\{([^}]*)\}", source).group(1)))
                     if "EGO_PERSONAS[" in source else [],
@@ -202,13 +204,17 @@ def build() -> dict:
             "ota": bool(re.search(r"ego_ota\.h|OTA UPDATE", source)),
             "otaSigned": bool(re.search(r"ego_ota\.h", source)),
             "mqtt": bool(re.search(r"ego_mqtt\.h", source)),
+            "websocket": bool(re.search(r"ego_ws\.h", source)),
+            "provisioning": "PROVISION" in source,
             "mdns": bool(re.search(r"\bMDNS\b|ESPmDNS", source)),
             # The sense pin is a compile-time define; -1 means "not wired".
             "batteryTelemetry": bool(re.search(r"#define\s+EGO_BATTERY_SENSE_PIN\s+(\d+)", source)
                                      and int(re.search(r"#define\s+EGO_BATTERY_SENSE_PIN\s+(\d+)", source).group(1)) >= 0),
             "statusJson": 'writer.key("fw")' in source,
             "router": "routerState.status()" in source,
-            "personas": "EGO_PERSONAS" in source,
+            "mdnsHost": (re.search(r'MDNS\.begin\("([^"]+)"\)', source).group(1) + ".local")
+                    if re.search(r'MDNS\.begin\("([^"]+)"\)', source) else None,
+        "personas": "EGO_PERSONAS" in source,
             "timers": "timerStore.count()" in source,
             "udpInfoReply": False,   # INFO is serial-only; STATUS is the UDP telemetry
             "serialOnly": ["WIFI <ssid>|<password>", "WIFI CLEAR", "INFO", "HELP", "TOKEN [ROTATE]", "SELFTEST", "TEST"],

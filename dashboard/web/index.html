@@ -296,7 +296,7 @@
       <div class="card">
         <div class="card-head"><h2>الروبوت</h2></div>
         <form id="robotForm" class="stack">
-          <label class="field-label">عنوان IP</label>
+          <label class="field-label">عنوان IP أو اسم mDNS <span class="mono dim" id="mdnsHint"></span></label>
           <div class="row gap">
             <input class="input mono" name="ip" id="robotIp" placeholder="192.168.1.50" inputmode="decimal">
             <button class="btn gold" type="submit">حفظ</button>
@@ -330,7 +330,14 @@
           <input class="input" name="password" type="password" placeholder="الباسورد (8 حروف على الأقل)" autocomplete="new-password">
           <button class="btn gold" type="submit" disabled>حفظ على الروبوت</button>
         </form>
-        <p class="hint" id="wifiHint">محتاج سيريال متوصل — UDP مايقبلش أمر WIFI في v0.9.0.</p>
+        <p class="hint" id="wifiHint">محتاج سيريال متوصل — الأمر WIFI سيريال فقط في الفيرموير.</p>
+        <label class="field-label">نافذة إعداد (AP) <span class="mono dim">PROVISION</span></label>
+        <div class="row gap" id="provRow">
+          <button class="btn ghost small" type="button" data-robot="PROVISION START">START</button>
+          <button class="btn ghost small" type="button" data-robot="PROVISION STOP">STOP</button>
+          <button class="btn ghost small" type="button" data-robot="PROVISION STATUS">STATUS</button>
+        </div>
+        <p class="hint">الفيرموير بيفتح شبكة إعداد مؤقتة بدل ما تبعت الباسورد على الشبكة، ومحتاجة توكن الاقتران.</p>
       </div>
 
       <div class="card">
