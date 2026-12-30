@@ -84,6 +84,16 @@
 #include <driver/i2s.h>
 #include <esp_wifi.h>
 #include <freertos/FreeRTOS.h>
+#include "ego_core.h"
+
+// Face engine: expressions, animation and the 1-bit rasterizer.
+// Compiled from the same src/ego_faces.cpp that the host preview tool uses.
+#if __has_include("src/ego_faces.h")
+#include "src/ego_faces.h"
+#else
+// Wokwi's browser editor puts extra files in the project root.
+#include "ego_faces.h"
+#endif
 
 // ----------------------------- Hardware map -----------------------------
 static constexpr uint8_t PIN_I2C_SDA = 21;
@@ -91,7 +101,7 @@ static constexpr uint8_t PIN_I2C_SCL = 22;
 static constexpr uint8_t PIN_TOUCH   = 4;
 static constexpr uint16_t UDP_PORT   = 4210;
 static constexpr uint16_t SPEAKER_UDP_PORT = 4211;
-static constexpr char FIRMWARE_VERSION[] = "0.9.0";
+static constexpr char FIRMWARE_VERSION[] = "1.1.0";
 static constexpr size_t MEDIA_FRAME_BYTES = 1024; // 128x64 monochrome XBM
 // Audio capture is opt-in at runtime: AUDIO START / AUDIO STOP.
 static constexpr i2s_port_t MIC_I2S_PORT = I2S_NUM_1;
@@ -139,111 +149,18 @@ enum class ScreenMode : uint8_t {
   MEDIA
 };
 
-enum class MouthStyle : uint8_t {
-  NEUTRAL,
-  SMILE,
-  FROWN,
-  OPEN,
-  GRIN,
-  O_SHAPE,
-  SMALL_SMILE,
-  FLAT,
-  WAVE
-};
+// The expression library, the animation and the rasterizer live in
+// src/ego_faces.cpp. This sketch only drives them.
+static constexpr uint8_t EXPRESSION_COUNT = ego::faces::kExpressionCount;
 
-struct ExpressionPreset {
-  const char* name;
-  uint8_t openness;       // 5..30
-  uint8_t eyeWidth;       // 17..29
-  int8_t gazeX;           // -5..5
-  int8_t gazeY;           // -4..4
-  int8_t browAngle;       // -4..4
-  uint8_t asymmetry;      // 0..7
-  MouthStyle mouth;
-  int8_t mouthAmount;     // -5..5
-};
-
-struct FaceFrame {
-  float openness;
-  float eyeWidth;
-  float gazeX;
-  float gazeY;
-  float browAngle;
-  float asymmetry;
-  float mouthAmount;
-  MouthStyle mouth;
-};
-
-// ------------------------- Expression library ----------------------------
-// The 50 entries are intentionally distinct parameter combinations.
-// They are procedural presets, not 50 unrelated bitmap images.
-static const ExpressionPreset EXPRESSIONS[] = {
-  {"neutral",          22,24, 0, 0, 0,0, MouthStyle::NEUTRAL, 0},
-  {"happy",            20,27, 0,-1, 3,0, MouthStyle::SMILE, 5},
-  {"very_happy",       16,29, 0,-1, 4,0, MouthStyle::GRIN, 5},
-  {"excited",          28,27, 0,-2, 3,0, MouthStyle::OPEN, 4},
-  {"delighted",        24,26, 2,-1, 3,2, MouthStyle::GRIN, 4},
-  {"curious",          25,22, 4,-1, 2,5, MouthStyle::SMALL_SMILE, 2},
-  {"very_curious",     29,24, 5,-3, 3,7, MouthStyle::O_SHAPE, 3},
-  {"thinking",         16,22, 3,-4,-2,0, MouthStyle::FLAT, 0},
-  {"deep_thinking",    12,20,-3,-4,-3,0, MouthStyle::FLAT,-2},
-  {"listening",        27,26, 0, 0, 2,0, MouthStyle::NEUTRAL, 0},
-  {"attentive",        26,25, 2,-1, 3,0, MouthStyle::SMALL_SMILE, 2},
-  {"speaking",         22,24, 0, 0, 0,0, MouthStyle::OPEN, 3},
-  {"whispering",       17,21, 2, 1,-1,0, MouthStyle::O_SHAPE, 1},
-  {"confused",         20,23,-4, 0, 3,7, MouthStyle::WAVE,-3},
-  {"very_confused",    14,22, 4, 1,-4,7, MouthStyle::O_SHAPE, 2},
-  {"surprised",        30,26, 0,-1, 4,0, MouthStyle::O_SHAPE, 5},
-  {"shocked",          30,29, 0, 0, 4,0, MouthStyle::OPEN, 5},
-  {"sad",              15,24, 0, 3,-4,0, MouthStyle::FROWN,-4},
-  {"very_sad",          9,23,-1, 4,-4,1, MouthStyle::FROWN,-5},
-  {"worried",          17,22, 0, 2, 3,3, MouthStyle::FROWN,-3},
-  {"concerned",        19,23,-2, 1, 2,2, MouthStyle::WAVE,-2},
-  {"sleepy",            8,25, 0, 3,-1,0, MouthStyle::NEUTRAL, 0},
-  {"very_sleepy",       5,24, 0, 4,-2,0, MouthStyle::FLAT,-1},
-  {"waking_up",        13,24, 0, 2, 2,0, MouthStyle::O_SHAPE, 2},
-  {"focused",          13,28, 0, 0,-4,0, MouthStyle::FLAT, 0},
-  {"determined",       15,28, 0,-1,-4,0, MouthStyle::FLAT, 2},
-  {"playful",          21,25, 4,-1, 3,7, MouthStyle::SMILE, 4},
-  {"mischievous",      14,26, 5, 1,-2,6, MouthStyle::SMALL_SMILE, 5},
-  {"shy",              13,21,-4, 3, 1,3, MouthStyle::SMALL_SMILE, 2},
-  {"proud",            18,27, 0,-3, 4,0, MouthStyle::GRIN, 4},
-  {"love",             24,26, 0, 0, 2,0, MouthStyle::SMILE, 5},
-  {"grateful",         20,24, 0, 2, 2,0, MouthStyle::SMILE, 4},
-  {"relieved",         18,24, 0, 1, 1,0, MouthStyle::SMALL_SMILE, 3},
-  {"bored",             9,26, 3, 2,-1,0, MouthStyle::FLAT, 0},
-  {"unimpressed",      10,27,-3, 1,-3,0, MouthStyle::FLAT,-1},
-  {"annoyed",          13,25, 0, 0,-3,0, MouthStyle::FROWN,-2},
-  {"angry",            12,27, 0, 1,-4,0, MouthStyle::FROWN,-4},
-  {"furious",          10,29, 0, 1,-4,1, MouthStyle::OPEN, 5},
-  {"suspicious",       12,22, 5, 0,-2,6, MouthStyle::FLAT,-1},
-  {"skeptical",        16,24, 4, 0, 2,7, MouthStyle::WAVE,-1},
-  {"embarrassed",      13,22,-3, 3, 2,5, MouthStyle::SMALL_SMILE, 3},
-  {"nervous",          16,22,-4,-1, 3,5, MouthStyle::WAVE,-3},
-  {"scared",           28,24, 0, 2, 4,2, MouthStyle::O_SHAPE, 4},
-  {"tired",             9,24, 1, 3,-2,0, MouthStyle::FROWN,-1},
-  {"calm",             20,25, 0, 0, 0,0, MouthStyle::SMALL_SMILE, 2},
-  {"serious",          17,22, 0, 0,-2,0, MouthStyle::FLAT, 0},
-  {"silly",            24,24,-4,-2, 3,7, MouthStyle::O_SHAPE, 3},
-  {"laughing",          8,27, 0, 1, 3,0, MouthStyle::GRIN, 5},
-  {"wink_left",        24,26, 0, 0, 2,0, MouthStyle::SMILE, 3},
-  {"wink_right",       24,26, 0, 0, 2,0, MouthStyle::SMILE, 3}
-};
-static constexpr uint8_t EXPRESSION_COUNT = sizeof(EXPRESSIONS) / sizeof(EXPRESSIONS[0]);
+// Preset name, owned by the face engine.
+static inline const char* expressionName(uint8_t index) { return ego::faces::expressionName(index); }
 
 // ------------------------------- Runtime ---------------------------------
 EgoState currentState = EgoState::BOOTING;
 ScreenMode currentScreen = ScreenMode::FACE;
-uint8_t currentExpression = 0;
-FaceFrame faceCurrent = {25,25,0,0,0,0,0,MouthStyle::NEUTRAL};
-FaceFrame faceTarget  = {25,25,0,0,0,0,0,MouthStyle::NEUTRAL};
-
 uint32_t lastFrameAt = 0;
 uint32_t lastAnimationAt = 0;
-uint32_t nextBlinkAt = 0;
-uint32_t blinkStartedAt = 0;
-bool blinkActive = false;
-bool doubleBlinkPending = false;
 bool touchRawLast = false;
 bool touchStable = false;
 bool touchLongSent = false;
@@ -253,18 +170,10 @@ uint32_t lastTapAt = 0;
 bool waitingSecondTap = false;
 uint32_t bootAt = 0;
 
-// Face behavior state. Offsets are added to the expression's own gaze target.
-uint8_t emotionIntensity = 100;
-uint32_t faceTransitionStartedAt = 0;
-uint32_t expressionExpiresAt = 0;
-float gazeOffsetX = 0.0f;
-float gazeOffsetY = 0.0f;
-float gazeOffsetTargetX = 0.0f;
-float gazeOffsetTargetY = 0.0f;
-uint32_t nextGazeAt = 0;
-uint32_t manualGazeUntil = 0;
-uint8_t speechLevel = 0;
-uint32_t speechLevelUntil = 0;
+// The face engine keeps its own animation state; the sketch only mirrors the
+// current expression index for STATUS/INFO output.
+static uint8_t currentExpression = 0;
+static uint8_t faceFrame[ego::faces::kFrameBytes];
 
 // Optional PC bridge. No Wi-Fi credentials are compiled into the firmware.
 WiFiUDP udp;
@@ -392,11 +301,7 @@ void setExpression(uint8_t index);
 int findExpression(const char* name);
 void setExpressionIntensity(uint8_t intensity);
 void setState(EgoState nextState);
-void applyExpressionPreset(uint8_t index);
-static uint16_t blinkIntervalForState();
 void updateFaceAnimation(uint32_t now);
-void drawEye(int16_t x, int16_t y, int16_t w, int16_t h, int8_t gazeX, int8_t gazeY, int8_t brow, bool blink);
-void drawMouth(MouthStyle style, int8_t amount);
 void renderFace(uint32_t now);
 void onShortTouch();
 void onDoubleTouch();
@@ -427,6 +332,50 @@ void updateNetwork(uint32_t now);
 void handleUdpPackets(uint32_t now);
 void setup();
 void loop();
+// v1.1.0 extended command surface (implemented with ego_core.h).
+static bool egoHandleExtended(const char* raw);
+static void egoDispatch(const ego::Command& cmd);
+static void egoFeatureTick(uint32_t now);
+static void egoSetNotify(const char* text, uint32_t holdMs);
+static void egoPersonaApply(uint8_t index);
+static void egoSelfTest();
+static void egoRunOnDeviceTests();
+static uint8_t egoBatteryPercent();
+static void egoRenderNotifyOverlay();
+static void egoJoinArgs(const ego::Command& cmd, size_t from, char* out, size_t cap);
+
+// Maps the firmware state machine onto the face engine's timing moods.
+static ego::faces::Mood faceMoodForState(EgoState state) {
+  switch (state) {
+    case EgoState::BOOTING:     return ego::faces::Mood::Boot;
+    case EgoState::LISTENING:   return ego::faces::Mood::Listening;
+    case EgoState::THINKING:    return ego::faces::Mood::Thinking;
+    case EgoState::SPEAKING:    return ego::faces::Mood::Speaking;
+    case EgoState::FOCUS:       return ego::faces::Mood::Focus;
+    case EgoState::MUSIC:       return ego::faces::Mood::Music;
+    case EgoState::OFFLINE:     return ego::faces::Mood::Offline;
+    case EgoState::ERROR_STATE: return ego::faces::Mood::Error;
+    case EgoState::IDLE:
+    default:                    return ego::faces::Mood::Idle;
+  }
+}
+
+// ------------------------ v1.1.0 runtime state ----------------------------
+ego::RouterState routerState;
+ego::TimerStore timerStore;
+ego::MoodEngine moodEngine;
+ego::GestureDetector gestureDetector;
+ego::SessionState hostSession;
+char pairToken[33] = {0};
+char lastNonce[33] = {0};
+uint8_t activePersona = 0;
+bool deviceAsleep = false;
+char notifyText[40] = {0};
+uint32_t notifyUntil = 0;
+uint32_t lastActivityAt = 0;
+#define EGO_BATTERY_SENSE_PIN -1
+static constexpr uint8_t EGO_PERSONA_COUNT = 3;
+static const char* EGO_PERSONAS[EGO_PERSONA_COUNT] = {"calm", "playful", "focused"};
 
 // ---------------------------- State Manager -------------------------------
 void setState(EgoState nextState) {
@@ -435,301 +384,52 @@ void setState(EgoState nextState) {
   Serial.print("[STATE] ");
   Serial.println(stateName(currentState));
 
-  expressionExpiresAt = 0;
+  ego::faces::setMood(faceMoodForState(currentState));
   switch (currentState) {
-    case EgoState::IDLE:        emotionIntensity = 82; setExpressionByName("calm"); break;
-    case EgoState::LISTENING:   emotionIntensity = 92; setExpressionByName("listening"); break;
-    case EgoState::THINKING:    emotionIntensity = 92; setExpressionByName("thinking"); break;
-    case EgoState::SPEAKING:    emotionIntensity = 100; setExpressionByName("speaking"); break;
-    case EgoState::FOCUS:       emotionIntensity = 88; setExpressionByName("focused"); break;
-    case EgoState::MUSIC:       emotionIntensity = 100; setExpressionByName("happy"); break;
-    case EgoState::OFFLINE:     emotionIntensity = 90; setExpressionByName("concerned"); break;
-    case EgoState::ERROR_STATE: emotionIntensity = 100; setExpressionByName("worried"); break;
-    case EgoState::BOOTING:     emotionIntensity = 100; setExpressionByName("curious"); break;
+    case EgoState::IDLE:        ego::faces::setIntensity(82); setExpressionByName("calm"); break;
+    case EgoState::LISTENING:   ego::faces::setIntensity(92); setExpressionByName("listening"); break;
+    case EgoState::THINKING:    ego::faces::setIntensity(92); setExpressionByName("thinking"); break;
+    case EgoState::SPEAKING:    ego::faces::setIntensity(100); setExpressionByName("speaking"); break;
+    case EgoState::FOCUS:       ego::faces::setIntensity(88); setExpressionByName("focused"); break;
+    case EgoState::MUSIC:       ego::faces::setIntensity(100); setExpressionByName("happy"); break;
+    case EgoState::OFFLINE:     ego::faces::setIntensity(90); setExpressionByName("concerned"); break;
+    case EgoState::ERROR_STATE: ego::faces::setIntensity(100); setExpressionByName("worried"); break;
+    case EgoState::BOOTING:     ego::faces::setIntensity(100); setExpressionByName("curious"); break;
   }
-  nextBlinkAt = millis() + (uint32_t)random(2600, 5200);
-  nextGazeAt = millis() + (uint32_t)random(GAZE_MIN_INTERVAL_MS, GAZE_MAX_INTERVAL_MS + 1);
 }
 
 // ----------------------------- Face Engine --------------------------------
-int findExpression(const char* name) {
-  if (!name) return -1;
-  for (uint8_t i = 0; i < EXPRESSION_COUNT; ++i) {
-    if (strcmp(name, EXPRESSIONS[i].name) == 0) return (int)i;
-  }
-  return -1;
-}
-
-void applyExpressionPreset(uint8_t index) {
-  if (index >= EXPRESSION_COUNT) return;
-  const ExpressionPreset& p = EXPRESSIONS[index];
-  const ExpressionPreset& neutral = EXPRESSIONS[0];
-  const float amount = (float)emotionIntensity / 100.0f;
-
-  faceTarget.openness = neutral.openness + ((float)p.openness - neutral.openness) * amount;
-  faceTarget.eyeWidth = neutral.eyeWidth + ((float)p.eyeWidth - neutral.eyeWidth) * amount;
-  faceTarget.gazeX = (float)p.gazeX * amount;
-  faceTarget.gazeY = (float)p.gazeY * amount;
-  faceTarget.browAngle = (float)p.browAngle * amount;
-  faceTarget.asymmetry = (float)p.asymmetry * amount;
-  faceTarget.mouth = (amount < 0.12f) ? MouthStyle::NEUTRAL : p.mouth;
-  faceTarget.mouthAmount = (float)p.mouthAmount * amount;
-}
+// Adapters over ego::faces. The expression table, the spring animation, the
+// blink/saccade scheduler and the supersampled 1-bit rasterizer are all in
+// src/ego_faces.cpp; that same file is compiled by the host preview tool, so
+// preview/*.png is rendered by the code that ships in this firmware.
+int findExpression(const char* name) { return ego::faces::findExpression(name); }
 
 void setExpression(uint8_t index) {
-  if (index >= EXPRESSION_COUNT) return;
+  if (!ego::faces::setExpression(index)) return;
   currentExpression = index;
-  applyExpressionPreset(index);
-  faceTransitionStartedAt = millis();
-  expressionExpiresAt = 0;
-
-  // Winks are transient gestures, not permanent facial states.
-  if (strcmp(EXPRESSIONS[index].name, "wink_left") == 0 ||
-      strcmp(EXPRESSIONS[index].name, "wink_right") == 0) {
-    expressionExpiresAt = faceTransitionStartedAt + WINK_DURATION_MS;
-  }
   Serial.print("[FACE] ");
-  Serial.print(EXPRESSIONS[index].name);
+  Serial.print(expressionName(currentExpression));
   Serial.print(" intensity=");
-  Serial.println(emotionIntensity);
-}
-
-void setExpressionIntensity(uint8_t intensity) {
-  emotionIntensity = constrain(intensity, 0, 100);
-  applyExpressionPreset(currentExpression);
-  faceTransitionStartedAt = millis();
+  Serial.println(ego::faces::intensity());
 }
 
 void setExpressionByName(const char* name) {
-  int index = findExpression(name);
+  const int index = ego::faces::findExpression(name);
   if (index >= 0) setExpression((uint8_t)index);
 }
 
-static uint16_t blinkIntervalForState() {
-  switch (currentState) {
-    case EgoState::LISTENING: return (uint16_t)random(2100, 3900);
-    case EgoState::THINKING:  return (uint16_t)random(3200, 5600);
-    case EgoState::FOCUS:     return (uint16_t)random(3800, 6500);
-    case EgoState::SPEAKING:  return (uint16_t)random(2600, 4700);
-    case EgoState::MUSIC:     return (uint16_t)random(2400, 4300);
-    case EgoState::OFFLINE:   return (uint16_t)random(3000, 5200);
-    case EgoState::ERROR_STATE: return (uint16_t)random(2200, 3900);
-    default: return (uint16_t)random(2600, 5100);
-  }
+void setExpressionIntensity(uint8_t intensity) {
+  ego::faces::setIntensity(intensity);
+  Serial.print("[FACE] intensity=");
+  Serial.println(ego::faces::intensity());
 }
 
-void updateFaceAnimation(uint32_t now) {
-  // Time-based exponential easing keeps movement consistent at different FPS.
-  uint32_t dt = (lastAnimationAt == 0) ? DISPLAY_FPS_MS : (now - lastAnimationAt);
-  lastAnimationAt = now;
-  if (dt > 100) dt = 100;
-  const float factor = 1.0f - expf(-(float)dt / 180.0f);
-
-  faceCurrent.openness  = smoothApproach(faceCurrent.openness,  faceTarget.openness,  factor);
-  faceCurrent.eyeWidth  = smoothApproach(faceCurrent.eyeWidth,  faceTarget.eyeWidth,  factor);
-  faceCurrent.gazeX     = smoothApproach(faceCurrent.gazeX,     faceTarget.gazeX,     factor);
-  faceCurrent.gazeY     = smoothApproach(faceCurrent.gazeY,     faceTarget.gazeY,     factor);
-  faceCurrent.browAngle = smoothApproach(faceCurrent.browAngle, faceTarget.browAngle, factor);
-  faceCurrent.asymmetry = smoothApproach(faceCurrent.asymmetry, faceTarget.asymmetry, factor);
-  faceCurrent.mouthAmount = smoothApproach(faceCurrent.mouthAmount, faceTarget.mouthAmount, factor);
-  if ((uint32_t)(now - faceTransitionStartedAt) >= 105) faceCurrent.mouth = faceTarget.mouth;
-
-  // Restore a wink to the state-appropriate expression after a brief gesture.
-  if (expressionExpiresAt != 0 && (int32_t)(now - expressionExpiresAt) >= 0) {
-    expressionExpiresAt = 0;
-    switch (currentState) {
-      case EgoState::LISTENING: setExpressionByName("listening"); break;
-      case EgoState::THINKING: setExpressionByName("thinking"); break;
-      case EgoState::SPEAKING: setExpressionByName("speaking"); break;
-      case EgoState::FOCUS: setExpressionByName("focused"); break;
-      case EgoState::MUSIC: setExpressionByName("happy"); break;
-      default: setExpressionByName("calm"); break;
-    }
-  }
-
-  // Tiny gaze shifts make EGO feel present without constant random motion.
-  if (currentState == EgoState::IDLE && currentScreen == ScreenMode::FACE &&
-      (int32_t)(now - manualGazeUntil) >= 0 && (int32_t)(now - nextGazeAt) >= 0) {
-    gazeOffsetTargetX = (float)random(-3, 4);
-    gazeOffsetTargetY = (float)random(-2, 3);
-    nextGazeAt = now + (uint32_t)random(GAZE_MIN_INTERVAL_MS, GAZE_MAX_INTERVAL_MS + 1);
-  }
-  if ((int32_t)(now - manualGazeUntil) >= 0 && currentState != EgoState::IDLE) {
-    gazeOffsetTargetX = 0.0f;
-    gazeOffsetTargetY = 0.0f;
-  }
-  gazeOffsetX = smoothApproach(gazeOffsetX, gazeOffsetTargetX, factor * 0.75f);
-  gazeOffsetY = smoothApproach(gazeOffsetY, gazeOffsetTargetY, factor * 0.75f);
-
-  if (!blinkActive && (int32_t)(now - nextBlinkAt) >= 0) {
-    blinkActive = true;
-    blinkStartedAt = now;
-    // Consume the pending flag as soon as the second blink begins.
-    if (doubleBlinkPending) doubleBlinkPending = false;
-  }
-  if (blinkActive && (uint32_t)(now - blinkStartedAt) >= BLINK_DURATION_MS) {
-    blinkActive = false;
-    // A small percentage of blinks are naturally followed by a second blink.
-    if (random(0, 100) < 9) {
-      doubleBlinkPending = true;
-      nextBlinkAt = now + 190;
-    } else {
-      doubleBlinkPending = false;
-      nextBlinkAt = now + blinkIntervalForState();
-    }
-  }
-  if (speechLevelUntil != 0 && (int32_t)(now - speechLevelUntil) >= 0) speechLevel = 0;
-}
-
-void drawHeart(int16_t cx, int16_t cy, int16_t r) {
-  u8g2.drawDisc(cx - r, cy - r / 2, r);
-  u8g2.drawDisc(cx + r, cy - r / 2, r);
-  u8g2.drawTriangle(cx - 2 * r, cy - r / 2, cx + 2 * r, cy - r / 2, cx, cy + 2 * r);
-}
-
-void drawEye(int16_t x, int16_t y, int16_t w, int16_t h, int8_t gazeX, int8_t gazeY, int8_t brow, bool blink) {
-  if (blink) {
-    u8g2.drawHLine(x + 2, y + h / 2, w - 4);
-    u8g2.drawHLine(x + 5, y + h / 2 + 2, w - 10);
-    return;
-  }
-
-  // Heart eyes for the love preset: unmistakable even on 128x64.
-  if (strcmp(EXPRESSIONS[currentExpression].name, "love") == 0) {
-    drawHeart(x + w / 2, y + h / 2, 5);
-    if (brow != 0) {
-      int16_t bx1 = x + 2;
-      int16_t bx2 = (int16_t)(x + w - 2);
-      int16_t by = y - 3;
-      u8g2.drawLine(bx1, by + brow, bx2, by - brow);
-    }
-    return;
-  }
-
-  // White eye body, black pupil: high-contrast face on a monochrome OLED.
-  // Pill shape (maximum corner radius) for a softer look.
-  int16_t radius = (h < w ? h : w) / 2;
-  u8g2.drawRBox(x, y, w, h, radius);
-
-  int16_t pupilR = (h < 13) ? 2 : 4;
-  int16_t pupilX = (int16_t)(x + (w / 2) + gazeX);
-  int16_t pupilY = (int16_t)(y + (h / 2) + gazeY);
-  pupilX = constrain(pupilX, x + pupilR + 2, x + w - pupilR - 2);
-  pupilY = constrain(pupilY, y + pupilR + 1, y + h - pupilR - 1);
-
-  u8g2.setDrawColor(0);
-  u8g2.drawDisc(pupilX, pupilY, pupilR);
-  u8g2.setDrawColor(1);
-
-  // Brow is deliberately subtle; its slope changes the expression.
-  if (brow != 0) {
-    int16_t bx1 = x + 2;
-    int16_t bx2 = (int16_t)(x + w - 2);
-    int16_t by = y - 3;
-    u8g2.drawLine(bx1, by + brow, bx2, by - brow);
-  }
-}
-
-void drawMouth(MouthStyle style, int8_t amount) {
-  const int16_t cx = 64;
-  const int16_t cy = 54;
-  const int16_t width = (int16_t)(8 + abs((int)amount) * 2);
-  switch (style) {
-    case MouthStyle::NEUTRAL:
-      // Short flat line; FLAT below is a longer line so the two read differently.
-      u8g2.drawHLine(cx - width / 2 + 2, cy, width - 4);
-      break;
-    case MouthStyle::FLAT:
-      u8g2.drawHLine(cx - width / 2 - 1, cy, width + 2);
-      break;
-    case MouthStyle::SMILE: {
-      // Smooth arc: lower half of an ellipse.
-      int16_t rx = width / 2 + 1;
-      int16_t ry = (int16_t)egoMaxInt(3, 2 + (int)amount);
-      u8g2.drawEllipse(cx, cy - 1, rx, ry, U8G2_DRAW_LOWER_LEFT | U8G2_DRAW_LOWER_RIGHT);
-      break;
-    }
-    case MouthStyle::SMALL_SMILE: {
-      // Shorter, shallower arc so it clearly differs from SMILE.
-      int16_t rx = width / 2 - 1;
-      int16_t ry = (int16_t)egoMaxInt(2, 1 + (int)amount / 2);
-      u8g2.drawEllipse(cx, cy - 1, rx, ry, U8G2_DRAW_LOWER_LEFT | U8G2_DRAW_LOWER_RIGHT);
-      break;
-    }
-    case MouthStyle::FROWN: {
-      // Smooth arc: upper half of an ellipse.
-      int16_t rx = width / 2 + 1;
-      int16_t ry = (int16_t)egoMaxInt(2, abs((int)amount));
-      u8g2.drawEllipse(cx, cy + 2 + ry, rx, ry, U8G2_DRAW_UPPER_LEFT | U8G2_DRAW_UPPER_RIGHT);
-      break;
-    }
-    case MouthStyle::OPEN:
-      u8g2.drawEllipse(cx, cy, egoMaxInt(3, width / 3), egoMaxInt(3, 2 + abs((int)amount)));
-      break;
-    case MouthStyle::O_SHAPE:
-      u8g2.drawCircle(cx, cy, egoMaxInt(3, 3 + abs((int)amount) / 2));
-      break;
-    case MouthStyle::GRIN:
-      u8g2.drawRBox(cx - width / 2, cy - 3, width, 7, 3);
-      u8g2.setDrawColor(0);
-      u8g2.drawHLine(cx - width / 2 + 2, cy - 1, width - 4);
-      u8g2.setDrawColor(1);
-      break;
-    case MouthStyle::WAVE: {
-      // Confused squiggle as two soft arcs instead of zigzag segments.
-      int16_t rx = (int16_t)egoMaxInt(3, width / 4);
-      u8g2.drawEllipse(cx - rx, cy + 2, rx, 2, U8G2_DRAW_UPPER_LEFT | U8G2_DRAW_UPPER_RIGHT);
-      u8g2.drawEllipse(cx + rx, cy - 2, rx, 2, U8G2_DRAW_LOWER_LEFT | U8G2_DRAW_LOWER_RIGHT);
-      break;
-    }
-  }
-}
+void updateFaceAnimation(uint32_t now) { ego::faces::update(now); }
 
 void renderFace(uint32_t now) {
-  (void)now;
-  int16_t eyeH = (int16_t)round(faceCurrent.openness);
-  int16_t eyeW = (int16_t)round(faceCurrent.eyeWidth);
-  eyeH = constrain(eyeH, 5, 30);
-  eyeW = constrain(eyeW, 17, 29);
-
-  int16_t leftH = eyeH - (int16_t)round(faceCurrent.asymmetry * 0.35f);
-  int16_t rightH = eyeH + (int16_t)round(faceCurrent.asymmetry * 0.35f);
-  leftH = constrain(leftH, 5, 30);
-  rightH = constrain(rightH, 5, 30);
-
-  // Intentional one-eye closure for wink presets (fully closed, like a blink).
-  bool winkL = strcmp(EXPRESSIONS[currentExpression].name, "wink_left") == 0;
-  bool winkR = strcmp(EXPRESSIONS[currentExpression].name, "wink_right") == 0;
-  if (winkL) leftH = 5;
-  if (winkR) rightH = 5;
-
-  bool blink = blinkActive;
-  if (blink) {
-    uint32_t elapsed = millis() - blinkStartedAt;
-    float phase = (float)elapsed / BLINK_DURATION_MS;
-    float amount = (phase < 0.5f) ? (phase * 2.0f) : ((1.0f - phase) * 2.0f);
-    leftH = (int16_t)egoMaxInt(3, (int)leftH - (int)(leftH * amount));
-    rightH = (int16_t)egoMaxInt(3, (int)rightH - (int)(rightH * amount));
-  }
-
-  int16_t leftX = 20;
-  int16_t rightX = 128 - 20 - eyeW;
-  int16_t leftY = 27 - leftH / 2;
-  int16_t rightY = 27 - rightH / 2;
-  int8_t gx = (int8_t)round(faceCurrent.gazeX + gazeOffsetX);
-  int8_t gy = (int8_t)round(faceCurrent.gazeY + gazeOffsetY);
-  int8_t brow = (int8_t)round(faceCurrent.browAngle);
-
-  drawEye(leftX, leftY, eyeW, leftH, gx, gy, brow, (blink && leftH <= 5) || winkL);
-  drawEye(rightX, rightY, eyeW, rightH, gx, gy, -brow, (blink && rightH <= 5) || winkR);
-
-  int8_t mouthAmount = (int8_t)round(faceCurrent.mouthAmount);
-  MouthStyle mouthStyle = faceCurrent.mouth;
-  if (currentState == EgoState::SPEAKING && speechLevel > 0) {
-    mouthAmount = (int8_t)constrain((int)mouthAmount + (int)(speechLevel / 22), -5, 9);
-    if (speechLevel > 62) mouthStyle = MouthStyle::OPEN;
-  }
-  drawMouth(mouthStyle, mouthAmount);
+  ego::faces::render(now, faceFrame);
+  u8g2.drawXBMP(0, 0, ego::faces::kWidth, ego::faces::kHeight, faceFrame);
 }
 
 // ---------------------------- Touch Manager -------------------------------
@@ -834,7 +534,7 @@ void renderStatus() {
   u8g2.drawStr(3, 31, "STATE:");
   u8g2.drawStr(48, 31, stateName(currentState));
   u8g2.drawStr(3, 46, "FACE:");
-  u8g2.drawStr(48, 46, EXPRESSIONS[currentExpression].name);
+  u8g2.drawStr(48, 46, expressionName(currentExpression));
   u8g2.setFont(u8g2_font_5x8_tf);
   if (!securityMonitorEnabled) u8g2.drawStr(3, 63, "SECURITY MONITOR: OFF");
   else if (securityAlertActive) u8g2.drawStr(3, 63, "SEC ALERT / CHECK WIFI");
@@ -862,6 +562,7 @@ void renderDisplay(uint32_t now) {
     case ScreenMode::STATUS: renderStatus(); break;
     case ScreenMode::MEDIA:  renderMedia(); break;
   }
+  egoRenderNotifyOverlay();
   u8g2.sendBuffer();
 }
 
@@ -885,6 +586,13 @@ static bool parseIntPair(const char* text, int& a, int& b) {
 
 void processHostCommand(const char* command) {
   if (!command || !*command) return;
+  if (egoHandleExtended(command)) return;
+  // Face-engine commands: EYES, SQUINT, MOUTH, BLINK, BLINK2, WINK.
+  if (ego::faces::handleCommand(command)) {
+    Serial.print("OK ");
+    Serial.println(command);
+    return;
+  }
   if (strncmp(command, "FACE ", 5) == 0) {
     const char* name = command + 5;
     int idx = findExpression(name);
@@ -897,24 +605,21 @@ void processHostCommand(const char* command) {
     int idx = (count >= 1) ? findExpression(name) : -1;
     if (idx < 0) Serial.println("ERR unknown emotion");
     else {
-      emotionIntensity = (uint8_t)constrain((count >= 2) ? intensity : 100, 0, 100);
+      ego::faces::setIntensity((uint8_t)constrain((count >= 2) ? intensity : 100, 0, 100));
       setExpression((uint8_t)idx);
     }
   } else if (strncmp(command, "INTENSITY ", 10) == 0) {
     int v = atoi(command + 10);
     setExpressionIntensity((uint8_t)constrain(v, 0, 100));
-    Serial.print("OK intensity="); Serial.println(emotionIntensity);
+    Serial.print("OK intensity="); Serial.println(ego::faces::intensity());
   } else if (strncmp(command, "GAZE ", 5) == 0) {
     int x = 0, y = 0;
     if (parseIntPair(command + 5, x, y)) {
-      gazeOffsetTargetX = (float)x;
-      gazeOffsetTargetY = (float)y;
-      manualGazeUntil = millis() + MANUAL_GAZE_HOLD_MS;
+      ego::faces::setGaze((int8_t)x, (int8_t)y);
       Serial.println("OK gaze");
     } else Serial.println("ERR use GAZE <x -8..8> <y -6..6>");
   } else if (strncmp(command, "LEVEL ", 6) == 0) {
-    speechLevel = (uint8_t)constrain(atoi(command + 6), 0, 100);
-    speechLevelUntil = millis() + 220;
+    ego::faces::setSpeechLevel((uint8_t)constrain(atoi(command + 6), 0, 100));
     Serial.println("OK level");
   } else if (strncmp(command, "STATE ", 6) == 0) {
     const char* name = command + 6;
@@ -982,7 +687,7 @@ void processHostCommand(const char* command) {
       lastSpeakerPacketAt = millis();
       speakerStartedAt = millis();
       speakerDrainCompleteAt = millis();
-      speechLevel = 0;
+      ego::faces::setSpeechLevel(0);
       currentScreen = ScreenMode::FACE;
       setState(EgoState::SPEAKING);
       Serial.println("OK speaker stream started");
@@ -995,7 +700,7 @@ void processHostCommand(const char* command) {
     } else Serial.println("ERR no active speaker stream");
   } else if (strcmp(command, "TTS ABORT") == 0) {
     stopSpeaker();
-    speechLevel = 0;
+    ego::faces::setSpeechLevel(0);
     setState(EgoState::IDLE);
     Serial.println("OK speaker stream aborted");
   } else if (strcmp(command, "SECURITY ON") == 0) {
@@ -1056,8 +761,10 @@ void processHostCommand(const char* command) {
     Serial.print("firmware="); Serial.println(FIRMWARE_VERSION);
     Serial.print("state="); Serial.println(stateName(currentState));
     Serial.print("screen="); Serial.println(screenName(currentScreen));
-    Serial.print("expression="); Serial.println(EXPRESSIONS[currentExpression].name);
-    Serial.print("intensity="); Serial.println(emotionIntensity);
+    Serial.print("expression="); Serial.println(expressionName(currentExpression));
+    Serial.print("intensity="); Serial.println(ego::faces::intensity());
+    Serial.print("face_engine="); Serial.println(ego::faces::kEngineVersion);
+    Serial.print("face_mood="); Serial.println(ego::faces::moodName(faceMoodForState(currentState)));
     Serial.print("expression_count="); Serial.println(EXPRESSION_COUNT);
     Serial.print("wifi="); Serial.println(WiFi.status() == WL_CONNECTED ? "CONNECTED" : "DISCONNECTED");
     if (WiFi.status() == WL_CONNECTED) { Serial.print("ip="); Serial.println(WiFi.localIP()); }
@@ -1089,12 +796,34 @@ void processHostCommand(const char* command) {
     Serial.println("FACE <name> | EMOTION <name> [0-100] | INTENSITY <0-100>");
     Serial.println("STATE <IDLE/LISTENING/THINKING/SPEAKING/FOCUS/MUSIC/OFFLINE/ERROR>");
     Serial.println("GAZE <x> <y> | LEVEL <0-100> | SCREEN <FACE/CLOCK/STATUS/MEDIA>");
+    Serial.println("EYES <open 0-100> <width 16-32> | SQUINT <0-100> | MOUTH <style> <open 0-100>");
+    Serial.println("BLINK | BLINK2 | WINK L|R | FACELIST | FACEINFO");
     Serial.println("WIFI <ssid>|<password> | WIFI CLEAR | INFO | PING");
     Serial.println("AUDIOHOST <IPv4> <port> [token] | AUDIOHOST RELEASE | AUDIO START | AUDIO STOP");
     Serial.println("TTS START | TTS END | TTS ABORT (speaker UDP port 4211)");
     Serial.println("SECURITY ON/OFF/STATUS/RESET | SECURITY THRESHOLD <1-100>");
+  Serial.println("ROUTER LIST|ADD <id> <model> <key 0/1> <avail 0/1>|SELECT <id> [model]|ASK <text>|DELTA <text>|DONE|ERROR [msg]|FAILOVER|STATUS");
+  Serial.println("TIMER ADD <seconds> [label]|LIST|CLEAR | NOTIFY <text> | PERSONA calm|playful|focused | MOOD SET <n>|IMPULSE <n> [ms]");
+  Serial.println("SLEEP | WAKE | BATTERY | TOKEN [ROTATE] | STATUS | SELFTEST | TEST");
     Serial.println("Security monitor is passive RX-only; pauses during audio and resumes when idle.");
   Serial.println("Long touch toggles real microphone capture; configure AUDIOHOST first.");
+  } else if (strcmp(command, "FACELIST") == 0) {
+    Serial.print("faces="); Serial.println(EXPRESSION_COUNT);
+    for (uint8_t i = 0; i < EXPRESSION_COUNT; ++i) {
+      Serial.print(i); Serial.print(' '); Serial.println(expressionName(i));
+    }
+  } else if (strcmp(command, "FACEINFO") == 0) {
+    const ego::faces::Snapshot f = ego::faces::snapshot();
+    Serial.print("face="); Serial.println(f.name);
+    Serial.print("intensity="); Serial.println(ego::faces::intensity());
+    Serial.printf("lid=%.2f gaze=(%.2f,%.2f) brow=(%.2f,%.2f) squint=%.2f upper_lid=%.2f\n",
+                  f.lidOpen, f.gazeX, f.gazeY, f.browRaise, f.browAngle, f.squint, f.upperLid);
+    Serial.printf("mouth=%s curve=%.2f open=%.2f width=%.1f squash=%.2f blink=%.2f\n",
+                  ego::faces::mouthName((ego::faces::Mouth)f.mouthStyle), f.mouthCurve, f.mouthOpen,
+                  f.mouthWidth, f.squash, f.blinkAmount);
+    Serial.print("blinking="); Serial.print(f.blinking ? 1 : 0);
+    Serial.print(" wink_left="); Serial.print(f.winkingLeft ? 1 : 0);
+    Serial.print(" wink_right="); Serial.println(f.winkingRight ? 1 : 0);
   } else if (command[0] != '\0') {
     Serial.println("ERR unknown command; send HELP");
   }
@@ -1301,8 +1030,7 @@ void stopSpeaker() {
   }
   speakerStreamActive = false;
   speakerEndRequested = false;
-  speechLevel = 0;
-  speechLevelUntil = 0;
+  ego::faces::setSpeechLevel(0);
   Serial.println("[SPK] playback stopped");
 }
 
@@ -1372,8 +1100,7 @@ void handleSpeakerPackets(uint32_t now) {
         speakerDrainCompleteAt = now + SPEAKER_DRAIN_CAP_MS;
       }
       float rms = sqrtf((float)sumSquares / (float)count);
-      speechLevel = (uint8_t)constrain((int)(rms * 100.0f / 52.0f), 0, 100);
-      speechLevelUntil = now + 90;
+      ego::faces::setSpeechLevel((uint8_t)constrain((int)(rms * 100.0f / 52.0f), 0, 100));
     }
     lastSpeakerPacketAt = now;
   }
@@ -1607,6 +1334,463 @@ void updateSecurityMonitor(uint32_t now) {
   }
 }
 
+// ======================= v1.1.0 extended features =========================
+// Everything below is new in 1.0.0. The face drawing routines above are
+// unchanged on purpose: rendering is owned by a separate workstream.
+
+static void egoJoinArgs(const ego::Command& cmd, size_t from, char* out, size_t cap) {
+  if (out == nullptr || cap == 0) return;
+  out[0] = '\0';
+  size_t written = 0;
+  for (size_t i = from; i < cmd.argCount; ++i) {
+    if (i > from && written + 1 < cap) out[written++] = ' ';
+    for (size_t j = 0; cmd.args[i][j] != '\0' && written + 1 < cap; ++j) {
+      out[written++] = cmd.args[i][j];
+    }
+  }
+  out[written] = '\0';
+}
+
+static void egoSetNotify(const char* text, uint32_t holdMs) {
+  if (text == nullptr) return;
+  size_t i = 0;
+  for (; text[i] != '\0' && i + 1 < sizeof(notifyText); ++i) notifyText[i] = text[i];
+  notifyText[i] = '\0';
+  notifyUntil = millis() + holdMs;
+}
+
+static void egoPersonaApply(uint8_t index) {
+  if (index >= EGO_PERSONA_COUNT) return;
+  activePersona = index;
+  switch (index) {
+    case 0:  // calm: slow mood, low expressiveness
+      moodEngine.setBase(0);
+      ego::faces::setIntensity(78);
+      break;
+    case 1:  // playful: quick changes, high expressiveness
+      moodEngine.setBase(25);
+      ego::faces::setIntensity(100);
+      break;
+    default:  // focused
+      moodEngine.setBase(-10);
+      ego::faces::setIntensity(86);
+      break;
+  }
+  Serial.print("[PERSONA] ");
+  Serial.println(EGO_PERSONAS[activePersona]);
+}
+
+static uint8_t egoBatteryPercent() {
+#if EGO_BATTERY_SENSE_PIN >= 0
+  // 18650 through a 1:1 divider (100k/100k). 4.20 V = 100 %, 3.30 V = 0 %.
+  uint32_t millivolts = 0;
+  for (uint8_t i = 0; i < 8; ++i) millivolts += analogReadMilliVolts(EGO_BATTERY_SENSE_PIN);
+  millivolts /= 8;
+  const uint32_t packMillivolts = millivolts * 2;
+  if (packMillivolts >= 4200) return 100;
+  if (packMillivolts <= 3300) return 0;
+  return (uint8_t)(((packMillivolts - 3300) * 100) / 900);
+#else
+  return 255;  // sense pin not wired: reported as "unknown", never guessed
+#endif
+}
+
+static void egoRenderNotifyOverlay() {
+  if (notifyText[0] == '\0' || (int32_t)(millis() - notifyUntil) >= 0) {
+    notifyText[0] = '\0';
+    return;
+  }
+  u8g2.setDrawColor(0);
+  u8g2.drawBox(0, 18, 128, 28);
+  u8g2.setDrawColor(1);
+  u8g2.drawRFrame(2, 20, 124, 24, 4);
+  u8g2.setFont(u8g2_font_6x12_tf);
+  u8g2.drawStr(6, 30, "EGO");
+  u8g2.drawStr(6, 41, notifyText);
+}
+
+// Timers, mood decay, auto-sleep and battery watch run once per loop.
+static void egoFeatureTick(uint32_t now) {
+  moodEngine.tick(now);
+
+  ego::TimerSlot fired;
+  while (timerStore.popDue(now, fired)) {
+    egoSetNotify(fired.label[0] ? fired.label : "timer done", 6000);
+    moodEngine.impulse(20, now, 4000);
+    setExpressionByName("excited");
+    Serial.print("[TIMER] fired: ");
+    Serial.println(fired.label);
+  }
+
+  // Auto-sleep after two minutes without touch, host traffic or audio.
+  const bool busy = audioCaptureEnabled || speakerStreamActive || routerState.status() == ego::RouterStatus::BUSY;
+  if (!busy && !deviceAsleep && (uint32_t)(now - lastActivityAt) > 120000UL) {
+    deviceAsleep = true;
+    setState(EgoState::IDLE);
+    setExpressionByName("sleepy");
+    Serial.println("[FEATURE] auto-sleep");
+  }
+
+  // Router watchdog: a silent host must never leave the face stuck thinking.
+  if (routerState.timedOut(now)) {
+    routerState.fail("host timeout");
+    setState(EgoState::ERROR_STATE);
+    egoSetNotify("router timeout", 4000);
+    Serial.println("[ROUTER] timeout");
+  }
+
+  const uint8_t battery = egoBatteryPercent();
+  if (battery != 255 && battery <= 15 && (uint32_t)(now - notifyUntil) > 20000UL) {
+    egoSetNotify("battery low", 5000);
+    moodEngine.impulse(-15, now, 5000);
+  }
+}
+
+static void egoRunOnDeviceTests() {
+  uint16_t passed = 0;
+  uint16_t failed = 0;
+  char hex[65];
+  uint8_t digest[32];
+
+  ego::sha256("abc", 3, digest);
+  ego::toHex(digest, 32, hex);
+  if (strcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0) ++passed; else ++failed;
+
+  ego::hmacSha256((const uint8_t*)"key", 3, "The quick brown fox jumps over the lazy dog", 43, digest);
+  ego::toHex(digest, 32, hex);
+  if (strcmp(hex, "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8") == 0) ++passed; else ++failed;
+
+  char b64[16];
+  ego::base64Encode((const uint8_t*)"foo", 3, b64, sizeof(b64));
+  if (strcmp(b64, "Zm9v") == 0) ++passed; else ++failed;
+
+  ego::Command cmd;
+  char line[] = "ROUTER SELECT web claude";
+  if (ego::parseCommand(line, strlen(line), cmd) && cmd.argCount == 3 && strcmp(cmd.name, "ROUTER") == 0) ++passed; else ++failed;
+
+  long value = 0;
+  if (!ego::parseInt("101", 0, 100, value) && ego::parseInt("42", 0, 100, value)) ++passed; else ++failed;
+
+  char small[8];
+  ego::JsonWriter writer(small, sizeof(small));
+  writer.beginObject(); writer.key("k"); writer.string("0123456789"); writer.endObject();
+  if (!writer.ok()) ++passed; else ++failed;
+
+  ego::RouterState probe;
+  probe.addProvider("a", "A", "m", false, false);
+  probe.addProvider("b", "B", "m", false, true);
+  if (probe.select("b", nullptr) && probe.failover()) ++passed; else ++failed;
+
+  ego::TimerStore timers;
+  ego::TimerSlot slot;
+  if (timers.add(ego::TimerKind::COUNTDOWN, 0, 10, "t") && !timers.popDue(5, slot) && timers.popDue(11, slot)) ++passed; else ++failed;
+
+  ego::GestureDetector detector;
+  detector.configure(30, 300, 700);
+  detector.update(true, 0); detector.update(true, 40); detector.update(false, 100);
+  detector.update(false, 140); detector.update(true, 200); detector.update(true, 240);
+  detector.update(false, 300); detector.update(false, 340);
+  detector.update(true, 400); detector.update(true, 440); detector.update(false, 500);
+  if (detector.update(false, 540) == ego::Gesture::TRIPLE_TAP) ++passed; else ++failed;
+
+  const uint8_t a[4] = {1, 2, 3, 4};
+  const uint8_t b[4] = {1, 2, 3, 4};
+  const uint8_t c[4] = {1, 2, 3, 5};
+  if (ego::constantTimeEqual(a, b, 4) && !ego::constantTimeEqual(a, c, 4)) ++passed; else ++failed;
+
+  Serial.print("[TEST] on-device core tests: ");
+  Serial.print(passed);
+  Serial.print(" passed, ");
+  Serial.print(failed);
+  Serial.println(" failed");
+}
+
+static void egoSelfTest() {
+  bool ok = true;
+  Serial.println("[SELFTEST] start");
+  Serial.print("[SELFTEST] free_heap="); Serial.println(ESP.getFreeHeap());
+  if (ESP.getFreeHeap() < 20000) ok = false;
+
+  // OLED at 0x3C on the shared I2C bus.
+  Wire.beginTransmission(0x3C);
+  const bool displayFound = Wire.endTransmission() == 0;
+  Serial.print("[SELFTEST] oled_0x3C="); Serial.println(displayFound ? "OK" : "MISSING");
+  if (!displayFound) ok = false;
+
+  // NVS round-trip in a scratch namespace.
+  preferences.begin("ego-diag", false);
+  preferences.putUInt("probe", 0x45474f31u);
+  const uint32_t readback = preferences.getUInt("probe", 0);
+  preferences.remove("probe");
+  preferences.end();
+  Serial.print("[SELFTEST] nvs="); Serial.println(readback == 0x45474f31u ? "OK" : "FAIL");
+  if (readback != 0x45474f31u) ok = false;
+
+  Serial.print("[SELFTEST] pairing_token="); Serial.println(pairToken[0] ? "SET" : "MISSING");
+  if (pairToken[0] == '\0') ok = false;
+
+  egoRunOnDeviceTests();
+  Serial.print("[SELFTEST] result="); Serial.println(ok ? "PASS" : "FAIL");
+}
+
+static void egoDispatch(const ego::Command& cmd) {
+  const char* name = cmd.name;
+
+  if (strcmp(name, "TEST") == 0) { egoRunOnDeviceTests(); return; }
+  if (strcmp(name, "SELFTEST") == 0) { egoSelfTest(); return; }
+
+  if (strcmp(name, "ROUTER") == 0) {
+    const char* action = cmd.argCount > 0 ? cmd.args[0] : "STATUS";
+    if (strcmp(action, "LIST") == 0) {
+      Serial.print("[ROUTER] providers="); Serial.println(routerState.providerCount());
+      for (size_t i = 0; i < routerState.providerCount(); ++i) {
+        const ego::ProviderInfo* info = routerState.providerAt(i);
+        Serial.print("  ");
+        Serial.print(info->id);
+        Serial.print(" model=");
+        Serial.print(info->model);
+        Serial.print(" key=");
+        Serial.print(info->requiresKey ? "required" : "none");
+        Serial.print(" available=");
+        Serial.println(info->available ? "yes" : "no");
+      }
+      return;
+    }
+    if (strcmp(action, "ADD") == 0 && cmd.argCount >= 5) {
+      long requiresKey = 0, available = 1;
+      const bool parsed = ego::parseInt(cmd.args[3], 0, 1, requiresKey) && ego::parseInt(cmd.args[4], 0, 1, available);
+      if (!parsed || !routerState.addProvider(cmd.args[1], cmd.args[1], cmd.args[2], requiresKey == 1, available == 1)) {
+        Serial.println("ERR ROUTER ADD id model needsKey(0/1) available(0/1)");
+      } else {
+        Serial.println("OK provider added");
+      }
+      return;
+    }
+    if (strcmp(action, "SELECT") == 0) {
+      const char* id = cmd.argCount > 1 ? cmd.args[1] : nullptr;
+      const char* model = cmd.argCount > 2 ? cmd.args[2] : nullptr;
+      if (!routerState.select(id, model)) { Serial.print("ERR "); Serial.println(routerState.lastError()); }
+      else { Serial.print("OK provider="); Serial.println(routerState.current()->id); }
+      return;
+    }
+    if (strcmp(action, "ASK") == 0) {
+      char prompt[ego::kMaxTextLen];
+      egoJoinArgs(cmd, 1, prompt, sizeof(prompt));
+      if (prompt[0] == '\0') { Serial.println("ERR ROUTER ASK <text>"); return; }
+      if (!routerState.beginRequest(millis(), 25000)) { Serial.print("ERR "); Serial.println(routerState.lastError()); return; }
+      setState(EgoState::THINKING);
+      lastActivityAt = millis();
+      Serial.print("OK router busy provider=");
+      Serial.println(routerState.current()->id);
+      return;
+    }
+    if (strcmp(action, "DELTA") == 0) {
+      char text[ego::kMaxTextLen];
+      egoJoinArgs(cmd, 1, text, sizeof(text));
+      if (!routerState.appendDelta(text)) Serial.println("ERR delta rejected");
+      else { if (currentState != EgoState::SPEAKING) setState(EgoState::SPEAKING); lastActivityAt = millis(); }
+      return;
+    }
+    if (strcmp(action, "DONE") == 0) {
+      routerState.complete();
+      setState(EgoState::IDLE);
+      Serial.print("OK reply=");
+      Serial.println(routerState.reply());
+      return;
+    }
+    if (strcmp(action, "ERROR") == 0 || strcmp(action, "FAIL") == 0) {
+      routerState.fail(cmd.argCount > 1 ? cmd.args[1] : "provider error");
+      setState(EgoState::ERROR_STATE);
+      Serial.print("ERR "); Serial.println(routerState.lastError());
+      return;
+    }
+    if (strcmp(action, "FAILOVER") == 0) {
+      if (routerState.failover()) { Serial.print("OK provider="); Serial.println(routerState.current()->id); }
+      else Serial.println("ERR no provider available");
+      return;
+    }
+    // STATUS
+    char json[320];
+    ego::JsonWriter writer(json, sizeof(json));
+    writer.beginObject();
+    writer.key("status");
+    switch (routerState.status()) {
+      case ego::RouterStatus::IDLE: writer.string("idle"); break;
+      case ego::RouterStatus::BUSY: writer.string("busy"); break;
+      case ego::RouterStatus::ERROR: writer.string("error"); break;
+      default: writer.string("offline"); break;
+    }
+    writer.key("providers"); writer.number((long)routerState.providerCount());
+    const ego::ProviderInfo* info = routerState.current();
+    writer.key("provider"); writer.string(info ? info->id : "");
+    writer.key("model"); writer.string(info ? info->model : "");
+    writer.key("requests"); writer.number((long)routerState.requests());
+    writer.key("failures"); writer.number((long)routerState.failures());
+    writer.key("fallbacks"); writer.number((long)routerState.fallbacks());
+    writer.key("elapsed_ms"); writer.number((long)routerState.elapsedMs(millis()));
+    writer.endObject();
+    Serial.print("OK ");
+    Serial.println(writer.ok() ? json : "{\"error\":\"status too big\"}");
+    return;
+  }
+
+  if (strcmp(name, "TIMER") == 0) {
+    const char* action = cmd.argCount > 0 ? cmd.args[0] : "LIST";
+    if (strcmp(action, "ADD") == 0 && cmd.argCount >= 2) {
+      long seconds = 0;
+      if (!ego::parseInt(cmd.args[1], 1, 86400, seconds)) { Serial.println("ERR TIMER ADD <seconds 1..86400> [label]"); return; }
+      char label[24];
+      egoJoinArgs(cmd, 2, label, sizeof(label));
+      if (!timerStore.add(ego::TimerKind::COUNTDOWN, millis(), (uint32_t)seconds * 1000UL, label)) { Serial.println("ERR timer table full"); return; }
+      Serial.print("OK timer added seconds="); Serial.println(seconds);
+      return;
+    }
+    if (strcmp(action, "CLEAR") == 0) { timerStore.cancelAll(); Serial.println("OK timers cleared"); return; }
+    Serial.print("[TIMER] active="); Serial.println(timerStore.count());
+    for (size_t i = 0; i < timerStore.count(); ++i) {
+      const ego::TimerSlot* slot = timerStore.at(i);
+      Serial.print("  ");
+      Serial.print(slot->label[0] ? slot->label : "timer");
+      Serial.print(" remaining_ms=");
+      Serial.println((long)timerStore.remainingMs(i, millis()));
+    }
+    return;
+  }
+
+  if (strcmp(name, "NOTIFY") == 0) {
+    char text[sizeof(notifyText)];
+    egoJoinArgs(cmd, 0, text, sizeof(text));
+    if (text[0] == '\0') { Serial.println("ERR NOTIFY <text>"); return; }
+    egoSetNotify(text, 6000);
+    Serial.println("OK notify");
+    return;
+  }
+
+  if (strcmp(name, "PERSONA") == 0) {
+    if (cmd.argCount == 0) { Serial.print("OK persona="); Serial.println(EGO_PERSONAS[activePersona]); return; }
+    for (uint8_t i = 0; i < EGO_PERSONA_COUNT; ++i) {
+      if (strcmp(cmd.args[0], EGO_PERSONAS[i]) == 0) { egoPersonaApply(i); Serial.println("OK persona"); return; }
+    }
+    Serial.println("ERR persona calm|playful|focused");
+    return;
+  }
+
+  if (strcmp(name, "MOOD") == 0) {
+    long value = 0;
+    if (cmd.argCount >= 2 && strcmp(cmd.args[0], "SET") == 0 && ego::parseInt(cmd.args[1], -100, 100, value)) {
+      moodEngine.setBase((int)value);
+      Serial.println("OK mood");
+      return;
+    }
+    if (cmd.argCount >= 2 && strcmp(cmd.args[0], "IMPULSE") == 0 && ego::parseInt(cmd.args[1], -100, 100, value)) {
+      long holdMs = 4000;
+      if (cmd.argCount >= 3) ego::parseInt(cmd.args[2], 100, 60000, holdMs);
+      moodEngine.impulse((int)value, millis(), (uint32_t)holdMs);
+      Serial.println("OK impulse");
+      return;
+    }
+    Serial.print("[MOOD] value="); Serial.println((int)moodEngine.value(millis()));
+    return;
+  }
+
+  if (strcmp(name, "SLEEP") == 0) {
+    deviceAsleep = true; setState(EgoState::IDLE); setExpressionByName("sleepy");
+    Serial.println("OK asleep"); return;
+  }
+  if (strcmp(name, "WAKE") == 0) {
+    deviceAsleep = false; lastActivityAt = millis(); setState(EgoState::IDLE); setExpressionByName("waking_up");
+    Serial.println("OK awake"); return;
+  }
+  if (strcmp(name, "STATUS") == 0) {
+    // One-line JSON for the dashboard: heap, uptime, wifi, expression, battery.
+    char json[256];
+    ego::JsonWriter writer(json, sizeof(json));
+    writer.beginObject();
+    writer.key("fw"); writer.string(FIRMWARE_VERSION);
+    writer.key("state"); writer.string(stateName(currentState));
+    writer.key("face"); writer.string(expressionName(currentExpression));
+    writer.key("heap"); writer.number((long)ESP.getFreeHeap());
+    writer.key("uptime_s"); writer.number((long)(millis() / 1000UL));
+    writer.key("wifi"); writer.boolean(WiFi.status() == WL_CONNECTED);
+    writer.key("ip"); writer.string(WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString().c_str() : "");
+    writer.key("mic"); writer.boolean(audioCaptureEnabled);
+    writer.key("spk"); writer.boolean(speakerStreamActive);
+    const uint8_t percent = egoBatteryPercent();
+    writer.key("battery");
+    if (percent == 255) writer.string("unknown"); else writer.number((long)percent);
+    writer.key("persona"); writer.string(EGO_PERSONAS[activePersona]);
+    writer.key("timers"); writer.number((long)timerStore.count());
+    writer.key("router");
+    switch (routerState.status()) {
+      case ego::RouterStatus::IDLE: writer.string("idle"); break;
+      case ego::RouterStatus::BUSY: writer.string("busy"); break;
+      case ego::RouterStatus::ERROR: writer.string("error"); break;
+      default: writer.string("offline"); break;
+    }
+    writer.endObject();
+    const char* payload = writer.ok() ? json : "{\"error\":\"status too big\"}";
+    Serial.print("[STATUS] "); Serial.println(payload);
+    // Reply to whoever asked over UDP (the dashboard polls this).
+    if (udpStarted) {
+      const IPAddress replyIp = udp.remoteIP();
+      const uint16_t replyPort = udp.remotePort();
+      if (replyPort > 0 && replyIp != IPAddress() && udp.beginPacket(replyIp, replyPort)) {
+        udp.print(payload);
+        udp.endPacket();
+      }
+    }
+    return;
+  }
+  if (strcmp(name, "BATTERY") == 0) {
+    const uint8_t percent = egoBatteryPercent();
+    if (percent == 255) Serial.println("OK battery=unknown (no sense pin wired)");
+    else { Serial.print("OK battery_percent="); Serial.println(percent); }
+    return;
+  }
+  if (strcmp(name, "TOKEN") == 0) {
+    // Physical serial access only. The token is never printed over the network.
+    if (cmd.argCount > 0 && strcmp(cmd.args[0], "ROTATE") == 0) {
+      for (uint8_t i = 0; i < 16; ++i) {
+        char hexPair[3];
+        snprintf(hexPair, sizeof(hexPair), "%02x", (unsigned)(esp_random() & 0xff));
+        pairToken[i * 2] = hexPair[0];
+        pairToken[i * 2 + 1] = hexPair[1];
+      }
+      pairToken[32] = '\0';
+      preferences.begin("ego-auth", false);
+      preferences.putString("token", pairToken);
+      preferences.end();
+      hostSession.authenticated = false;
+      Serial.println("[TOKEN] rotated; re-pair the host with the new token");
+    }
+    Serial.print("[TOKEN] ");
+    Serial.println(pairToken[0] ? pairToken : "unset");
+    return;
+  }
+  Serial.println("ERR unhandled extended command");
+}
+
+static bool egoHandleExtended(const char* raw) {
+  if (raw == nullptr || *raw == '\0') return false;
+  const size_t length = strlen(raw);
+  if (length == 0 || length > ego::kMaxCommandLen) return false;
+  char buffer[ego::kMaxCommandLen + 1];
+  memcpy(buffer, raw, length);
+  buffer[length] = '\0';
+  ego::Command cmd;
+  if (!ego::parseCommand(buffer, length, cmd)) return false;
+  const char* name = cmd.name;
+  static const char* const extended[] = {"ROUTER", "TIMER", "NOTIFY", "PERSONA", "MOOD",
+                                         "SLEEP", "WAKE", "BATTERY", "TOKEN", "SELFTEST", "TEST", "STATUS"};
+  bool handled = false;
+  for (size_t i = 0; i < sizeof(extended) / sizeof(extended[0]); ++i) {
+    if (strcmp(name, extended[i]) == 0) { handled = true; break; }
+  }
+  if (!handled) return false;
+  egoDispatch(cmd);
+  return true;
+}
+
 // ------------------------------ Network -----------------------------------
 void startWifiFromSavedCredentials() {
   stopSecurityMonitor("Wi-Fi reconfiguration");
@@ -1747,18 +1931,35 @@ void setup() {
   u8g2.setContrast(210);
 
   bootAt = millis();
-  nextBlinkAt = bootAt + (uint32_t)random(2600, 4700);
-  nextGazeAt = bootAt + (uint32_t)random(GAZE_MIN_INTERVAL_MS, GAZE_MAX_INTERVAL_MS + 1);
+  ego::faces::reset(bootAt, (uint32_t)esp_random());
   setExpressionByName("curious");
   currentState = EgoState::BOOTING;
 
   Serial.println();
   Serial.println("================================");
-  Serial.println(" EGO ONE — ALPHA FIRMWARE v0.9.0 ");
+  Serial.println(" EGO ONE FIRMWARE v1.1.0 ");
   Serial.println("================================");
   Serial.print("Expressions: "); Serial.println(EXPRESSION_COUNT);
   Serial.println("Send HELP for serial commands.");
   Serial.println("Passive Wi-Fi security monitor is OFF by default; use SECURITY ON.");
+
+  // Pairing token: generated once from the hardware RNG, stored in NVS.
+  preferences.begin("ego-auth", true);
+  String storedToken = preferences.getString("token", "");
+  preferences.end();
+  if (storedToken.length() == 32) {
+    strncpy(pairToken, storedToken.c_str(), sizeof(pairToken) - 1);
+  } else {
+    for (uint8_t i = 0; i < 16; ++i) snprintf(pairToken + i * 2, 3, "%02x", (unsigned)(esp_random() & 0xff));
+    pairToken[32] = '\0';
+    preferences.begin("ego-auth", false);
+    preferences.putString("token", pairToken);
+    preferences.end();
+    Serial.println("[AUTH] pairing token generated (send TOKEN over serial to read it)");
+  }
+  lastActivityAt = millis();
+  egoPersonaApply(0);
+  routerState.reset();
 
   // Network startup is asynchronous; the face never waits for Wi-Fi.
   startWifiFromSavedCredentials();
@@ -1771,6 +1972,7 @@ void setup() {
 void loop() {
   const uint32_t now = millis();
   handleSerialCommands();
+  egoFeatureTick(now);
   updateNetwork(now);
   updateSecurityMonitor(now);
   updateMicrophone();

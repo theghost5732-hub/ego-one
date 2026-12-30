@@ -3,11 +3,14 @@ import unittest
 
 SRC = Path(__file__).resolve().parent / 'EGO_One_Alpha_v0_9_0.ino'
 CODE = SRC.read_text(encoding='utf-8')
+FACE_DIR = Path(__file__).resolve().parent / 'src'
+FACE = (FACE_DIR / 'ego_faces.cpp').read_text(encoding='utf-8')
+FACE_H = (FACE_DIR / 'ego_faces.h').read_text(encoding='utf-8')
 
 class FirmwareRegression(unittest.TestCase):
     def test_version(self):
-        self.assertIn('FIRMWARE_VERSION[] = "0.9.0"', CODE)
-        self.assertIn('ALPHA FIRMWARE v0.9.0', CODE)
+        self.assertIn('FIRMWARE_VERSION[] = "1.1.0"', CODE)
+        self.assertIn('EGO ONE FIRMWARE v1.1.0', CODE)
     def test_classic_esp32_i2s_ports_separate(self):
         self.assertIn('MIC_I2S_PORT = I2S_NUM_1', CODE)
         self.assertIn('SPEAKER_I2S_PORT = I2S_NUM_0', CODE)
@@ -51,31 +54,57 @@ class FirmwareRegression(unittest.TestCase):
     def test_no_deauth_or_jamming_transmitter(self):
         self.assertNotIn('WIFI_REASON_', CODE)
         self.assertNotIn('esp_wifi_80211_tx', CODE)
+    def test_face_engine_module_present(self):
+        self.assertIn('#include "src/ego_faces.h"', CODE)
+        self.assertIn('kExpressionCount = 50', FACE_H)
+        self.assertIn('kEngineVersion = "1.0.0"', FACE_H)
+
     def test_50_expression_presets_retained(self):
-        self.assertIn('EXPRESSION_COUNT', CODE)
-        self.assertIn('"curious"', CODE)
         import re as _re
-        rows = _re.findall(r'^\s*\{"[a-z_]+",\s*\d+,\d+,', CODE, _re.M)
+        rows = _re.findall(r'^\s*\{"[a-z_]+",\s*\d+,\d+,', FACE, _re.M)
         self.assertEqual(len(rows), 50)
-    def test_v090_furious_not_grinning(self):
-        row = next(l for l in CODE.splitlines() if '"furious"' in l)
-        self.assertIn('MouthStyle::OPEN', row)
-        self.assertNotIn('MouthStyle::GRIN', row)
-    def test_v090_wink_fully_closes(self):
-        self.assertIn('bool winkL = strcmp', CODE)
-        self.assertIn('(blink && leftH <= 5) || winkL', CODE)
-        self.assertIn('(blink && rightH <= 5) || winkR', CODE)
-    def test_v090_heart_eyes_for_love(self):
-        self.assertIn('void drawHeart(int16_t cx, int16_t cy, int16_t r) {', CODE)
-        self.assertIn('u8g2.drawTriangle(cx - 2 * r', CODE)
-    def test_v090_pill_eye_radius(self):
-        self.assertIn('int16_t radius = (h < w ? h : w) / 2;', CODE)
-    def test_v090_smooth_arc_mouths(self):
-        self.assertIn('U8G2_DRAW_LOWER_LEFT | U8G2_DRAW_LOWER_RIGHT', CODE)
-        self.assertIn('U8G2_DRAW_UPPER_LEFT | U8G2_DRAW_UPPER_RIGHT', CODE)
-    def test_v090_softer_motion(self):
-        self.assertIn('expf(-(float)dt / 180.0f)', CODE)
-        self.assertIn('BLINK_DURATION_MS   = 220', CODE)
+        self.assertIn('"curious"', FACE)
+        self.assertIn('"laughing"', FACE)
+
+    def test_firmware_delegates_face_to_engine(self):
+        self.assertIn('ego::faces::update(now)', CODE)
+        self.assertIn('ego::faces::render(now, faceFrame)', CODE)
+        self.assertIn('u8g2.drawXBMP(0, 0, ego::faces::kWidth, ego::faces::kHeight, faceFrame)', CODE)
+        self.assertIn('ego::faces::setMood(faceMoodForState(currentState))', CODE)
+
+    def test_face_engine_has_no_arduino_dependency(self):
+        # The host preview tool compiles this same file, so it must stay pure C++.
+        for token in ('#include <Arduino.h>', 'U8g2', 'Serial.', 'millis()'):
+            self.assertNotIn(token, FACE)
+        self.assertIn('#include <math.h>', FACE)
+
+    def test_face_engine_is_antialiased(self):
+        self.assertIn('constexpr int SS = 4;', FACE)
+        self.assertIn('kBayer', FACE)
+        self.assertIn('fillLens', FACE)
+
+    def test_face_engine_animates_lids_and_saccades(self):
+        self.assertIn('blinkCurve', FACE)
+        self.assertIn('scheduleNextBlink', FACE)
+        self.assertIn('gNextWanderAt', FACE)
+        self.assertIn('lidSlant', FACE)
+        self.assertIn('gSquashVel', FACE)
+
+    def test_heart_eyes_for_love(self):
+        self.assertIn('void fillHeart(', FACE)
+        self.assertIn('FlagHeartEyes', FACE)
+
+    def test_wink_fully_closes_eye(self):
+        self.assertIn('if (gWinkLeft) openL = 0.0f;', FACE)
+        self.assertIn('if (gWinkRight) openR = 0.0f;', FACE)
+
+    def test_face_previews_are_committed(self):
+        root = Path(__file__).resolve().parent.parent.parent
+        previews = sorted((root / 'preview' / 'expressions').glob('*_x6.png'))
+        self.assertGreaterEqual(len(previews), 50)
+        strips = sorted((root / 'preview' / 'anim').glob('*_strip.png'))
+        self.assertGreaterEqual(len(strips), 5)
+
     def test_nonblocking_main_loop_retained(self):
         body = CODE.split('void loop() {',1)[1].split('\n}',1)[0]
         for call in ('handleSerialCommands()', 'updateNetwork(now)', 'updateMicrophone()', 'updateSpeaker(now)', 'updateTouch(now)', 'updateFaceAnimation(now)'):
