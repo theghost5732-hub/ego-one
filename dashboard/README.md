@@ -48,6 +48,12 @@ changed and the dashboard is stale, and the test suite runs it.
   Intensity slider, gaze pad, state buttons, screen switcher.
 * **MEDIA frame** - push the current frame to the robot's screen as a real
   1025-byte packet (1 type byte + 1024-byte XBM). The robot switches to the MEDIA screen.
+* **MQTT channel** - the bridge can connect to the same broker the robot uses
+  (`--mqtt-host/--mqtt-port/--mqtt-user/--mqtt-pass`, TLS by default), subscribe to
+  `ego/+/status` and `ego/+/cmd`, show the last message with its timestamp, and publish
+  commands to `ego/<id>/cmd` wrapped in `AUTH <token>`. The UI can send its commands
+  over MQTT instead of UDP with one toggle. Plain TCP and unverified TLS exist only for
+  a local test broker and are labelled as test in the UI.
 * **Robot router** - firmware v1.1.0 has its own model router. The dashboard sends
   `ROUTER LIST / STATUS / FAILOVER / ADD / SELECT` for real, and the chat can stream
   its answer through the robot (`ROUTER ASK` -> `ROUTER DELTA`... -> `ROUTER DONE`), so
@@ -90,6 +96,10 @@ letting the robot drop them.
 
 ```
 python3 dashboard/server/ego_bridge.py --help
+
+  --mqtt-host broker.example --mqtt-port 8883   also mirror/reach the robot over MQTT
+  --mqtt-user U --mqtt-pass P                   broker credentials (never in git)
+  --mqtt-plain / --mqtt-insecure                local test broker only
 
   --robot 192.168.1.50      robot IP (or discover it in the dashboard)
   --udp-port 4210           control port

@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[2]
 DASH = ROOT / "dashboard"
 sys.path.insert(0, str(DASH / "tools"))
 sys.path.insert(0, str(DASH / "server"))
+sys.path.insert(0, str(DASH / "tests"))
 
 from mock_robot import MockRobot  # noqa: E402
 
@@ -86,7 +87,7 @@ class BridgeTest(unittest.TestCase):
         self.post("/api/ping", {})
         state = self.get("/api/state")
         self.assertTrue(state["robot"]["online"])
-        self.assertEqual(state["robot"]["pong"]["version"], "0.9.0")
+        self.assertEqual(state["robot"]["pong"]["version"], "1.4.0")
         self.assertIsNotNone(state["robot"]["rtt_ms"])
 
     def test_02_command_reaches_the_robot(self):
@@ -119,7 +120,7 @@ class BridgeTest(unittest.TestCase):
                 break
             time.sleep(0.1)
         self.assertEqual(state["telemetry"]["tier"], "serial")
-        self.assertEqual(info["firmware"], "0.9.0")
+        self.assertEqual(info["firmware"], "1.4.0")
         self.assertIn("uptime_ms", info)
         self.assertEqual(info["udp_port"], "4210")
 
@@ -139,7 +140,7 @@ class BridgeTest(unittest.TestCase):
                 break
             time.sleep(0.1)
         info = state["telemetry"]["info"]
-        self.assertEqual(info.get("fw"), "0.9.0")
+        self.assertEqual(info.get("fw"), "1.4.0")
         self.assertEqual(info.get("battery"), "unknown")
         self.assertIn(info.get("router"), ("idle", "busy", "error", "offline"))
         self.assertIsNotNone(state["telemetry"]["status_age_s"])
@@ -179,6 +180,98 @@ class BridgeTest(unittest.TestCase):
         with urllib.request.urlopen(self.base + "/gen/firmware.js", timeout=5) as r:
             fw = r.read().decode()
         self.assertIn("window.EGO_FW", fw)
+
+
+class MqttChannelTest(unittest.TestCase):
+    """The bridge's MQTT channel: subscribe, receive, publish commands."""
+
+    @classmethod
+    def setUpClass(cls):
+        from fake_broker import FakeBroker
+        cls.broker = FakeBroker()
+        cls.http_port = free_tcp_port()
+        cls.udp_port = free_port()
+        cls.robot = MockRobot(port=cls.udp_port).start()
+        cls.bridge = subprocess.Popen(
+            [sys.executable, str(DASH / "server" / "ego_bridge.py"),
+             "--robot", "127.0.0.1", "--udp-port", str(cls.udp_port),
+             "--http-port", str(cls.http_port),
+             "--mqtt-host", "127.0.0.1", "--mqtt-port", str(cls.broker.port), "--mqtt-plain"],
+        )
+        cls.base = f"http://127.0.0.1:{cls.http_port}"
+        for _ in range(80):
+            try:
+                urllib.request.urlopen(cls.base + "/api/mqtt/state", timeout=1).read()
+                break
+            except Exception:
+                time.sleep(0.1)
+        cls.broker.connected.wait(timeout=5)
+        time.sleep(0.4)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.bridge.terminate()
+        try:
+            cls.bridge.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            cls.bridge.kill()
+        cls.broker.stop()
+        cls.robot.stop()
+
+    def get(self, path):
+        with urllib.request.urlopen(self.base + path, timeout=5) as r:
+            return json.loads(r.read().decode())
+
+    def post(self, path, payload):
+        req = urllib.request.Request(self.base + path, data=json.dumps(payload).encode(),
+                                     headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return json.loads(r.read().decode())
+
+    def test_01_subscribes_to_the_robot_topics(self):
+        self.assertIn("ego/+/status", self.broker.subscriptions)
+        self.assertIn("ego/+/cmd", self.broker.subscriptions)
+
+    def wait_for_device(self, timeout=5.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            state = self.get("/api/mqtt/state")
+            if state.get("device"):
+                return state
+            time.sleep(0.1)
+        return self.get("/api/mqtt/state")
+
+    def test_02_status_message_becomes_telemetry(self):
+        self.broker.push("ego/dev42/status", json.dumps({
+            "fw": "1.4.0", "state": "IDLE", "face": "calm", "heap": 120000,
+            "uptime_s": 99, "wifi": True, "ip": "192.168.1.9", "battery": "unknown",
+            "persona": "calm", "timers": 0, "router": "idle", "mqtt": "on", "ws": "off",
+        }))
+        state = self.wait_for_device()
+        self.assertEqual(state.get("device"), "dev42", state)
+
+    def test_03_command_published_over_mqtt(self):
+        result = self.post("/api/mqtt/send", {"command": "FACE happy"})
+        self.assertTrue(result["ok"])
+        time.sleep(0.4)
+        self.assertTrue(any(t == "ego/dev42/cmd" and p == "FACE happy"
+                            for t, p in self.broker.published))
+
+    def test_04_ui_transport_switch(self):
+        self.post("/api/command", {"command": "STATE THINKING", "transport": "mqtt"})
+        time.sleep(0.4)
+        self.assertTrue(any(p == "STATE THINKING" for _, p in self.broker.published))
+
+    def test_05_bad_transport_is_rejected(self):
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.post("/api/command", {"command": "PING", "transport": "carrier-pigeon"})
+        self.assertEqual(ctx.exception.code, 400)
+
+    def test_06_state_reports_connection(self):
+        state = self.get("/api/mqtt/state")
+        self.assertTrue(state["mqtt"]["connected"])
+        self.assertEqual(state["mqtt"]["port"], self.broker.port)
+        self.assertFalse(state["mqtt"]["tls"])
 
 
 class RobotRouterTest(unittest.TestCase):
