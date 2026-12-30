@@ -48,36 +48,57 @@ Limits that are enforced in code, not by convention:
 `STATUS` (separate command) returns robot telemetry as one JSON line over UDP:
 `fw, state, face, heap, uptime_s, wifi, ip, mic, spk, battery, persona, timers, router`.
 
-## 2. Host side
+## 2. Host side: what `dashboard/server/ego_bridge.py` actually does
 
-`dashboard/server/ego_bridge.py` (standard library only) is the bridge that
-ships with the repo today:
+The bridge in this repository is the implemented half. Standard library only,
+binds `127.0.0.1` by default, one JSON API and one protocol client.
 
-- serves the dashboard and a JSON API on localhost;
-- speaks the robot protocol: UDP 4210 control, PING/PONG telemetry, LAN discovery by broadcast PING, MEDIA frames, optional serial;
-- wraps every command in `AUTH <token> <command>` when a pairing token is configured;
-- keeps a provider list in `dashboard/config/bridge.json` (git-ignored, because it holds the robot IP and token) and chats through an OpenAI-compatible endpoint.
+**Robot side (implemented):**
+- UDP control channel on 4210 (`PING`/`PONG` telemetry, LAN discovery by broadcast `PING`, command send);
+- every command wrapped in `AUTH <token> <command>` when a pairing token is configured;
+- `MEDIA` frames (1 type byte + 1024-byte XBM) to the screen;
+- optional serial link at 115200 for the commands UDP does not carry;
+- `STATUS` JSON parsed into the dashboard when the firmware answers it.
 
-Run it:
+**HTTP API (implemented, all on localhost):**
 
-```bash
-python3 dashboard/server/ego_bridge.py --robot 192.168.1.50 --token <pairing-token>
-# then open http://127.0.0.1:8080/
-```
+| Route | Purpose |
+|---|---|
+| `GET /api/state`, `/api/logs`, `/api/events` | current robot state, log tail, server-sent events |
+| `POST /api/command`, `/api/commands` | send one command / a batch |
+| `POST /api/ping`, `/api/discover` | liveness, LAN discovery |
+| `POST /api/robot`, `/api/serial`, `/api/serial/command` | switch transport, serial passthrough |
+| `POST /api/media` | push a 1024-byte frame |
+| `POST /api/models`, `/api/models/active`, `/api/models/probe` | provider list, active provider, reachability probe |
+| `POST /api/chat`, `/api/router` | chat through the active provider, router control |
 
-## 3. The no-API-key path (the primary path for M19)
+**Providers (implemented):** a list in `dashboard/config/bridge.json` under
+`models.providers`, each entry `{id, base_url, model, api_key_env}`. `base_url`
+is any OpenAI-compatible endpoint and `api_key_env` names the environment
+variable holding the key, so no key is ever written into the repository or the
+config file. `probe_provider` reports whether the endpoint answers.
 
-The intended default is the M19 Console idea: a small local app that drives the
-**websites** the owner already signed into, instead of paying per API call.
+## 3. The no-API-key path: designed, not built
 
-1. One Chrome profile per site, created once by the bridge (`--profile-dir`), logged in once by the owner ("Continue with Google").
-2. The bridge opens that profile with automation, types the prompt into the site's composer, waits for the answer to finish streaming, and reads the text back.
-3. It then streams that text to the robot as `ROUTER DELTA` chunks and closes with `ROUTER DONE`.
-4. If a site changes its UI or the session expires, the provider is marked unavailable (`ROUTER ADD ... 0`) and the router fails over to the next one.
+The intended default (the M19 Console idea) drives the **websites** the owner is
+already signed into instead of paying per API call. **This part does not exist in
+the repository yet.** What exists is the API-key path above.
 
-Status: **not implemented in this repo yet.** The bridge currently speaks an
-OpenAI-compatible HTTP API (a key path). The protocol above is what the browser
-path has to emit, and it needs no firmware change.
+What the browser provider has to do, in the order the bridge needs it:
+
+1. **Profile per site.** One Chrome profile directory per site, created once and logged in once by the owner. It must live outside the repository (it is a real logged-in profile) and be referenced by path in `bridge.json`.
+2. **Prompt injection into the page.** Open the site, find the composer, type the prompt, submit. Selectors per site, kept in one place so a site change is a one-line edit.
+3. **Completion detection.** Wait until the site stops streaming: a stop button disappearing, a stable token count for N seconds, or a "copy" button appearing. This is the fragile part and the reason the provider needs a per-site timeout.
+4. **Extraction.** Read the finished answer as text (the copy button is the most stable source when it exists).
+5. **Stream to the robot.** Emit `ROUTER DELTA <chunk>` as text arrives if the page allows it, otherwise chunk the finished answer; close with `ROUTER DONE`, or `ROUTER ERROR <reason>` then `ROUTER FAILOVER`.
+6. **Health.** Mark the provider unavailable (`ROUTER ADD <id> <model> 0 0`) when a selector or the session breaks, so the router moves on instead of hanging.
+
+Known gaps to close before it can be called done:
+
+- no browser automation code at all (no Playwright/Selenium driver in the repo);
+- no per-site selector table;
+- no login/session handling;
+- the firmware side is ready (`ROUTER ...` commands are implemented and tested), so this is host-only work.
 
 ## 4. Adding a provider (host only)
 
