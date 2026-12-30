@@ -30,6 +30,11 @@ Not implemented yet: external I2S amplifier backend, camera, motors, Spotify, de
 - `docs/router.md` documents the router protocol, the host bridge, and how to add a provider without touching the firmware.
 - Tests: `tests/test_core.cpp` (native, with ASan/UBSan) and `tests/test_firmware_regression.py`. CI workflow in `.github/workflows/build.yml` builds for ESP32 core 2.0.17 and runs both suites.
 
+
+## Signed OTA (v1.2.0)
+
+`OTA UPDATE <https url>` downloads `<url>.manifest`, streams the image into `Update` while hashing it, and commits only when the size, the SHA-256 and an RSA-2048 signature over the image all verify against the public key in the sketch. A failure calls `Update.abort()`, so nothing bootable is written. After a successful write the new image is on probation for 90 s: without `OTA CONFIRM` the boot partition is switched back and the device restarts. See `tools/ota/README.md` for key setup and signing (`tools/ota/sign.py`).
+
 ## Hardware
 
 | Part | Pin (ESP32) |

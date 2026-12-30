@@ -85,6 +85,11 @@
 #include <esp_wifi.h>
 #include <freertos/FreeRTOS.h>
 #include "ego_core.h"
+#include "ego_ota.h"
+#include <HTTPClient.h>
+#include <Update.h>
+#include <esp_ota_ops.h>
+#include <mbedtls/pk.h>
 
 // Face engine: expressions, animation and the 1-bit rasterizer.
 // Compiled from the same src/ego_faces.cpp that the host preview tool uses.
@@ -343,6 +348,12 @@ static void egoRunOnDeviceTests();
 static uint8_t egoBatteryPercent();
 static void egoRenderNotifyOverlay();
 static void egoJoinArgs(const ego::Command& cmd, size_t from, char* out, size_t cap);
+static bool egoOtaVerify(const uint8_t digest[32], const uint8_t* signature, size_t signatureLength, void* context);
+static void egoOtaRun(const char* url);
+static void egoOtaStatus();
+static void egoOtaConfirm();
+static void egoOtaBootCheck(uint32_t now);
+static bool egoOtaFetchManifest(const char* url, ego::ota::Manifest& out);
 
 // Maps the firmware state machine onto the face engine's timing moods.
 static ego::faces::Mood faceMoodForState(EgoState state) {
@@ -366,6 +377,24 @@ ego::TimerStore timerStore;
 ego::MoodEngine moodEngine;
 ego::GestureDetector gestureDetector;
 ego::SessionState hostSession;
+// ---- signed OTA state (v1.2.0) ----
+// Public key only. The matching private key never enters this repository;
+// tools/ota/README.md explains how to generate a pair and replace this PEM.
+static const char EGO_OTA_PUBLIC_KEY[] =
+    "-----BEGIN PUBLIC KEY-----\n"
+    "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA6Sv/wHzKZ8cBbpV3NtD7\n"
+    "HZpR9m8jzPnJWkHrJfo94ZpmuE8dTB6A7CyAKWn2wHwTbkAU3tjKnaCRJl0hHsFK\n"
+    "U3xHQVHtZ9WFG0yqWVXxns9kLJ1Aw9b8x3RMt05goiVnqZLIAKIBh6cYec+ju2Is\n"
+    "vG3JkviPeOYahGByC6e2x5jRZUCoJWzS3ZWEaR7v6iDpqUipg3NfSJllLCNbaWRm\n"
+    "9h34fu9godH8hzVj2L7uUlJUkZdaJzCffLULi/rEApxz8UDbPW7C3D2vDrdJIKYo\n"
+    "NM/LDBXcDWqAzyQ/6MgBsP8X1BCcYJ6QV1tdQQHgt3bYIQ8D/onZZDzmzZi8zVbn\n"
+    "TwIDAQAB\n"
+    "-----END PUBLIC KEY-----\n";
+static constexpr uint32_t OTA_ROLLBACK_WINDOW_MS = 90000;
+ego::ota::RollbackGuard otaRollback;
+ego::ota::Job otaJob;
+ego::ota::State otaLastState = ego::ota::State::IDLE;
+char otaLastVersion[ego::ota::kVersionLength] = {0};
 char pairToken[33] = {0};
 char lastNonce[33] = {0};
 uint8_t activePersona = 0;
@@ -805,6 +834,7 @@ void processHostCommand(const char* command) {
   Serial.println("ROUTER LIST|ADD <id> <model> <key 0/1> <avail 0/1>|SELECT <id> [model]|ASK <text>|DELTA <text>|DONE|ERROR [msg]|FAILOVER|STATUS");
   Serial.println("TIMER ADD <seconds> [label]|LIST|CLEAR | NOTIFY <text> | PERSONA calm|playful|focused | MOOD SET <n>|IMPULSE <n> [ms]");
   Serial.println("SLEEP | WAKE | BATTERY | TOKEN [ROTATE] | STATUS | SELFTEST | TEST");
+  Serial.println("OTA UPDATE <https url> | OTA STATUS | OTA CONFIRM");
     Serial.println("Security monitor is passive RX-only; pauses during audio and resumes when idle.");
   Serial.println("Long touch toggles real microphone capture; configure AUDIOHOST first.");
   } else if (strcmp(command, "FACELIST") == 0) {
@@ -1701,6 +1731,14 @@ static void egoDispatch(const ego::Command& cmd) {
     deviceAsleep = false; lastActivityAt = millis(); setState(EgoState::IDLE); setExpressionByName("waking_up");
     Serial.println("OK awake"); return;
   }
+  if (strcmp(name, "OTA") == 0) {
+    const char* action = cmd.argCount > 0 ? cmd.args[0] : "STATUS";
+    if (strcmp(action, "STATUS") == 0) { egoOtaStatus(); return; }
+    if (strcmp(action, "CONFIRM") == 0) { egoOtaConfirm(); return; }
+    if (strcmp(action, "UPDATE") == 0 && cmd.argCount >= 2) { egoOtaRun(cmd.args[1]); return; }
+    Serial.println("ERR OTA UPDATE <https url> | OTA STATUS | OTA CONFIRM");
+    return;
+  }
   if (strcmp(name, "STATUS") == 0) {
     // One-line JSON for the dashboard: heap, uptime, wifi, expression, battery.
     char json[256];
@@ -1720,6 +1758,8 @@ static void egoDispatch(const ego::Command& cmd) {
     if (percent == 255) writer.string("unknown"); else writer.number((long)percent);
     writer.key("persona"); writer.string(EGO_PERSONAS[activePersona]);
     writer.key("timers"); writer.number((long)timerStore.count());
+    writer.key("ota"); writer.string(ego::ota::stateName(otaLastState));
+    writer.key("ota_pending"); writer.boolean(otaRollback.pending);
     writer.key("router");
     switch (routerState.status()) {
       case ego::RouterStatus::IDLE: writer.string("idle"); break;
@@ -1781,7 +1821,7 @@ static bool egoHandleExtended(const char* raw) {
   if (!ego::parseCommand(buffer, length, cmd)) return false;
   const char* name = cmd.name;
   static const char* const extended[] = {"ROUTER", "TIMER", "NOTIFY", "PERSONA", "MOOD",
-                                         "SLEEP", "WAKE", "BATTERY", "TOKEN", "SELFTEST", "TEST", "STATUS"};
+                                         "SLEEP", "WAKE", "BATTERY", "TOKEN", "SELFTEST", "TEST", "STATUS", "OTA"};
   bool handled = false;
   for (size_t i = 0; i < sizeof(extended) / sizeof(extended[0]); ++i) {
     if (strcmp(name, extended[i]) == 0) { handled = true; break; }
@@ -1789,6 +1829,205 @@ static bool egoHandleExtended(const char* raw) {
   if (!handled) return false;
   egoDispatch(cmd);
   return true;
+}
+
+
+// ------------------------------ Signed OTA --------------------------------
+// Flow: fetch <url>.manifest, verify it parses, stream <url> into Update while
+// hashing, verify hash + RSA signature, then commit. A failed check calls
+// Update.abort() so nothing bootable is written.
+static bool egoOtaVerify(const uint8_t digest[32], const uint8_t* signature,
+                         size_t signatureLength, void* context) {
+  (void)context;
+  if (signature == nullptr || signatureLength != 256) return false;
+  mbedtls_pk_context key;
+  mbedtls_pk_init(&key);
+  int rc = mbedtls_pk_parse_public_key(
+      &key, (const unsigned char*)EGO_OTA_PUBLIC_KEY, sizeof(EGO_OTA_PUBLIC_KEY));
+  if (rc == 0) {
+    rc = mbedtls_pk_verify(&key, MBEDTLS_MD_SHA256, digest, 32, signature, signatureLength);
+  }
+  mbedtls_pk_free(&key);
+  if (rc != 0) Serial.printf("[OTA] signature check failed (mbedtls %d)\n", rc);
+  return rc == 0;
+}
+
+static bool egoOtaFetchManifest(const char* url, ego::ota::Manifest& out) {
+  char manifestUrl[192];
+  snprintf(manifestUrl, sizeof(manifestUrl), "%s.manifest", url);
+  HTTPClient http;
+  http.setTimeout(8000);
+  if (!http.begin(manifestUrl)) {
+    Serial.println("[OTA] cannot open manifest url");
+    return false;
+  }
+  const int code = http.GET();
+  if (code != 200) {
+    Serial.printf("[OTA] manifest http %d\n", code);
+    http.end();
+    return false;
+  }
+  char body[ego::ota::kMaxManifestBytes + 1];
+  const int read = http.getStreamPtr()->readBytes(body, ego::ota::kMaxManifestBytes);
+  http.end();
+  if (read <= 0) {
+    Serial.println("[OTA] empty manifest");
+    return false;
+  }
+  body[read] = '\0';
+  char error[48];
+  const bool parsed = ego::ota::parseManifest(body, (size_t)read, out, error, sizeof(error));
+  if (!parsed) {
+    Serial.print("[OTA] manifest rejected: ");
+    Serial.println(error);
+  }
+  return parsed;
+}
+
+static void egoOtaRun(const char* url) {
+  if (WiFi.status() != WL_CONNECTED) { Serial.println("ERR Wi-Fi is not connected"); return; }
+  if (url == nullptr || *url == '\0' || strlen(url) > 160) { Serial.println("ERR OTA <https url>"); return; }
+  if (strncmp(url, "https://", 8) != 0) {
+    // Plain HTTP would let anyone on the path swap the image; the signature
+    // would still catch it, but refuse anyway to keep the rule simple.
+    Serial.println("ERR OTA requires https");
+    return;
+  }
+  if (speakerStreamActive || audioCaptureEnabled) { Serial.println("ERR stop audio before OTA"); return; }
+
+  ego::ota::Manifest manifest;
+  if (!egoOtaFetchManifest(url, manifest)) { otaLastState = ego::ota::State::IDLE; return; }
+
+  HTTPClient http;
+  http.setTimeout(15000);
+  if (!http.begin(url)) { Serial.println("[OTA] cannot open image url"); return; }
+  const int code = http.GET();
+  if (code != 200) { Serial.printf("[OTA] image http %d\n", code); http.end(); return; }
+  const int declared = http.getSize();
+  if (declared > 0 && (uint32_t)declared != manifest.size) {
+    Serial.println("[OTA] content-length does not match manifest");
+    http.end();
+    return;
+  }
+  if (!Update.begin(manifest.size)) {
+    Serial.printf("[OTA] not enough space: %s\n", Update.errorString());
+    http.end();
+    return;
+  }
+
+  otaJob.begin(manifest);
+  otaLastState = ego::ota::State::RECEIVING;
+  WiFiClient* stream = http.getStreamPtr();
+  uint8_t buffer[1024];
+  bool aborted = false;
+  while (http.connected()) {
+    const size_t available = stream->available();
+    if (available == 0) { delay(1); continue; }
+    const size_t toRead = available > sizeof(buffer) ? sizeof(buffer) : available;
+    const int read = stream->readBytes(buffer, toRead);
+    if (read <= 0) break;
+    if (!otaJob.feed(buffer, (size_t)read)) {
+      Serial.println("[OTA] stream exceeds manifest size");
+      aborted = true;
+      break;
+    }
+    if (Update.write(buffer, (size_t)read) != (size_t)read) {
+      Serial.printf("[OTA] flash write failed: %s\n", Update.errorString());
+      aborted = true;
+      break;
+    }
+  }
+  http.end();
+
+  if (aborted) {
+    Update.abort();
+    otaLastState = otaJob.state();
+    return;
+  }
+
+  const ego::ota::State result = otaJob.finish(egoOtaVerify, nullptr);
+  otaLastState = result;
+  if (result != ego::ota::State::READY) {
+    // Nothing is committed: the running image stays in place.
+    Update.abort();
+    Serial.print("[OTA] rejected: ");
+    Serial.println(ego::ota::stateName(result));
+    return;
+  }
+  if (!Update.end(true)) {
+    Serial.printf("[OTA] commit failed: %s\n", Update.errorString());
+    otaLastState = ego::ota::State::IDLE;
+    return;
+  }
+
+  strncpy(otaLastVersion, manifest.version, sizeof(otaLastVersion) - 1);
+  preferences.begin("ego-ota", false);
+  preferences.putString("version", manifest.version);
+  preferences.putUChar("pending", 1);
+  preferences.end();
+  ego::ota::rollbackBegin(otaRollback, millis(), OTA_ROLLBACK_WINDOW_MS);
+  Serial.printf("[OTA] %s verified and written; rebooting in 2 s (send OTA CONFIRM after reboot)\n",
+                manifest.version);
+  delay(2000);
+  ESP.restart();
+}
+
+static void egoOtaStatus() {
+  char json[256];
+  ego::JsonWriter writer(json, sizeof(json));
+  writer.beginObject();
+  writer.key("state"); writer.string(ego::ota::stateName(otaLastState));
+  writer.key("running_version"); writer.string(FIRMWARE_VERSION);
+  writer.key("last_version"); writer.string(otaLastVersion);
+  writer.key("pending_confirm"); writer.boolean(otaRollback.pending);
+  writer.key("confirm_in_ms"); writer.number((long)ego::ota::rollbackRemainingMs(otaRollback, millis()));
+  writer.endObject();
+  Serial.print("OK "); Serial.println(writer.ok() ? json : "{\"error\":\"status too big\"}");
+}
+
+static void egoOtaConfirm() {
+  ego::ota::rollbackConfirm(otaRollback);
+  preferences.begin("ego-ota", false);
+  preferences.putUChar("pending", 0);
+  preferences.end();
+  esp_ota_mark_app_valid_cancel_rollback();
+  Serial.println("OK OTA confirmed; this image is now the fallback-free boot target");
+}
+
+// Runs once from setup(): if the previous boot wrote an image and it never
+// confirmed itself, switch the boot target back and restart.
+static void egoOtaBootCheck(uint32_t now) {
+  preferences.begin("ego-ota", true);
+  const uint8_t pending = preferences.getUChar("pending", 0);
+  String lastVersion = preferences.getString("version", "");
+  preferences.end();
+  if (pending == 0) {
+    otaRollback.pending = false;
+    otaRollback.confirmed = true;
+    return;
+  }
+  ego::ota::rollbackBegin(otaRollback, now, OTA_ROLLBACK_WINDOW_MS);
+  Serial.printf("[OTA] image %s is on probation for %u ms; send OTA CONFIRM\n",
+                lastVersion.c_str(), (unsigned)OTA_ROLLBACK_WINDOW_MS);
+}
+
+// Called every loop pass: the probation deadline is enforced here.
+static void egoOtaRollbackTick(uint32_t now) {
+  if (!ego::ota::rollbackDue(otaRollback, now)) return;
+  otaRollback.pending = false;
+  preferences.begin("ego-ota", false);
+  preferences.putUChar("pending", 0);
+  preferences.end();
+  Serial.println("[OTA][ROLLBACK] new image never confirmed; reverting boot partition");
+  const esp_partition_t* running = esp_ota_get_running_partition();
+  const esp_partition_t* previous = esp_ota_get_next_update_partition(nullptr);
+  if (previous != nullptr && running != nullptr && previous != running) {
+    if (esp_ota_set_boot_partition(previous) == ESP_OK) {
+      delay(500);
+      ESP.restart();
+    }
+  }
+  Serial.println("[OTA][ROLLBACK] no other partition to fall back to; staying put");
 }
 
 // ------------------------------ Network -----------------------------------
@@ -1957,6 +2196,7 @@ void setup() {
     preferences.end();
     Serial.println("[AUTH] pairing token generated (send TOKEN over serial to read it)");
   }
+  egoOtaBootCheck(millis());
   lastActivityAt = millis();
   egoPersonaApply(0);
   routerState.reset();
@@ -1973,6 +2213,7 @@ void loop() {
   const uint32_t now = millis();
   handleSerialCommands();
   egoFeatureTick(now);
+  egoOtaRollbackTick(now);
   updateNetwork(now);
   updateSecurityMonitor(now);
   updateMicrophone();

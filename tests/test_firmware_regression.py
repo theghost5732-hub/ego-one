@@ -74,6 +74,31 @@ class Security(unittest.TestCase):
         self.assertNotIn('WIFI_REASON_', CODE)
 
 
+class SignedOta(unittest.TestCase):
+    def test_ota_requires_https(self):
+        self.assertIn('ERR OTA requires https', CODE)
+
+    def test_failed_check_aborts_before_commit(self):
+        body = CODE.split('static void egoOtaRun(const char* url) {', 1)[1].split('static void egoOtaStatus() {', 1)[0]
+        self.assertIn('Update.abort();', body)
+        # The signature check must run before Update.end().
+        self.assertLess(body.index('otaJob.finish(egoOtaVerify'), body.index('Update.end(true)'))
+
+    def test_public_key_only_in_repo(self):
+        self.assertIn('EGO_OTA_PUBLIC_KEY', CODE)
+        self.assertNotIn('BEGIN RSA PRIVATE KEY', CODE)
+        self.assertNotIn('BEGIN PRIVATE KEY', CODE)
+
+    def test_rollback_window_enforced(self):
+        self.assertIn('OTA_ROLLBACK_WINDOW_MS', CODE)
+        self.assertIn('esp_ota_set_boot_partition', CODE)
+        self.assertIn('egoOtaRollbackTick(now);', CODE)
+
+    def test_ota_commands_present(self):
+        for token in ('OTA UPDATE', 'OTA STATUS', 'OTA CONFIRM'):
+            self.assertIn(token, CODE)
+
+
 class Features(unittest.TestCase):
     def test_50_expression_presets_retained(self):
         # The preset table lives in the face engine module (v1.0.0 refactor).
