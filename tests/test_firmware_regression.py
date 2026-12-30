@@ -1,0 +1,139 @@
+"""Source-level regression tests for the EGO One firmware.
+
+These run without hardware and without the ESP32 toolchain:
+
+    python3 -m unittest discover -s tests -p 'test_*.py'
+
+They lock in the security properties and the v0.9.0 face behaviour that must
+not regress, and they fail on the unsafe C string functions that caused the
+2026-11 findings.
+"""
+import re
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SKETCH_DIR = ROOT / 'firmware' / 'EGO_One_Alpha_v0_9_0'
+SRC = SKETCH_DIR / 'EGO_One_Alpha_v0_9_0.ino'
+CODE = SRC.read_text(encoding='utf-8')
+CORE = (SKETCH_DIR / 'ego_core.cpp').read_text(encoding='utf-8')
+CORE_H = (SKETCH_DIR / 'ego_core.h').read_text(encoding='utf-8')
+
+
+class Version(unittest.TestCase):
+    def test_version_1_0_0(self):
+        self.assertIn('FIRMWARE_VERSION[] = "1.1.0"', CODE)
+        self.assertIn('EGO ONE FIRMWARE v1.1.0', CODE)
+
+    def test_core_module_included(self):
+        self.assertIn('#include "ego_core.h"', CODE)
+
+
+class Security(unittest.TestCase):
+    def test_no_tls_insecure_shortcut(self):
+        for pattern in ('setInsecure', 'setInsecureClient', 'verifyNone'):
+            self.assertNotIn(pattern, CODE)
+
+    def test_no_unbounded_c_string_calls(self):
+        # strcpy/strcat/sprintf/gets have no place in firmware that parses
+        # attacker-controlled UDP and serial input.
+        for pattern in ('strcpy(', 'strcat(', 'sprintf(', 'gets('):
+            self.assertNotIn(pattern, CODE, f'{pattern} found in firmware')
+        self.assertNotIn('strcpy(', CORE)
+        self.assertNotIn('strcat(', CORE)
+
+    def test_no_hardcoded_credentials(self):
+        self.assertNotRegex(CODE, r'password\s*=\s*"')
+        self.assertNotRegex(CODE, r'ssid\s*=\s*"[^"]')
+        self.assertIn('credentials are compiled into the firmware', CODE)
+
+    def test_pairing_token_never_compiled_in(self):
+        self.assertIn('pairToken[33] = {0}', CODE)
+        self.assertIn('esp_random()', CODE)
+        self.assertIn('preferences.putString("token", pairToken)', CODE)
+
+    def test_token_is_hmac_constant_time(self):
+        self.assertIn('constantTimeEqual', CORE)
+        self.assertIn('hmacSha256', CORE)
+
+    def test_parser_is_bounded(self):
+        self.assertIn('kMaxCommandLen', CORE_H)
+        self.assertIn('kMaxArgs', CORE_H)
+        self.assertIn('refuse, never truncate', CORE)
+
+    def test_udp_commands_require_pairing(self):
+        self.assertIn('void processUdpCommand(', CODE)
+        self.assertIn('AUTH ', CODE)
+        self.assertIn('audioHostToken', CODE)
+
+    def test_security_monitor_is_receive_only(self):
+        self.assertIn('receive-only management-frame detector', CODE)
+        self.assertNotIn('esp_wifi_80211_tx', CODE)
+
+    def test_no_deauth_transmitter(self):
+        self.assertNotIn('WIFI_REASON_', CODE)
+
+
+class Features(unittest.TestCase):
+    def test_50_expression_presets_retained(self):
+        # The preset table lives in the face engine module (v1.0.0 refactor).
+        self.assertIn('EXPRESSION_COUNT', CODE)
+        faces = (SKETCH_DIR / 'src' / 'ego_faces.cpp').read_text(encoding='utf-8')
+        rows = re.findall(r'\{"[a-z_]+",\s*\d+,\s*\d+,', faces)
+        self.assertGreaterEqual(len(rows), 50)
+
+    def test_router_commands_present(self):
+        self.assertIn('strcmp(name, "ROUTER")', CODE)
+        for action in ('LIST', 'ADD', 'SELECT', 'ASK', 'DELTA', 'DONE', 'FAILOVER'):
+            self.assertIn(f'strcmp(action, "{action}")', CODE)
+
+    def test_router_is_provider_agnostic(self):
+        self.assertIn('class RouterState', CORE_H)
+        self.assertIn('addProvider', CORE_H)
+        self.assertIn('failover', CORE_H)
+
+    def test_timers_notifications_personas(self):
+        self.assertIn('class TimerStore', CORE_H)
+        self.assertIn('NOTIFY', CODE)
+        self.assertIn('PERSONA calm|playful|focused', CODE)
+
+    def test_on_device_tests_are_callable(self):
+        self.assertIn('static void egoRunOnDeviceTests()', CODE)
+        self.assertIn('egoRunOnDeviceTests();', CODE)
+
+    def test_self_test_present(self):
+        self.assertIn('static void egoSelfTest()', CODE)
+
+    def test_battery_unknown_is_not_guessed(self):
+        self.assertIn('return 255;', CODE)
+        self.assertIn('battery=unknown', CODE)
+
+
+class FaceBehaviourKept(unittest.TestCase):
+    def setUp(self):
+        self.faces = (SKETCH_DIR / 'src' / 'ego_faces.cpp').read_text(encoding='utf-8')
+
+    def test_face_engine_module_present(self):
+        self.assertIn('namespace ego', self.faces)
+        self.assertIn('faces', self.faces)
+        self.assertIn('#include "ego_faces.h"', CODE)
+
+    def test_wink_supported(self):
+        self.assertTrue('wink' in self.faces.lower())
+
+    def test_heart_eyes_supported(self):
+        self.assertTrue('heart' in self.faces.lower())
+
+    def test_blinking_present(self):
+        self.assertTrue('blink' in self.faces.lower())
+
+    def test_nonblocking_loop_kept(self):
+        body = CODE.split('void loop() {', 1)[1].split('\n}', 1)[0]
+        for call in ('handleSerialCommands()', 'egoFeatureTick(now)', 'updateNetwork(now)',
+                     'updateMicrophone()', 'updateSpeaker(now)', 'updateTouch(now)',
+                     'updateFaceAnimation(now)'):
+            self.assertIn(call, body)
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

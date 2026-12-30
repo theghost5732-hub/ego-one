@@ -84,6 +84,7 @@
 #include <driver/i2s.h>
 #include <esp_wifi.h>
 #include <freertos/FreeRTOS.h>
+#include "ego_core.h"
 
 // Face engine: expressions, animation and the 1-bit rasterizer.
 // Compiled from the same src/ego_faces.cpp that the host preview tool uses.
@@ -100,7 +101,7 @@ static constexpr uint8_t PIN_I2C_SCL = 22;
 static constexpr uint8_t PIN_TOUCH   = 4;
 static constexpr uint16_t UDP_PORT   = 4210;
 static constexpr uint16_t SPEAKER_UDP_PORT = 4211;
-static constexpr char FIRMWARE_VERSION[] = "0.9.0";
+static constexpr char FIRMWARE_VERSION[] = "1.1.0";
 static constexpr size_t MEDIA_FRAME_BYTES = 1024; // 128x64 monochrome XBM
 // Audio capture is opt-in at runtime: AUDIO START / AUDIO STOP.
 static constexpr i2s_port_t MIC_I2S_PORT = I2S_NUM_1;
@@ -331,6 +332,17 @@ void updateNetwork(uint32_t now);
 void handleUdpPackets(uint32_t now);
 void setup();
 void loop();
+// v1.1.0 extended command surface (implemented with ego_core.h).
+static bool egoHandleExtended(const char* raw);
+static void egoDispatch(const ego::Command& cmd);
+static void egoFeatureTick(uint32_t now);
+static void egoSetNotify(const char* text, uint32_t holdMs);
+static void egoPersonaApply(uint8_t index);
+static void egoSelfTest();
+static void egoRunOnDeviceTests();
+static uint8_t egoBatteryPercent();
+static void egoRenderNotifyOverlay();
+static void egoJoinArgs(const ego::Command& cmd, size_t from, char* out, size_t cap);
 
 // Maps the firmware state machine onto the face engine's timing moods.
 static ego::faces::Mood faceMoodForState(EgoState state) {
@@ -347,6 +359,23 @@ static ego::faces::Mood faceMoodForState(EgoState state) {
     default:                    return ego::faces::Mood::Idle;
   }
 }
+
+// ------------------------ v1.1.0 runtime state ----------------------------
+ego::RouterState routerState;
+ego::TimerStore timerStore;
+ego::MoodEngine moodEngine;
+ego::GestureDetector gestureDetector;
+ego::SessionState hostSession;
+char pairToken[33] = {0};
+char lastNonce[33] = {0};
+uint8_t activePersona = 0;
+bool deviceAsleep = false;
+char notifyText[40] = {0};
+uint32_t notifyUntil = 0;
+uint32_t lastActivityAt = 0;
+#define EGO_BATTERY_SENSE_PIN -1
+static constexpr uint8_t EGO_PERSONA_COUNT = 3;
+static const char* EGO_PERSONAS[EGO_PERSONA_COUNT] = {"calm", "playful", "focused"};
 
 // ---------------------------- State Manager -------------------------------
 void setState(EgoState nextState) {
@@ -533,6 +562,7 @@ void renderDisplay(uint32_t now) {
     case ScreenMode::STATUS: renderStatus(); break;
     case ScreenMode::MEDIA:  renderMedia(); break;
   }
+  egoRenderNotifyOverlay();
   u8g2.sendBuffer();
 }
 
@@ -556,6 +586,7 @@ static bool parseIntPair(const char* text, int& a, int& b) {
 
 void processHostCommand(const char* command) {
   if (!command || !*command) return;
+  if (egoHandleExtended(command)) return;
   // Face-engine commands: EYES, SQUINT, MOUTH, BLINK, BLINK2, WINK.
   if (ego::faces::handleCommand(command)) {
     Serial.print("OK ");
@@ -771,6 +802,9 @@ void processHostCommand(const char* command) {
     Serial.println("AUDIOHOST <IPv4> <port> [token] | AUDIOHOST RELEASE | AUDIO START | AUDIO STOP");
     Serial.println("TTS START | TTS END | TTS ABORT (speaker UDP port 4211)");
     Serial.println("SECURITY ON/OFF/STATUS/RESET | SECURITY THRESHOLD <1-100>");
+  Serial.println("ROUTER LIST|ADD <id> <model> <key 0/1> <avail 0/1>|SELECT <id> [model]|ASK <text>|DELTA <text>|DONE|ERROR [msg]|FAILOVER|STATUS");
+  Serial.println("TIMER ADD <seconds> [label]|LIST|CLEAR | NOTIFY <text> | PERSONA calm|playful|focused | MOOD SET <n>|IMPULSE <n> [ms]");
+  Serial.println("SLEEP | WAKE | BATTERY | TOKEN [ROTATE] | STATUS | SELFTEST | TEST");
     Serial.println("Security monitor is passive RX-only; pauses during audio and resumes when idle.");
   Serial.println("Long touch toggles real microphone capture; configure AUDIOHOST first.");
   } else if (strcmp(command, "FACELIST") == 0) {
@@ -1300,6 +1334,463 @@ void updateSecurityMonitor(uint32_t now) {
   }
 }
 
+// ======================= v1.1.0 extended features =========================
+// Everything below is new in 1.0.0. The face drawing routines above are
+// unchanged on purpose: rendering is owned by a separate workstream.
+
+static void egoJoinArgs(const ego::Command& cmd, size_t from, char* out, size_t cap) {
+  if (out == nullptr || cap == 0) return;
+  out[0] = '\0';
+  size_t written = 0;
+  for (size_t i = from; i < cmd.argCount; ++i) {
+    if (i > from && written + 1 < cap) out[written++] = ' ';
+    for (size_t j = 0; cmd.args[i][j] != '\0' && written + 1 < cap; ++j) {
+      out[written++] = cmd.args[i][j];
+    }
+  }
+  out[written] = '\0';
+}
+
+static void egoSetNotify(const char* text, uint32_t holdMs) {
+  if (text == nullptr) return;
+  size_t i = 0;
+  for (; text[i] != '\0' && i + 1 < sizeof(notifyText); ++i) notifyText[i] = text[i];
+  notifyText[i] = '\0';
+  notifyUntil = millis() + holdMs;
+}
+
+static void egoPersonaApply(uint8_t index) {
+  if (index >= EGO_PERSONA_COUNT) return;
+  activePersona = index;
+  switch (index) {
+    case 0:  // calm: slow mood, low expressiveness
+      moodEngine.setBase(0);
+      ego::faces::setIntensity(78);
+      break;
+    case 1:  // playful: quick changes, high expressiveness
+      moodEngine.setBase(25);
+      ego::faces::setIntensity(100);
+      break;
+    default:  // focused
+      moodEngine.setBase(-10);
+      ego::faces::setIntensity(86);
+      break;
+  }
+  Serial.print("[PERSONA] ");
+  Serial.println(EGO_PERSONAS[activePersona]);
+}
+
+static uint8_t egoBatteryPercent() {
+#if EGO_BATTERY_SENSE_PIN >= 0
+  // 18650 through a 1:1 divider (100k/100k). 4.20 V = 100 %, 3.30 V = 0 %.
+  uint32_t millivolts = 0;
+  for (uint8_t i = 0; i < 8; ++i) millivolts += analogReadMilliVolts(EGO_BATTERY_SENSE_PIN);
+  millivolts /= 8;
+  const uint32_t packMillivolts = millivolts * 2;
+  if (packMillivolts >= 4200) return 100;
+  if (packMillivolts <= 3300) return 0;
+  return (uint8_t)(((packMillivolts - 3300) * 100) / 900);
+#else
+  return 255;  // sense pin not wired: reported as "unknown", never guessed
+#endif
+}
+
+static void egoRenderNotifyOverlay() {
+  if (notifyText[0] == '\0' || (int32_t)(millis() - notifyUntil) >= 0) {
+    notifyText[0] = '\0';
+    return;
+  }
+  u8g2.setDrawColor(0);
+  u8g2.drawBox(0, 18, 128, 28);
+  u8g2.setDrawColor(1);
+  u8g2.drawRFrame(2, 20, 124, 24, 4);
+  u8g2.setFont(u8g2_font_6x12_tf);
+  u8g2.drawStr(6, 30, "EGO");
+  u8g2.drawStr(6, 41, notifyText);
+}
+
+// Timers, mood decay, auto-sleep and battery watch run once per loop.
+static void egoFeatureTick(uint32_t now) {
+  moodEngine.tick(now);
+
+  ego::TimerSlot fired;
+  while (timerStore.popDue(now, fired)) {
+    egoSetNotify(fired.label[0] ? fired.label : "timer done", 6000);
+    moodEngine.impulse(20, now, 4000);
+    setExpressionByName("excited");
+    Serial.print("[TIMER] fired: ");
+    Serial.println(fired.label);
+  }
+
+  // Auto-sleep after two minutes without touch, host traffic or audio.
+  const bool busy = audioCaptureEnabled || speakerStreamActive || routerState.status() == ego::RouterStatus::BUSY;
+  if (!busy && !deviceAsleep && (uint32_t)(now - lastActivityAt) > 120000UL) {
+    deviceAsleep = true;
+    setState(EgoState::IDLE);
+    setExpressionByName("sleepy");
+    Serial.println("[FEATURE] auto-sleep");
+  }
+
+  // Router watchdog: a silent host must never leave the face stuck thinking.
+  if (routerState.timedOut(now)) {
+    routerState.fail("host timeout");
+    setState(EgoState::ERROR_STATE);
+    egoSetNotify("router timeout", 4000);
+    Serial.println("[ROUTER] timeout");
+  }
+
+  const uint8_t battery = egoBatteryPercent();
+  if (battery != 255 && battery <= 15 && (uint32_t)(now - notifyUntil) > 20000UL) {
+    egoSetNotify("battery low", 5000);
+    moodEngine.impulse(-15, now, 5000);
+  }
+}
+
+static void egoRunOnDeviceTests() {
+  uint16_t passed = 0;
+  uint16_t failed = 0;
+  char hex[65];
+  uint8_t digest[32];
+
+  ego::sha256("abc", 3, digest);
+  ego::toHex(digest, 32, hex);
+  if (strcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0) ++passed; else ++failed;
+
+  ego::hmacSha256((const uint8_t*)"key", 3, "The quick brown fox jumps over the lazy dog", 43, digest);
+  ego::toHex(digest, 32, hex);
+  if (strcmp(hex, "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8") == 0) ++passed; else ++failed;
+
+  char b64[16];
+  ego::base64Encode((const uint8_t*)"foo", 3, b64, sizeof(b64));
+  if (strcmp(b64, "Zm9v") == 0) ++passed; else ++failed;
+
+  ego::Command cmd;
+  char line[] = "ROUTER SELECT web claude";
+  if (ego::parseCommand(line, strlen(line), cmd) && cmd.argCount == 3 && strcmp(cmd.name, "ROUTER") == 0) ++passed; else ++failed;
+
+  long value = 0;
+  if (!ego::parseInt("101", 0, 100, value) && ego::parseInt("42", 0, 100, value)) ++passed; else ++failed;
+
+  char small[8];
+  ego::JsonWriter writer(small, sizeof(small));
+  writer.beginObject(); writer.key("k"); writer.string("0123456789"); writer.endObject();
+  if (!writer.ok()) ++passed; else ++failed;
+
+  ego::RouterState probe;
+  probe.addProvider("a", "A", "m", false, false);
+  probe.addProvider("b", "B", "m", false, true);
+  if (probe.select("b", nullptr) && probe.failover()) ++passed; else ++failed;
+
+  ego::TimerStore timers;
+  ego::TimerSlot slot;
+  if (timers.add(ego::TimerKind::COUNTDOWN, 0, 10, "t") && !timers.popDue(5, slot) && timers.popDue(11, slot)) ++passed; else ++failed;
+
+  ego::GestureDetector detector;
+  detector.configure(30, 300, 700);
+  detector.update(true, 0); detector.update(true, 40); detector.update(false, 100);
+  detector.update(false, 140); detector.update(true, 200); detector.update(true, 240);
+  detector.update(false, 300); detector.update(false, 340);
+  detector.update(true, 400); detector.update(true, 440); detector.update(false, 500);
+  if (detector.update(false, 540) == ego::Gesture::TRIPLE_TAP) ++passed; else ++failed;
+
+  const uint8_t a[4] = {1, 2, 3, 4};
+  const uint8_t b[4] = {1, 2, 3, 4};
+  const uint8_t c[4] = {1, 2, 3, 5};
+  if (ego::constantTimeEqual(a, b, 4) && !ego::constantTimeEqual(a, c, 4)) ++passed; else ++failed;
+
+  Serial.print("[TEST] on-device core tests: ");
+  Serial.print(passed);
+  Serial.print(" passed, ");
+  Serial.print(failed);
+  Serial.println(" failed");
+}
+
+static void egoSelfTest() {
+  bool ok = true;
+  Serial.println("[SELFTEST] start");
+  Serial.print("[SELFTEST] free_heap="); Serial.println(ESP.getFreeHeap());
+  if (ESP.getFreeHeap() < 20000) ok = false;
+
+  // OLED at 0x3C on the shared I2C bus.
+  Wire.beginTransmission(0x3C);
+  const bool displayFound = Wire.endTransmission() == 0;
+  Serial.print("[SELFTEST] oled_0x3C="); Serial.println(displayFound ? "OK" : "MISSING");
+  if (!displayFound) ok = false;
+
+  // NVS round-trip in a scratch namespace.
+  preferences.begin("ego-diag", false);
+  preferences.putUInt("probe", 0x45474f31u);
+  const uint32_t readback = preferences.getUInt("probe", 0);
+  preferences.remove("probe");
+  preferences.end();
+  Serial.print("[SELFTEST] nvs="); Serial.println(readback == 0x45474f31u ? "OK" : "FAIL");
+  if (readback != 0x45474f31u) ok = false;
+
+  Serial.print("[SELFTEST] pairing_token="); Serial.println(pairToken[0] ? "SET" : "MISSING");
+  if (pairToken[0] == '\0') ok = false;
+
+  egoRunOnDeviceTests();
+  Serial.print("[SELFTEST] result="); Serial.println(ok ? "PASS" : "FAIL");
+}
+
+static void egoDispatch(const ego::Command& cmd) {
+  const char* name = cmd.name;
+
+  if (strcmp(name, "TEST") == 0) { egoRunOnDeviceTests(); return; }
+  if (strcmp(name, "SELFTEST") == 0) { egoSelfTest(); return; }
+
+  if (strcmp(name, "ROUTER") == 0) {
+    const char* action = cmd.argCount > 0 ? cmd.args[0] : "STATUS";
+    if (strcmp(action, "LIST") == 0) {
+      Serial.print("[ROUTER] providers="); Serial.println(routerState.providerCount());
+      for (size_t i = 0; i < routerState.providerCount(); ++i) {
+        const ego::ProviderInfo* info = routerState.providerAt(i);
+        Serial.print("  ");
+        Serial.print(info->id);
+        Serial.print(" model=");
+        Serial.print(info->model);
+        Serial.print(" key=");
+        Serial.print(info->requiresKey ? "required" : "none");
+        Serial.print(" available=");
+        Serial.println(info->available ? "yes" : "no");
+      }
+      return;
+    }
+    if (strcmp(action, "ADD") == 0 && cmd.argCount >= 5) {
+      long requiresKey = 0, available = 1;
+      const bool parsed = ego::parseInt(cmd.args[3], 0, 1, requiresKey) && ego::parseInt(cmd.args[4], 0, 1, available);
+      if (!parsed || !routerState.addProvider(cmd.args[1], cmd.args[1], cmd.args[2], requiresKey == 1, available == 1)) {
+        Serial.println("ERR ROUTER ADD id model needsKey(0/1) available(0/1)");
+      } else {
+        Serial.println("OK provider added");
+      }
+      return;
+    }
+    if (strcmp(action, "SELECT") == 0) {
+      const char* id = cmd.argCount > 1 ? cmd.args[1] : nullptr;
+      const char* model = cmd.argCount > 2 ? cmd.args[2] : nullptr;
+      if (!routerState.select(id, model)) { Serial.print("ERR "); Serial.println(routerState.lastError()); }
+      else { Serial.print("OK provider="); Serial.println(routerState.current()->id); }
+      return;
+    }
+    if (strcmp(action, "ASK") == 0) {
+      char prompt[ego::kMaxTextLen];
+      egoJoinArgs(cmd, 1, prompt, sizeof(prompt));
+      if (prompt[0] == '\0') { Serial.println("ERR ROUTER ASK <text>"); return; }
+      if (!routerState.beginRequest(millis(), 25000)) { Serial.print("ERR "); Serial.println(routerState.lastError()); return; }
+      setState(EgoState::THINKING);
+      lastActivityAt = millis();
+      Serial.print("OK router busy provider=");
+      Serial.println(routerState.current()->id);
+      return;
+    }
+    if (strcmp(action, "DELTA") == 0) {
+      char text[ego::kMaxTextLen];
+      egoJoinArgs(cmd, 1, text, sizeof(text));
+      if (!routerState.appendDelta(text)) Serial.println("ERR delta rejected");
+      else { if (currentState != EgoState::SPEAKING) setState(EgoState::SPEAKING); lastActivityAt = millis(); }
+      return;
+    }
+    if (strcmp(action, "DONE") == 0) {
+      routerState.complete();
+      setState(EgoState::IDLE);
+      Serial.print("OK reply=");
+      Serial.println(routerState.reply());
+      return;
+    }
+    if (strcmp(action, "ERROR") == 0 || strcmp(action, "FAIL") == 0) {
+      routerState.fail(cmd.argCount > 1 ? cmd.args[1] : "provider error");
+      setState(EgoState::ERROR_STATE);
+      Serial.print("ERR "); Serial.println(routerState.lastError());
+      return;
+    }
+    if (strcmp(action, "FAILOVER") == 0) {
+      if (routerState.failover()) { Serial.print("OK provider="); Serial.println(routerState.current()->id); }
+      else Serial.println("ERR no provider available");
+      return;
+    }
+    // STATUS
+    char json[320];
+    ego::JsonWriter writer(json, sizeof(json));
+    writer.beginObject();
+    writer.key("status");
+    switch (routerState.status()) {
+      case ego::RouterStatus::IDLE: writer.string("idle"); break;
+      case ego::RouterStatus::BUSY: writer.string("busy"); break;
+      case ego::RouterStatus::ERROR: writer.string("error"); break;
+      default: writer.string("offline"); break;
+    }
+    writer.key("providers"); writer.number((long)routerState.providerCount());
+    const ego::ProviderInfo* info = routerState.current();
+    writer.key("provider"); writer.string(info ? info->id : "");
+    writer.key("model"); writer.string(info ? info->model : "");
+    writer.key("requests"); writer.number((long)routerState.requests());
+    writer.key("failures"); writer.number((long)routerState.failures());
+    writer.key("fallbacks"); writer.number((long)routerState.fallbacks());
+    writer.key("elapsed_ms"); writer.number((long)routerState.elapsedMs(millis()));
+    writer.endObject();
+    Serial.print("OK ");
+    Serial.println(writer.ok() ? json : "{\"error\":\"status too big\"}");
+    return;
+  }
+
+  if (strcmp(name, "TIMER") == 0) {
+    const char* action = cmd.argCount > 0 ? cmd.args[0] : "LIST";
+    if (strcmp(action, "ADD") == 0 && cmd.argCount >= 2) {
+      long seconds = 0;
+      if (!ego::parseInt(cmd.args[1], 1, 86400, seconds)) { Serial.println("ERR TIMER ADD <seconds 1..86400> [label]"); return; }
+      char label[24];
+      egoJoinArgs(cmd, 2, label, sizeof(label));
+      if (!timerStore.add(ego::TimerKind::COUNTDOWN, millis(), (uint32_t)seconds * 1000UL, label)) { Serial.println("ERR timer table full"); return; }
+      Serial.print("OK timer added seconds="); Serial.println(seconds);
+      return;
+    }
+    if (strcmp(action, "CLEAR") == 0) { timerStore.cancelAll(); Serial.println("OK timers cleared"); return; }
+    Serial.print("[TIMER] active="); Serial.println(timerStore.count());
+    for (size_t i = 0; i < timerStore.count(); ++i) {
+      const ego::TimerSlot* slot = timerStore.at(i);
+      Serial.print("  ");
+      Serial.print(slot->label[0] ? slot->label : "timer");
+      Serial.print(" remaining_ms=");
+      Serial.println((long)timerStore.remainingMs(i, millis()));
+    }
+    return;
+  }
+
+  if (strcmp(name, "NOTIFY") == 0) {
+    char text[sizeof(notifyText)];
+    egoJoinArgs(cmd, 0, text, sizeof(text));
+    if (text[0] == '\0') { Serial.println("ERR NOTIFY <text>"); return; }
+    egoSetNotify(text, 6000);
+    Serial.println("OK notify");
+    return;
+  }
+
+  if (strcmp(name, "PERSONA") == 0) {
+    if (cmd.argCount == 0) { Serial.print("OK persona="); Serial.println(EGO_PERSONAS[activePersona]); return; }
+    for (uint8_t i = 0; i < EGO_PERSONA_COUNT; ++i) {
+      if (strcmp(cmd.args[0], EGO_PERSONAS[i]) == 0) { egoPersonaApply(i); Serial.println("OK persona"); return; }
+    }
+    Serial.println("ERR persona calm|playful|focused");
+    return;
+  }
+
+  if (strcmp(name, "MOOD") == 0) {
+    long value = 0;
+    if (cmd.argCount >= 2 && strcmp(cmd.args[0], "SET") == 0 && ego::parseInt(cmd.args[1], -100, 100, value)) {
+      moodEngine.setBase((int)value);
+      Serial.println("OK mood");
+      return;
+    }
+    if (cmd.argCount >= 2 && strcmp(cmd.args[0], "IMPULSE") == 0 && ego::parseInt(cmd.args[1], -100, 100, value)) {
+      long holdMs = 4000;
+      if (cmd.argCount >= 3) ego::parseInt(cmd.args[2], 100, 60000, holdMs);
+      moodEngine.impulse((int)value, millis(), (uint32_t)holdMs);
+      Serial.println("OK impulse");
+      return;
+    }
+    Serial.print("[MOOD] value="); Serial.println((int)moodEngine.value(millis()));
+    return;
+  }
+
+  if (strcmp(name, "SLEEP") == 0) {
+    deviceAsleep = true; setState(EgoState::IDLE); setExpressionByName("sleepy");
+    Serial.println("OK asleep"); return;
+  }
+  if (strcmp(name, "WAKE") == 0) {
+    deviceAsleep = false; lastActivityAt = millis(); setState(EgoState::IDLE); setExpressionByName("waking_up");
+    Serial.println("OK awake"); return;
+  }
+  if (strcmp(name, "STATUS") == 0) {
+    // One-line JSON for the dashboard: heap, uptime, wifi, expression, battery.
+    char json[256];
+    ego::JsonWriter writer(json, sizeof(json));
+    writer.beginObject();
+    writer.key("fw"); writer.string(FIRMWARE_VERSION);
+    writer.key("state"); writer.string(stateName(currentState));
+    writer.key("face"); writer.string(expressionName(currentExpression));
+    writer.key("heap"); writer.number((long)ESP.getFreeHeap());
+    writer.key("uptime_s"); writer.number((long)(millis() / 1000UL));
+    writer.key("wifi"); writer.boolean(WiFi.status() == WL_CONNECTED);
+    writer.key("ip"); writer.string(WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString().c_str() : "");
+    writer.key("mic"); writer.boolean(audioCaptureEnabled);
+    writer.key("spk"); writer.boolean(speakerStreamActive);
+    const uint8_t percent = egoBatteryPercent();
+    writer.key("battery");
+    if (percent == 255) writer.string("unknown"); else writer.number((long)percent);
+    writer.key("persona"); writer.string(EGO_PERSONAS[activePersona]);
+    writer.key("timers"); writer.number((long)timerStore.count());
+    writer.key("router");
+    switch (routerState.status()) {
+      case ego::RouterStatus::IDLE: writer.string("idle"); break;
+      case ego::RouterStatus::BUSY: writer.string("busy"); break;
+      case ego::RouterStatus::ERROR: writer.string("error"); break;
+      default: writer.string("offline"); break;
+    }
+    writer.endObject();
+    const char* payload = writer.ok() ? json : "{\"error\":\"status too big\"}";
+    Serial.print("[STATUS] "); Serial.println(payload);
+    // Reply to whoever asked over UDP (the dashboard polls this).
+    if (udpStarted) {
+      const IPAddress replyIp = udp.remoteIP();
+      const uint16_t replyPort = udp.remotePort();
+      if (replyPort > 0 && replyIp != IPAddress() && udp.beginPacket(replyIp, replyPort)) {
+        udp.print(payload);
+        udp.endPacket();
+      }
+    }
+    return;
+  }
+  if (strcmp(name, "BATTERY") == 0) {
+    const uint8_t percent = egoBatteryPercent();
+    if (percent == 255) Serial.println("OK battery=unknown (no sense pin wired)");
+    else { Serial.print("OK battery_percent="); Serial.println(percent); }
+    return;
+  }
+  if (strcmp(name, "TOKEN") == 0) {
+    // Physical serial access only. The token is never printed over the network.
+    if (cmd.argCount > 0 && strcmp(cmd.args[0], "ROTATE") == 0) {
+      for (uint8_t i = 0; i < 16; ++i) {
+        char hexPair[3];
+        snprintf(hexPair, sizeof(hexPair), "%02x", (unsigned)(esp_random() & 0xff));
+        pairToken[i * 2] = hexPair[0];
+        pairToken[i * 2 + 1] = hexPair[1];
+      }
+      pairToken[32] = '\0';
+      preferences.begin("ego-auth", false);
+      preferences.putString("token", pairToken);
+      preferences.end();
+      hostSession.authenticated = false;
+      Serial.println("[TOKEN] rotated; re-pair the host with the new token");
+    }
+    Serial.print("[TOKEN] ");
+    Serial.println(pairToken[0] ? pairToken : "unset");
+    return;
+  }
+  Serial.println("ERR unhandled extended command");
+}
+
+static bool egoHandleExtended(const char* raw) {
+  if (raw == nullptr || *raw == '\0') return false;
+  const size_t length = strlen(raw);
+  if (length == 0 || length > ego::kMaxCommandLen) return false;
+  char buffer[ego::kMaxCommandLen + 1];
+  memcpy(buffer, raw, length);
+  buffer[length] = '\0';
+  ego::Command cmd;
+  if (!ego::parseCommand(buffer, length, cmd)) return false;
+  const char* name = cmd.name;
+  static const char* const extended[] = {"ROUTER", "TIMER", "NOTIFY", "PERSONA", "MOOD",
+                                         "SLEEP", "WAKE", "BATTERY", "TOKEN", "SELFTEST", "TEST", "STATUS"};
+  bool handled = false;
+  for (size_t i = 0; i < sizeof(extended) / sizeof(extended[0]); ++i) {
+    if (strcmp(name, extended[i]) == 0) { handled = true; break; }
+  }
+  if (!handled) return false;
+  egoDispatch(cmd);
+  return true;
+}
+
 // ------------------------------ Network -----------------------------------
 void startWifiFromSavedCredentials() {
   stopSecurityMonitor("Wi-Fi reconfiguration");
@@ -1446,11 +1937,29 @@ void setup() {
 
   Serial.println();
   Serial.println("================================");
-  Serial.println(" EGO ONE — ALPHA FIRMWARE v0.9.0 ");
+  Serial.println(" EGO ONE FIRMWARE v1.1.0 ");
   Serial.println("================================");
   Serial.print("Expressions: "); Serial.println(EXPRESSION_COUNT);
   Serial.println("Send HELP for serial commands.");
   Serial.println("Passive Wi-Fi security monitor is OFF by default; use SECURITY ON.");
+
+  // Pairing token: generated once from the hardware RNG, stored in NVS.
+  preferences.begin("ego-auth", true);
+  String storedToken = preferences.getString("token", "");
+  preferences.end();
+  if (storedToken.length() == 32) {
+    strncpy(pairToken, storedToken.c_str(), sizeof(pairToken) - 1);
+  } else {
+    for (uint8_t i = 0; i < 16; ++i) snprintf(pairToken + i * 2, 3, "%02x", (unsigned)(esp_random() & 0xff));
+    pairToken[32] = '\0';
+    preferences.begin("ego-auth", false);
+    preferences.putString("token", pairToken);
+    preferences.end();
+    Serial.println("[AUTH] pairing token generated (send TOKEN over serial to read it)");
+  }
+  lastActivityAt = millis();
+  egoPersonaApply(0);
+  routerState.reset();
 
   // Network startup is asynchronous; the face never waits for Wi-Fi.
   startWifiFromSavedCredentials();
@@ -1463,6 +1972,7 @@ void setup() {
 void loop() {
   const uint32_t now = millis();
   handleSerialCommands();
+  egoFeatureTick(now);
   updateNetwork(now);
   updateSecurityMonitor(now);
   updateMicrophone();
