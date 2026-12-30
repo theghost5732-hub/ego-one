@@ -2197,6 +2197,7 @@ static bool egoMqttConnect() {
   mqttClient.setTimeout(6);
   if (!mqttClient.connect(EGO_MQTT_HOST, EGO_MQTT_PORT)) {
     Serial.println("[MQTT] TLS connect failed");
+    mqttClient.stop();  // release any partial TLS state before the retry
     return false;
   }
   uint8_t packet[ego::mqtt::kMaxPacketLength];
@@ -2369,6 +2370,7 @@ static bool egoWsConnect() {
   wsClient.setTimeout(6);
   if (!wsClient.connect(EGO_WS_HOST, EGO_WS_PORT)) {
     Serial.println("[WS] TLS connect failed");
+    wsClient.stop();  // release any partial TLS state before the retry
     return false;
   }
   uint8_t randomBytes[ego::ws::kKeyBytes];
