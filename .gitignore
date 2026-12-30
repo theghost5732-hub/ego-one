@@ -1,3 +1,5 @@
+<<<<<<< HEAD
+=======
 # preview generator output (the PNGs under preview/ are committed)
 preview/raw/
 tools/preview/preview
@@ -5,6 +7,7 @@ tools/preview/preview
 # PlatformIO
 .pio/
 .pioenvs/
+>>>>>>> origin/main
 # bridge runtime state (holds your robot IP / token)
 dashboard/config/bridge.json
 # android build outputs
@@ -17,7 +20,10 @@ android/debug.keystore
 # python
 __pycache__/
 *.pyc
+<<<<<<< HEAD
+=======
 # polyglot ports
 rust/target/
 c/build/
 micropython/frames/
+>>>>>>> origin/main

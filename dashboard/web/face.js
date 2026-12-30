@@ -1,16 +1,16 @@
-/* EGO One — face renderer.
+/* EGO One face renderer: a port of the firmware's own engine.
  *
- * A direct port of the v0.9.0 firmware face engine (renderFace/drawEye/drawMouth
- * in firmware/EGO_One_Alpha_v0_9_0/*.ino) onto a 128x64 1-bit framebuffer, so the
- * dashboard shows the same pixels the OLED shows: same preset table, same
- * transition easing (tau 180 ms), same blink timing, same gaze wander.
+ * Source of truth: firmware/EGO_One_Alpha_v0_9_0/src/ego_faces.cpp (engine v1.0.0).
+ * The port keeps the same pipeline:
+ *   4x4 supersampled coverage buffer -> ordered 4x4 Bayer dither -> 1-bit XBM,
+ *   springs on every facial parameter, and the same life layer (irregular blinks,
+ *   saccades, idle wander, squint/brow blips, breathing, squash and stretch).
  *
- * Everything it draws comes from web/gen/firmware.js, which is generated from the
- * firmware source by dashboard/tools/gen_firmware.py. If the firmware table
- * changes, regenerate that file: this renderer has no geometry of its own.
- *
- * It is a *local* render. The dashboard labels it as such; only values the robot
- * reports (PONG / serial INFO) are presented as device state.
+ * Presets, geometry, physics constants and the Bayer matrix are NOT written here:
+ * they come from web/gen/firmware.js, generated from the C++ by
+ * dashboard/tools/gen_firmware.py. `dashboard/tests/face_parity.mjs` renders the
+ * same frames through this port and through the compiled C++ and compares them
+ * byte for byte, so a drifting port fails the test instead of lying on screen.
  */
 (function (global) {
   'use strict';
@@ -20,360 +20,774 @@
 
   var W = FW.display.width;
   var H = FW.display.height;
-  var MOUTH = { NEUTRAL: 0, SMILE: 1, FROWN: 2, OPEN: 3, GRIN: 4, O_SHAPE: 5, SMALL_SMILE: 6, FLAT: 7, WAVE: 8 };
+  var G = FW.geometry;
+  var PH = FW.physics;
 
-  // ---------------------------------------------------------------- framebuffer
-  function Fb() { this.d = new Uint8Array(W * H); }
-  Fb.prototype.clear = function () { this.d.fill(0); };
-  Fb.prototype.px = function (x, y, c) {
-    x |= 0; y |= 0;
-    if (x < 0 || y < 0 || x >= W || y >= H) return;
-    this.d[y * W + x] = c === undefined ? 1 : c;
-  };
-  Fb.prototype.hline = function (x, y, w, c) {
-    for (var i = 0; i < w; i++) this.px(x + i, y, c);
-  };
-  Fb.prototype.vline = function (x, y, h, c) {
-    for (var i = 0; i < h; i++) this.px(x, y + i, c);
-  };
-  Fb.prototype.line = function (x0, y0, x1, y1, c) {
-    x0 |= 0; y0 |= 0; x1 |= 0; y1 |= 0;
-    var dx = Math.abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
-    var dy = -Math.abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
-    var err = dx + dy;
-    for (;;) {
-      this.px(x0, y0, c);
-      if (x0 === x1 && y0 === y1) break;
-      var e2 = 2 * err;
-      if (e2 >= dy) { err += dy; x0 += sx; }
-      if (e2 <= dx) { err += dx; y0 += sy; }
-    }
-  };
-  Fb.prototype.disc = function (cx, cy, r, c) {
-    cx |= 0; cy |= 0; r = Math.round(r);
-    if (r < 0) return;
-    for (var dy = -r; dy <= r; dy++) {
-      var dx = Math.floor(Math.sqrt(Math.max(0, r * r - dy * dy)));
-      this.hline(cx - dx, cy + dy, dx * 2 + 1, c);
-    }
-  };
-  Fb.prototype.circle = function (cx, cy, r, c) {
-    var steps = Math.max(24, Math.round(2 * Math.PI * r * 1.6));
-    for (var i = 0; i < steps; i++) {
-      var a = (i / steps) * Math.PI * 2;
-      this.px(Math.round(cx + r * Math.cos(a)), Math.round(cy + r * Math.sin(a)), c);
-    }
-  };
-  Fb.prototype.triangle = function (x0, y0, x1, y1, x2, y2, c) {
-    var minX = Math.min(x0, x1, x2), maxX = Math.max(x0, x1, x2);
-    var minY = Math.min(y0, y1, y2), maxY = Math.max(y0, y1, y2);
-    var d = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2);
-    if (d === 0) return;
-    for (var y = minY; y <= maxY; y++) {
-      for (var x = minX; x <= maxX; x++) {
-        var a = ((y1 - y2) * (x - x2) + (x2 - x1) * (y - y2)) / d;
-        var b = ((y2 - y0) * (x - x2) + (x0 - x2) * (y - y2)) / d;
-        var cc = 1 - a - b;
-        if (a >= -0.02 && b >= -0.02 && cc >= -0.02) this.px(x, y, c);
-      }
-    }
-  };
-  // u8g2 drawRBox: filled rectangle with quarter-circle corners.
-  Fb.prototype.rbox = function (x, y, w, h, r, c) {
-    x |= 0; y |= 0; w |= 0; h |= 0; r = Math.round(r);
-    r = Math.max(0, Math.min(r, Math.floor(Math.min(w, h) / 2)));
-    for (var j = 0; j < h; j++) {
-      var d = Math.min(j, h - 1 - j);
-      var inset = 0;
-      if (d < r) {
-        var k = r - d;
-        inset = r - Math.floor(Math.sqrt(Math.max(0, r * r - k * k)));
-      }
-      this.hline(x + inset, y + j, w - inset * 2, c);
-    }
-  };
-  // u8g2 drawEllipse(cx, cy, rx, ry, quadrants): outline arcs only.
-  // Quadrant flags follow U8g2: 0x01 UR, 0x02 UL, 0x04 LL, 0x08 LR.
-  var Q = { UR: 0x01, UL: 0x02, LL: 0x04, LR: 0x08 };
-  Fb.prototype.ellipse = function (cx, cy, rx, ry, quads, c) {
-    var steps = Math.max(48, Math.round(2 * Math.PI * (Math.abs(rx) + Math.abs(ry)) * 1.5));
-    for (var i = 0; i < steps; i++) {
-      var a = (i / steps) * Math.PI * 2;
-      var sin = Math.sin(a), cos = Math.cos(a);
-      var ok = false;
-      if (sin >= 0 && cos >= 0) ok = !!(quads & Q.LR);
-      else if (sin >= 0 && cos < 0) ok = !!(quads & Q.LL);
-      else if (sin < 0 && cos >= 0) ok = !!(quads & Q.UR);
-      else ok = !!(quads & Q.UL);
-      if (!ok) continue;
-      this.px(Math.round(cx + rx * cos), Math.round(cy + ry * sin), c);
-    }
-  };
+  // Mouth enum, in the order of ego_faces.h.
+  var M = { NEUTRAL: 0, FLAT: 1, SMILE: 2, SMALL_SMILE: 3, FROWN: 4, OPEN: 5, GRIN: 6, O_SHAPE: 7, WAVE: 8, SMIRK: 9 };
+  var FLAG = { HEART: 1, CLOSED_HAPPY: 2, WINK_LEFT: 4, WINK_RIGHT: 8 };
+  var MOODS = ['Boot', 'Idle', 'Listening', 'Thinking', 'Speaking', 'Focus', 'Music', 'Offline', 'Error'];
 
-  // ------------------------------------------------------------ face engine
-  function smoothApproach(cur, target, factor) { return cur + (target - cur) * factor; }
-
-  function FaceEngine() {
-    this.byName = {};
-    for (var i = 0; i < FW.expressions.length; i++) this.byName[FW.expressions[i].name] = i;
-    this.index = 0;
-    this.state = 'IDLE';
-    this.intensity = 82;
-    this.cur = { openness: 25, eyeWidth: 25, gazeX: 0, gazeY: 0, browAngle: 0, asymmetry: 0, mouthAmount: 0, mouth: MOUTH.NEUTRAL };
-    this.target = Object.assign({}, this.cur);
-    this.mouthSwitchAt = 0;
-    this.gazeOffX = 0; this.gazeOffY = 0;
-    this.gazeTargetX = 0; this.gazeTargetY = 0;
-    this.manualGazeUntil = 0;
-    this.blinkActive = false;
-    this.blinkStartedAt = 0;
-    this.nextBlinkAt = 0;
-    this.nextGazeAt = 0;
-    this.doubleBlinkPending = false;
-    this.speechLevel = 0;
-    this.speechLevelUntil = 0;
-    this.expressionExpiresAt = 0;
-    this.now = 0;
-    this.setExpression('calm', 82);
-    this.cur = Object.assign({}, this.target);
-    this.nextBlinkAt = 2600 + Math.random() * 2100;
-    this.nextGazeAt = FW.timing.gazeMinMs + Math.random() * (FW.timing.gazeMaxMs - FW.timing.gazeMinMs);
+  // ---------------------------------------------------------------- helpers
+  function clampf(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+  function lerpf(a, b, t) { return a + (b - a) * t; }
+  function smooth01(t) {
+    t = clampf(t, 0, 1);
+    return t * t * (3 - 2 * t);
   }
 
-  FaceEngine.prototype.preset = function (name) {
-    var idx = this.byName[name];
-    return idx === undefined ? null : FW.expressions[idx];
+  // ---------------------------------------------------- supersampled canvas
+  var cov = new Uint16Array(W * H);
+  var SSN = 16;
+  var SS_OFF = [0.125, 0.375, 0.625, 0.875];
+
+  function canvasClear() { cov.fill(0); }
+  function coverAdd(x, y, n) {
+    if (n <= 0) return;
+    var i = y * W + x, v = cov[i] + n;
+    cov[i] = v > SSN ? SSN : v;
+  }
+  function coverSub(x, y, n) {
+    if (n <= 0) return;
+    var i = y * W + x, v = cov[i] - n;
+    cov[i] = v < 0 ? 0 : v;
+  }
+
+  function rasterBounds(x0, y0, x1, y1, erase, inside) {
+    var ix0 = Math.floor(x0), iy0 = Math.floor(y0);
+    var ix1 = Math.ceil(x1), iy1 = Math.ceil(y1);
+    if (ix0 < 0) ix0 = 0;
+    if (iy0 < 0) iy0 = 0;
+    if (ix1 > W - 1) ix1 = W - 1;
+    if (iy1 > H - 1) iy1 = H - 1;
+    for (var y = iy0; y <= iy1; ++y) {
+      for (var x = ix0; x <= ix1; ++x) {
+        var hits = 0;
+        for (var sy = 0; sy < 4; ++sy) {
+          var py = y + SS_OFF[sy];
+          for (var sx = 0; sx < 4; ++sx) {
+            var px = x + SS_OFF[sx];
+            if (inside(px, py)) ++hits;
+          }
+        }
+        if (erase) coverSub(x, y, hits); else coverAdd(x, y, hits);
+      }
+    }
+  }
+
+  // ------------------------------------------------------------- primitives
+  function fillEllipse(cx, cy, rx, ry, erase) {
+    if (rx <= 0 || ry <= 0) return;
+    var rx2 = rx * rx, ry2 = ry * ry;
+    rasterBounds(cx - rx, cy - ry, cx + rx, cy + ry, erase, function (px, py) {
+      var dx = px - cx, dy = py - cy;
+      return (dx * dx) / rx2 + (dy * dy) / ry2 <= 1;
+    });
+  }
+
+  function fillLens(cx, cy, rx, upperR, lowerR, erase) {
+    if (rx <= 0) return;
+    var top = upperR > 0.01 ? upperR : 0.01;
+    var bot = lowerR > 0.01 ? lowerR : 0.01;
+    var rx2 = rx * rx;
+    rasterBounds(cx - rx, cy - top, cx + rx, cy + bot, erase, function (px, py) {
+      var dx = px - cx, dy = py - cy;
+      var ry = dy < 0 ? top : bot;
+      return (dx * dx) / rx2 + (dy * dy) / (ry * ry) <= 1;
+    });
+  }
+
+  function fillCircle(cx, cy, r, erase) { fillEllipse(cx, cy, r, r, erase); }
+
+  function fillRoundRect(x, y, w, h, r, erase) {
+    if (w <= 0 || h <= 0) return;
+    var rr = clampf(r, 0, 0.5 * (w < h ? w : h));
+    var cx0 = x + rr, cx1 = x + w - rr;
+    var cy0 = y + rr, cy1 = y + h - rr;
+    var rr2 = rr * rr;
+    rasterBounds(x, y, x + w, y + h, erase, function (px, py) {
+      if (px < x || px > x + w || py < y || py > y + h) return false;
+      var qx = px < cx0 ? (cx0 - px) : (px > cx1 ? (px - cx1) : 0);
+      var qy = py < cy0 ? (cy0 - py) : (py > cy1 ? (py - cy1) : 0);
+      return qx * qx + qy * qy <= rr2;
+    });
+  }
+
+  function fillPolygon(pts, count, erase) {
+    if (count < 3) return;
+    var minX = pts[0], maxX = pts[0], minY = pts[1], maxY = pts[1];
+    for (var i = 1; i < count; ++i) {
+      var px = pts[2 * i], py = pts[2 * i + 1];
+      if (px < minX) minX = px;
+      if (px > maxX) maxX = px;
+      if (py < minY) minY = py;
+      if (py > maxY) maxY = py;
+    }
+    rasterBounds(minX, minY, maxX, maxY, erase, function (qx, qy) {
+      var inside = false;
+      for (var a = 0, b = count - 1; a < count; b = a++) {
+        var xi = pts[2 * a], yi = pts[2 * a + 1];
+        var xj = pts[2 * b], yj = pts[2 * b + 1];
+        if (((yi > qy) !== (yj > qy)) && (qx < (xj - xi) * (qy - yi) / (yj - yi) + xi)) {
+          inside = !inside;
+        }
+      }
+      return inside;
+    });
+  }
+
+  function strokeCapsule(x0, y0, x1, y1, r, erase) {
+    if (r <= 0) return;
+    var dx = x1 - x0, dy = y1 - y0;
+    var len2 = dx * dx + dy * dy;
+    rasterBounds(Math.min(x0, x1) - r, Math.min(y0, y1) - r,
+      Math.max(x0, x1) + r, Math.max(y0, y1) + r, erase, function (px, py) {
+        var t = 0;
+        if (len2 > 0.0001) {
+          t = ((px - x0) * dx + (py - y0) * dy) / len2;
+          t = clampf(t, 0, 1);
+        }
+        var qx = px - (x0 + dx * t);
+        var qy = py - (y0 + dy * t);
+        return qx * qx + qy * qy <= r * r;
+      });
+  }
+
+  function strokeArc(cx, cy, rx, ry, a0, a1, thickness, erase) {
+    if (rx <= 0 || ry <= 0 || thickness <= 0) return;
+    var rmin = (rx < ry ? rx : ry);
+    var norm = thickness / rmin;
+    var lo = (a0 < a1 ? a0 : a1), hi = (a0 < a1 ? a1 : a0);
+    var ex = (rx > ry ? rx : ry) + thickness;
+    rasterBounds(cx - ex, cy - ex, cx + ex, cy + ex, erase, function (px, py) {
+      var ux = (px - cx) / rx;
+      var uy = (py - cy) / ry;
+      var e = Math.sqrt(ux * ux + uy * uy);
+      if (e < 1 - norm || e > 1 + norm) return false;
+      var a = Math.atan2(uy, ux);
+      if (a < 0) a += 6.28318530718;
+      return a >= lo && a <= hi;
+    });
+  }
+
+  function fillHeart(cx, cy, r, erase) {
+    fillCircle(cx - r * 0.52, cy - r * 0.34, r * 0.60, erase);
+    fillCircle(cx + r * 0.52, cy - r * 0.34, r * 0.60, erase);
+    fillPolygon([cx - r * 1.02, cy - r * 0.18,
+                 cx + r * 1.02, cy - r * 0.18,
+                 cx, cy + r * 1.05], 3, erase);
+  }
+
+  // ------------------------------------------------------------- randomness
+  var rng = 0x9E3779B9 | 0;
+  function rndNext() {
+    var x = rng | 0;
+    x ^= x << 13; x |= 0;
+    x ^= x >>> 17;
+    x ^= x << 5; x |= 0;
+    rng = x;
+    return x >>> 0;
+  }
+  function rndUnit() { return (rndNext() >>> 8) * (1 / 16777216); }
+  function rndRange(a, b) { return a + (b - a) * rndUnit(); }
+  function rndChance(p) { return rndUnit() < p; }
+
+  // --------------------------------------------------------------- the face
+  function P() {
+    return { lidOpen: 1, eyeWidth: 26, gazeX: 0, gazeY: 0, browRaise: 0, browAngle: 0,
+             squint: 0, upperLid: 0, pupil: 1, mouthCurve: 0, mouthOpen: 0, mouthWidth: 16, asym: 0 };
+  }
+
+  function FaceEngine() {
+    this.presets = FW.presets;
+    this.byName = {};
+    for (var i = 0; i < this.presets.length; i++) this.byName[this.presets[i].name] = i;
+    this.reset(0, 0x9E3779B9);
+  }
+
+  FaceEngine.prototype.reset = function (nowMs, seed) {
+    rng = (seed ? seed : 0x9E3779B9) | 0;
+    this.expression = 0;
+    this.intensity = 100;
+    this.mood = 'Idle';
+    this.speechLevel = 0;
+    this.speechUntil = 0;
+    this.manualGazeUntil = 0;
+    this.manualGazeX = 0; this.manualGazeY = 0;
+    this.winkLeft = false; this.winkRight = false;
+    this.winkUntil = 0;
+    this.expressionExpiresAt = 0;
+    this.blinkActive = false;
+    this.blinkAmount = 0;
+    this.blinkSecond = false;
+    this.squash = 1; this.squashVel = 0;
+    this.bob = 0;
+    this.wanderX = 0; this.wanderVelX = 0; this.wanderTargetX = 0;
+    this.wanderY = 0; this.wanderVelY = 0; this.wanderTargetY = 0;
+    this.microX = 0; this.microY = 0;
+    this.squintBlip = 0; this.squintBlipVel = 0; this.squintBlipTarget = 0;
+    this.browBlip = 0; this.browBlipVel = 0; this.browBlipTarget = 0;
+    this.squintBlipUntil = 0;
+    this.browBlipUntil = 0;
+    this.breathPhase = 0;
+    this.styleChangedAt = nowMs;
+    this.mouthStyle = M.NEUTRAL;
+
+    this.base = P();
+    this.applyPreset();
+    this.cur = Object.assign({}, this.base);
+    this.target = Object.assign({}, this.base);
+    this.vel = { lidOpen: 0, eyeWidth: 0, gazeX: 0, gazeY: 0, browRaise: 0, browAngle: 0,
+                 squint: 0, upperLid: 0, pupil: 0, mouthCurve: 0, mouthOpen: 0, mouthWidth: 0, asym: 0 };
+
+    this.lastUpdate = nowMs;
+    this.nextWanderAt = nowMs + 900;
+    this.nextMicroAt = nowMs + 500;
+    this.nextSquintAt = nowMs + Math.floor(rndRange(6000, 12000));
+    this.nextBrowAt = nowMs + Math.floor(rndRange(9000, 18000));
+    this.blinkNext = nowMs + Math.floor(rndRange(700, 1800));
+    this.initialised = true;
+    this.overrides = { flags: 0, until: 0, lid: 1, eyeW: 26, squint: 0, mouthOpen: 0, mouthStyle: M.NEUTRAL };
   };
 
-  FaceEngine.prototype.applyPreset = function (idx) {
-    var p = FW.expressions[idx];
-    var neutral = FW.expressions[0];
-    var amount = this.intensity / 100;
-    this.target.openness = neutral.openness + (p.openness - neutral.openness) * amount;
-    this.target.eyeWidth = neutral.eyeWidth + (p.eyeWidth - neutral.eyeWidth) * amount;
-    this.target.gazeX = p.gazeX * amount;
-    this.target.gazeY = p.gazeY * amount;
-    this.target.browAngle = p.browAngle * amount;
-    this.target.asymmetry = p.asymmetry * amount;
-    this.target.mouth = amount < 0.12 ? MOUTH.NEUTRAL : MOUTH[p.mouth];
-    this.target.mouthAmount = p.mouthAmount * amount;
+  FaceEngine.prototype.applyPreset = function () {
+    var p = this.presets[this.expression];
+    var n = this.presets[0];
+    var a = clampf(this.intensity / 100, 0, 1);
+    var ai = smooth01(a);
+    var mix = function (pv, nv) { return nv + (pv - nv) * ai; };
+    var b = this.base;
+    b.lidOpen = clampf(mix(p.lidOpen, n.lidOpen) / 100, 0, 1);
+    b.eyeWidth = clampf(mix(p.eyeWidth, n.eyeWidth), 14, 32);
+    b.gazeX = clampf(mix(p.gazeX, n.gazeX) / 10, -1, 1);
+    b.gazeY = clampf(mix(p.gazeY, n.gazeY) / 10, -1, 1);
+    b.browRaise = clampf(mix(p.browRaise, n.browRaise) / 10 * 3, -3.6, 3.6);
+    b.browAngle = clampf(mix(p.browAngle, n.browAngle) / 10, -1, 1);
+    b.squint = clampf(mix(p.squint, n.squint) / 10, 0, 1);
+    b.upperLid = clampf(mix(p.upperLid, n.upperLid) / 10, 0, 1);
+    b.pupil = clampf(1 + mix(p.pupil, n.pupil) / 10 * 0.45, 0.6, 1.5);
+    b.mouthCurve = clampf(mix(p.mouthCurve, n.mouthCurve) / 10, -1, 1);
+    b.mouthOpen = clampf(mix(p.mouthOpen, n.mouthOpen) / 10, 0, 1);
+    b.mouthWidth = clampf(mix(p.mouthWidth, n.mouthWidth), 9, 26);
+    b.asym = clampf(mix(p.asym, n.asym) / 10, 0, 1);
+    if (ai > 0.15) {
+      if (p.flags & FLAG.WINK_LEFT) this.winkLeft = true;
+      if (p.flags & FLAG.WINK_RIGHT) this.winkRight = true;
+    }
   };
 
-  FaceEngine.prototype.setExpression = function (name, intensity) {
-    var idx = this.byName[name];
-    if (idx === undefined) return false;
-    if (intensity !== undefined) this.intensity = Math.max(0, Math.min(100, Math.round(intensity)));
-    this.index = idx;
-    this.applyPreset(idx);
-    this.mouthSwitchAt = this.now + FW.timing.mouthSwitchMs;
-    this.expressionExpiresAt = (name === 'wink_left' || name === 'wink_right')
-      ? this.now + FW.timing.winkMs : 0;
+  FaceEngine.prototype.setExpression = function (index) {
+    if (index < 0 || index >= this.presets.length) return false;
+    var changed = index !== this.expression;
+    this.expression = index;
+    this.expressionExpiresAt = 0;
+    this.winkLeft = this.winkRight = false;
+    this.applyPreset();
+    var flags = this.presets[index].flags;
+    if (flags & FLAG.WINK_LEFT) this.winkLeft = true;
+    if (flags & FLAG.WINK_RIGHT) this.winkRight = true;
+    if (this.winkLeft || this.winkRight) {
+      this.winkUntil = this.lastUpdate + PH.winkMs;
+      this.expressionExpiresAt = this.winkUntil;
+    }
+    if (changed) {
+      this.squashVel -= 0.9;
+      this.nextWanderAt = this.lastUpdate + Math.floor(rndRange(900, 2200));
+    }
     return true;
   };
 
-  FaceEngine.prototype.setIntensity = function (v) {
-    this.intensity = Math.max(0, Math.min(100, Math.round(v)));
-    this.applyPreset(this.index);
-    this.mouthSwitchAt = this.now + FW.timing.mouthSwitchMs;
+  FaceEngine.prototype.setExpressionByName = function (name) {
+    var i = this.byName[name];
+    if (i === undefined) return false;
+    return this.setExpression(i);
   };
 
-  FaceEngine.prototype.setState = function (state) {
-    if (FW.states.indexOf(state) === -1) return false;
-    this.state = state;
-    var face = FW.stateExpressions[state];
-    if (face) this.setExpression(face, state === 'IDLE' ? 82 : this.intensity);
-    this.nextBlinkAt = this.now + 2600 + Math.random() * 2100;
+  FaceEngine.prototype.setIntensity = function (value) {
+    this.intensity = clampf(value, 0, 100) | 0;
+    this.applyPreset();
+  };
+
+  FaceEngine.prototype.setMood = function (mood) {
+    if (MOODS.indexOf(mood) === -1) return false;
+    this.mood = mood;
+    this.scheduleNextBlink(this.lastUpdate);
     return true;
-  };
-
-  FaceEngine.prototype.setGaze = function (x, y) {
-    this.gazeTargetX = Math.max(-8, Math.min(8, x));
-    this.gazeTargetY = Math.max(-6, Math.min(6, y));
-    this.manualGazeUntil = this.now + FW.timing.manualGazeHoldMs;
   };
 
   FaceEngine.prototype.setSpeechLevel = function (level) {
-    this.speechLevel = Math.max(0, Math.min(100, level));
-    this.speechLevelUntil = this.now + 220;
+    this.speechLevel = clampf(level, 0, 100) | 0;
+    this.speechUntil = this.lastUpdate + 150;
   };
 
-  FaceEngine.prototype.blinkInterval = function () {
-    var t = FW.timing;
-    var ranges = {
-      LISTENING: [2100, 3900], THINKING: [3200, 5600], FOCUS: [3800, 6500], SPEAKING: [2600, 4700],
-      MUSIC: [2400, 4300], OFFLINE: [3000, 5200], ERROR_STATE: [2200, 3900], IDLE: [2600, 5100], BOOTING: [2600, 5100]
-    };
-    var r = ranges[this.state] || [2600, 5100];
-    return r[0] + Math.random() * (r[1] - r[0]);
+  FaceEngine.prototype.setGaze = function (x, y) {
+    this.manualGazeX = clampf(x / 8, -1, 1);
+    this.manualGazeY = clampf(y / 6, -1, 1);
+    this.manualGazeUntil = this.lastUpdate + PH.manualGazeMs;
   };
 
-  FaceEngine.prototype.update = function (dtMs) {
-    this.now += dtMs;
-    var dt = Math.min(100, dtMs);
-    var factor = 1 - Math.exp(-dt / FW.timing.easeTauMs);
-    this.cur.openness = smoothApproach(this.cur.openness, this.target.openness, factor);
-    this.cur.eyeWidth = smoothApproach(this.cur.eyeWidth, this.target.eyeWidth, factor);
-    this.cur.gazeX = smoothApproach(this.cur.gazeX, this.target.gazeX, factor);
-    this.cur.gazeY = smoothApproach(this.cur.gazeY, this.target.gazeY, factor);
-    this.cur.browAngle = smoothApproach(this.cur.browAngle, this.target.browAngle, factor);
-    this.cur.asymmetry = smoothApproach(this.cur.asymmetry, this.target.asymmetry, factor);
-    this.cur.mouthAmount = smoothApproach(this.cur.mouthAmount, this.target.mouthAmount, factor);
-    if (this.now >= this.mouthSwitchAt) this.cur.mouth = this.target.mouth;
+  FaceEngine.prototype.blinkNow = function (doubleBlink) {
+    this.startBlink(this.lastUpdate, 200);
+    this.blinkSecond = !!doubleBlink;
+    this.blinkNext = this.lastUpdate + 4000;
+  };
 
-    if (this.expressionExpiresAt && this.now >= this.expressionExpiresAt) {
+  FaceEngine.prototype.wink = function (leftSide) {
+    if (leftSide) this.winkLeft = true; else this.winkRight = true;
+    this.winkUntil = this.lastUpdate + PH.winkMs;
+  };
+
+  FaceEngine.prototype.blinkBaseInterval = function () {
+    var table = { Listening: 2900, Thinking: 4300, Speaking: 3200, Focus: 5200,
+                  Music: 3100, Offline: 4200, Error: 3000, Boot: 2600, Idle: 3500 };
+    return table[this.mood] !== undefined ? table[this.mood] : 3500;
+  };
+
+  FaceEngine.prototype.scheduleNextBlink = function (now) {
+    var base = this.blinkBaseInterval();
+    var sleepy = (this.target.lidOpen < 0.42) ? 1.8 : 1.0;
+    var interval = Math.floor(base * rndRange(0.55, 1.65) * sleepy);
+    if (interval < 900) interval = 900;
+    this.blinkNext = now + interval;
+  };
+
+  FaceEngine.prototype.blinkCurve = function (p) {
+    if (p < 0.36) return smooth01(p / 0.36);
+    if (p < 0.56) return 1;
+    return 1 - smooth01((p - 0.56) / 0.44);
+  };
+
+  FaceEngine.prototype.startBlink = function (now, duration) {
+    this.blinkActive = true;
+    this.blinkStart = now;
+    this.blinkDuration = duration;
+    this.squashVel -= 0.45;
+  };
+
+  FaceEngine.prototype.springTo = function (key, target, stiffness, damping, dt) {
+    var acc = (target - this.cur[key]) * stiffness - this.vel[key] * damping;
+    this.vel[key] += acc * dt;
+    this.cur[key] += this.vel[key] * dt;
+  };
+
+  FaceEngine.prototype.springParams = function (t, dt, stiffness, damping) {
+    var c = this.cur, v = this.vel;
+    function step(key, target, k, d) {
+      var acc = (target - c[key]) * k - v[key] * d;
+      v[key] += acc * dt;
+      c[key] += v[key] * dt;
+    }
+    step('lidOpen', t.lidOpen, stiffness, damping);
+    step('eyeWidth', t.eyeWidth, stiffness, damping);
+    step('gazeX', t.gazeX, stiffness * 1.35, damping * 1.15);
+    step('gazeY', t.gazeY, stiffness * 1.35, damping * 1.15);
+    step('browRaise', t.browRaise, stiffness, damping);
+    step('browAngle', t.browAngle, stiffness, damping);
+    step('squint', t.squint, stiffness, damping);
+    step('upperLid', t.upperLid, stiffness, damping);
+    step('pupil', t.pupil, stiffness, damping);
+    step('mouthCurve', t.mouthCurve, stiffness, damping);
+    step('mouthOpen', t.mouthOpen, stiffness, damping);
+    step('mouthWidth', t.mouthWidth, stiffness, damping);
+    step('asym', t.asym, stiffness, damping);
+  };
+
+  FaceEngine.prototype.applyOverrides = function (t, now) {
+    var o = this.overrides;
+    if (o.flags === 0) return;
+    if (now >= o.until) { o.flags = 0; return; }
+    if (o.flags & 1) t.lidOpen = o.lid;
+    if (o.flags & 2) t.eyeWidth = o.eyeW;
+    if (o.flags & 4) t.squint = o.squint;
+    if (o.flags & 8) t.mouthOpen = o.mouthOpen;
+  };
+
+  // Direct parameter control, mirroring EYES / SQUINT / MOUTH on the firmware.
+  FaceEngine.prototype.eyes = function (open, width) {
+    var o = this.overrides;
+    o.flags |= 1;
+    o.lid = clampf(open / 100, 0, 1);
+    if (width !== undefined && width > 0) { o.flags |= 2; o.eyeW = clampf(width, 14, 32); }
+    o.until = this.lastUpdate + 2600;
+  };
+  FaceEngine.prototype.squint = function (value) {
+    var o = this.overrides;
+    o.flags |= 4;
+    o.squint = clampf(value / 100, 0, 1);
+    o.until = this.lastUpdate + 2600;
+  };
+  FaceEngine.prototype.mouth = function (styleIndex, open) {
+    var o = this.overrides;
+    o.flags |= 8;
+    o.mouthStyle = styleIndex;
+    o.mouthOpen = open === undefined ? 0 : clampf(open / 100, 0, 1);
+    this.mouthStyle = styleIndex;
+    o.until = this.lastUpdate + 2600;
+  };
+
+  FaceEngine.prototype.update = function (now) {
+    if (!this.initialised) this.reset(now, 0x9E3779B9);
+    var dt = (now - this.lastUpdate) / 1000;
+    if (dt > PH.maxDt) dt = PH.maxDt;
+    if (dt < 0.001) dt = 0.001;
+    this.lastUpdate = now;
+
+    if (this.speechLevel !== 0 && now >= this.speechUntil) this.speechLevel = 0;
+
+    if (this.expressionExpiresAt !== 0 && now >= this.expressionExpiresAt) {
       this.expressionExpiresAt = 0;
-      var back = { LISTENING: 'listening', THINKING: 'thinking', SPEAKING: 'speaking', FOCUS: 'focused', MUSIC: 'happy' };
-      this.setExpression(back[this.state] || 'calm');
+      this.winkLeft = this.winkRight = false;
+      this.setExpressionByName(FW.moodExpressions[this.mood] || 'calm');
+    }
+    if ((this.winkLeft || this.winkRight) && now >= this.winkUntil) {
+      this.winkLeft = this.winkRight = false;
     }
 
-    if (this.state === 'IDLE' && this.now >= this.manualGazeUntil && this.now >= this.nextGazeAt) {
-      this.gazeTargetX = Math.floor(Math.random() * 7) - 3;
-      this.gazeTargetY = Math.floor(Math.random() * 5) - 2;
-      this.nextGazeAt = this.now + FW.timing.gazeMinMs + Math.random() * (FW.timing.gazeMaxMs - FW.timing.gazeMinMs);
+    // blink scheduler
+    if (!this.blinkActive && now >= this.blinkNext) {
+      var duration = 220;
+      if (this.target.lidOpen < 0.42 && rndChance(0.35)) duration = 420;
+      else if (rndChance(0.06)) duration = 360;
+      this.startBlink(now, duration);
+      this.blinkSecond = rndChance(0.08);
     }
-    if (this.now >= this.manualGazeUntil && this.state !== 'IDLE') {
-      this.gazeTargetX = 0; this.gazeTargetY = 0;
-    }
-    var gzFactor = factor * 0.75;
-    this.gazeOffX = smoothApproach(this.gazeOffX, this.gazeTargetX, gzFactor);
-    this.gazeOffY = smoothApproach(this.gazeOffY, this.gazeTargetY, gzFactor);
-
-    if (!this.blinkActive && this.now >= this.nextBlinkAt) {
-      this.blinkActive = true;
-      this.blinkStartedAt = this.now;
-      if (this.doubleBlinkPending) this.doubleBlinkPending = false;
-    }
-    if (this.blinkActive && this.now - this.blinkStartedAt >= FW.timing.blinkMs) {
-      this.blinkActive = false;
-      if (Math.random() < 0.09) {
-        this.doubleBlinkPending = true;
-        this.nextBlinkAt = this.now + 190;
-      } else {
-        this.doubleBlinkPending = false;
-        this.nextBlinkAt = this.now + this.blinkInterval();
-      }
-    }
-    if (this.speechLevelUntil && this.now >= this.speechLevelUntil) this.speechLevel = 0;
-  };
-
-  FaceEngine.prototype.name = function () { return FW.expressions[this.index].name; };
-
-  FaceEngine.prototype.drawHeart = function (fb, cx, cy, r) {
-    fb.disc(cx - r, cy - Math.floor(r / 2), r, 1);
-    fb.disc(cx + r, cy - Math.floor(r / 2), r, 1);
-    fb.triangle(cx - 2 * r, cy - Math.floor(r / 2), cx + 2 * r, cy - Math.floor(r / 2), cx, cy + 2 * r, 1);
-  };
-
-  FaceEngine.prototype.drawEye = function (fb, x, y, w, h, gazeX, gazeY, brow, blink) {
-    if (blink) {
-      fb.hline(x + 2, y + Math.floor(h / 2), w - 4, 1);
-      fb.hline(x + 5, y + Math.floor(h / 2) + 2, w - 10, 1);
-      return;
-    }
-    if (this.name() === 'love') {
-      this.drawHeart(fb, x + Math.floor(w / 2), y + Math.floor(h / 2), 5);
-      if (brow !== 0) fb.line(x + 2, y - 3 + brow, x + w - 2, y - 3 - brow, 1);
-      return;
-    }
-    var radius = Math.floor(Math.min(h, w) / 2);
-    fb.rbox(x, y, w, h, radius, 1);
-
-    var pupilR = h < 13 ? 2 : 4;
-    var pupilX = x + Math.floor(w / 2) + gazeX;
-    var pupilY = y + Math.floor(h / 2) + gazeY;
-    pupilX = Math.max(x + pupilR + 2, Math.min(x + w - pupilR - 2, pupilX));
-    pupilY = Math.max(y + pupilR + 1, Math.min(y + h - pupilR - 1, pupilY));
-    fb.disc(pupilX, pupilY, pupilR, 0);
-
-    if (brow !== 0) fb.line(x + 2, y - 3 + brow, x + w - 2, y - 3 - brow, 1);
-  };
-
-  FaceEngine.prototype.drawMouth = function (fb, style, amount) {
-    var cx = 64, cy = 54;
-    var width = 8 + Math.abs(amount) * 2;
-    var half = Math.floor(width / 2);
-    switch (style) {
-      case MOUTH.NEUTRAL:
-        fb.hline(cx - half + 2, cy, width - 4, 1);
-        break;
-      case MOUTH.FLAT:
-        fb.hline(cx - half - 1, cy, width + 2, 1);
-        break;
-      case MOUTH.SMILE:
-        fb.ellipse(cx, cy - 1, half + 1, Math.max(3, 2 + amount), Q.LL | Q.LR, 1);
-        break;
-      case MOUTH.SMALL_SMILE:
-        fb.ellipse(cx, cy - 1, half - 1, Math.max(2, 1 + Math.floor(amount / 2)), Q.LL | Q.LR, 1);
-        break;
-      case MOUTH.FROWN: {
-        var ry = Math.max(2, Math.abs(amount));
-        fb.ellipse(cx, cy + 2 + ry, half + 1, ry, Q.UL | Q.UR, 1);
-        break;
-      }
-      case MOUTH.OPEN:
-        fb.ellipse(cx, cy, Math.max(3, Math.floor(width / 3)), Math.max(3, 2 + Math.abs(amount)), Q.UR | Q.UL | Q.LL | Q.LR, 1);
-        break;
-      case MOUTH.O_SHAPE:
-        fb.circle(cx, cy, Math.max(3, 3 + Math.floor(Math.abs(amount) / 2)), 1);
-        break;
-      case MOUTH.GRIN:
-        fb.rbox(cx - half, cy - 3, width, 7, 3, 1);
-        fb.hline(cx - half + 2, cy - 1, width - 4, 0);
-        break;
-      case MOUTH.WAVE: {
-        var rx = Math.max(3, Math.floor(width / 4));
-        fb.ellipse(cx - rx, cy + 2, rx, 2, Q.UL | Q.UR, 1);
-        fb.ellipse(cx + rx, cy - 2, rx, 2, Q.LL | Q.LR, 1);
-        break;
-      }
-    }
-  };
-
-  // Port of renderFace(): identical geometry to the firmware.
-  FaceEngine.prototype.render = function (fb) {
-    fb.clear();
-    var eyeH = Math.round(this.cur.openness);
-    var eyeW = Math.round(this.cur.eyeWidth);
-    eyeH = Math.max(5, Math.min(30, eyeH));
-    eyeW = Math.max(17, Math.min(29, eyeW));
-
-    var leftH = Math.max(5, Math.min(30, eyeH - Math.round(this.cur.asymmetry * 0.35)));
-    var rightH = Math.max(5, Math.min(30, eyeH + Math.round(this.cur.asymmetry * 0.35)));
-    var name = this.name();
-    var winkL = name === 'wink_left';
-    var winkR = name === 'wink_right';
-    if (winkL) leftH = 5;
-    if (winkR) rightH = 5;
-
     if (this.blinkActive) {
-      var phase = (this.now - this.blinkStartedAt) / FW.timing.blinkMs;
-      var amt = phase < 0.5 ? phase * 2 : (1 - phase) * 2;
-      leftH = Math.max(3, leftH - Math.floor(leftH * amt));
-      rightH = Math.max(3, rightH - Math.floor(rightH * amt));
+      var elapsed = now - this.blinkStart;
+      if (elapsed >= this.blinkDuration) {
+        this.blinkActive = false;
+        this.blinkAmount = 0;
+        if (this.blinkSecond) {
+          this.blinkSecond = false;
+          this.blinkNext = now + Math.floor(rndRange(130, 240));
+        } else {
+          this.scheduleNextBlink(now);
+        }
+      } else {
+        this.blinkAmount = this.blinkCurve(elapsed / this.blinkDuration);
+      }
     }
 
-    var leftX = 20;
-    var rightX = W - 20 - eyeW;
-    var leftY = 27 - Math.floor(leftH / 2);
-    var rightY = 27 - Math.floor(rightH / 2);
-    var gx = Math.round(this.cur.gazeX + this.gazeOffX);
-    var gy = Math.round(this.cur.gazeY + this.gazeOffY);
-    var brow = Math.round(this.cur.browAngle);
-
-    this.drawEye(fb, leftX, leftY, eyeW, leftH, gx, gy, brow, (this.blinkActive && leftH <= 5) || winkL);
-    this.drawEye(fb, rightX, rightY, eyeW, rightH, gx, gy, -brow, (this.blinkActive && rightH <= 5) || winkR);
-
-    var mouthAmount = Math.round(this.cur.mouthAmount);
-    var mouthStyle = this.cur.mouth;
-    if (this.state === 'SPEAKING' && this.speechLevel > 0) {
-      mouthAmount = Math.max(-5, Math.min(9, mouthAmount + Math.floor(this.speechLevel / 22)));
-      if (this.speechLevel > 62) mouthStyle = MOUTH.OPEN;
+    // gaze: idle wander + micro saccades
+    if (now >= this.nextWanderAt) {
+      var lively = (this.mood === 'Idle' || this.mood === 'Music' || this.mood === 'Listening');
+      if (lively) {
+        if (rndChance(0.16)) {
+          this.wanderTargetX = rndRange(-0.62, 0.62);
+          this.wanderTargetY = rndRange(-0.32, 0.36);
+        } else {
+          this.wanderTargetX = rndRange(-0.26, 0.26);
+          this.wanderTargetY = rndRange(-0.18, 0.20);
+        }
+      } else {
+        this.wanderTargetX = 0;
+        this.wanderTargetY = 0;
+      }
+      this.nextWanderAt = now + Math.floor(rndRange(1600, 3900));
     }
-    this.drawMouth(fb, mouthStyle, mouthAmount);
-    return fb;
+    if (now >= this.nextMicroAt) {
+      this.microX = rndRange(-0.045, 0.045);
+      this.microY = rndRange(-0.03, 0.03);
+      this.nextMicroAt = now + Math.floor(rndRange(650, 1750));
+    }
+
+    // idle micro expressions
+    if (now >= this.nextSquintAt) {
+      this.squintBlipTarget = rndRange(0.12, 0.3);
+      this.squintBlipUntil = now + 240;
+      this.nextSquintAt = now + Math.floor(rndRange(7000, 16000));
+    }
+    if (this.squintBlipUntil !== 0 && now >= this.squintBlipUntil) {
+      this.squintBlipTarget = 0;
+      this.squintBlipUntil = 0;
+    }
+    if (now >= this.nextBrowAt) {
+      this.browBlipTarget = rndRange(0.5, 1.6);
+      this.browBlipUntil = now + 300;
+      this.nextBrowAt = now + Math.floor(rndRange(9000, 20000));
+    }
+    if (this.browBlipUntil !== 0 && now >= this.browBlipUntil) {
+      this.browBlipTarget = 0;
+      this.browBlipUntil = 0;
+    }
+
+    this.breathPhase += dt;
+    var breath = Math.sin(this.breathPhase * 6.28318530718 / PH.breathPeriod);
+    this.bob = 0.55 * breath;
+
+    // assemble the frame target
+    var t = Object.assign({}, this.base);
+    var manual = (this.manualGazeUntil !== 0) && (this.manualGazeUntil > now);
+    if (manual) {
+      t.gazeX = this.manualGazeX;
+      t.gazeY = this.manualGazeY;
+      this.wanderTargetX = 0;
+      this.wanderTargetY = 0;
+    } else {
+      t.gazeX = clampf(this.base.gazeX + this.wanderX + this.microX, -1, 1);
+      t.gazeY = clampf(this.base.gazeY + this.wanderY + this.microY, -1, 1);
+    }
+    t.squint = clampf(this.base.squint + this.squintBlip, 0, 1);
+    t.browRaise = clampf(this.base.browRaise + this.browBlip, -4.5, 4.5);
+    if (this.mood === 'Speaking' && this.speechLevel > 0) {
+      var s = this.speechLevel / 100;
+      t.mouthOpen = clampf(this.base.mouthOpen + s * 0.95, 0, 1);
+      t.mouthCurve = clampf(this.base.mouthCurve + s * 0.15, -1, 1);
+      t.eyeWidth = clampf(this.base.eyeWidth + s * 1.5, 14, 32);
+    }
+    this.applyOverrides(t, now);
+    this.target = t;
+
+    // integrate
+    var steps = Math.ceil(dt / PH.subStep);
+    if (steps < 1) steps = 1;
+    if (steps > PH.maxSubSteps) steps = PH.maxSubSteps;
+    var h = dt / steps;
+    for (var i = 0; i < steps; ++i) {
+      this.springParams(t, h, PH.stiffness, PH.damping);
+      this.stepAux('wanderX', 'wanderVelX', this.wanderTargetX, 900, 52, h);
+      this.stepAux('wanderY', 'wanderVelY', this.wanderTargetY, 900, 52, h);
+      this.stepAux('squintBlip', 'squintBlipVel', this.squintBlipTarget, 300, 32, h);
+      this.stepAux('browBlip', 'browBlipVel', this.browBlipTarget, 260, 30, h);
+      this.stepAux('squash', 'squashVel', 1, 250, 24, h);
+    }
+
+    var c = this.cur;
+    c.lidOpen = clampf(c.lidOpen, 0, 1);
+    c.gazeX = clampf(c.gazeX, -1.05, 1.05);
+    c.gazeY = clampf(c.gazeY, -1.05, 1.05);
+    c.squint = clampf(c.squint, 0, 1);
+    c.upperLid = clampf(c.upperLid, 0, 1);
+    c.browAngle = clampf(c.browAngle, -1.1, 1.1);
+    c.pupil = clampf(c.pupil, 0.55, 1.55);
+    c.mouthCurve = clampf(c.mouthCurve, -1, 1);
+    c.mouthOpen = clampf(c.mouthOpen, 0, 1);
+    c.mouthWidth = clampf(c.mouthWidth, 8, 27);
+    c.eyeWidth = clampf(c.eyeWidth, 13, 33);
+    c.asym = clampf(c.asym, 0, 1);
+    c.lidOpen = clampf(c.lidOpen * (1 - this.blinkAmount), 0, 1);
+
+    var style = this.presets[this.expression].mouth;
+    if (this.mood === 'Speaking' && this.speechLevel > 55) style = M.OPEN;
+    if (style !== this.mouthStyle && (now - this.styleChangedAt) >= PH.mouthSwitchMs) {
+      this.mouthStyle = style;
+      this.styleChangedAt = now;
+    }
   };
 
-  // ------------------------------------------------------------------ canvas
+  FaceEngine.prototype.stepAux = function (valueKey, velKey, target, stiffness, damping, dt) {
+    var acc = (target - this[valueKey]) * stiffness - this[velKey] * damping;
+    this[velKey] += acc * dt;
+    this[valueKey] += this[velKey] * dt;
+  };
+
+  // ------------------------------------------------------------- rendering
+  function Xf(sx, sy, bob) { this.sx = sx; this.sy = sy; this.bob = bob; }
+  Xf.prototype.x = function (v) { return G.pivotX + (v - G.pivotX) * this.sx; };
+  Xf.prototype.y = function (v) { return G.pivotY + (v - G.pivotY) * this.sy + this.bob; };
+  Xf.prototype.w = function (v) { return v * this.sx; };
+  Xf.prototype.h = function (v) { return v * this.sy; };
+
+  function drawOneEye(xf, leftSide, openness, halfW, pupilScale, gx, gy, squint, upperLid,
+                      lidSlant, closedHappy, heart) {
+    var cxw = G.pivotX + (leftSide ? -G.eyeDx : G.eyeDx);
+    var cx = xf.x(cxw);
+    var cy = xf.y(G.eyeCy);
+    var rx = xf.w(halfW);
+    var full = xf.h(G.eyeFullH * 0.5);
+    var upper = full * openness * (1 - 0.55 * upperLid);
+    var lower = full * openness * (1 - 0.55 * squint);
+
+    if (closedHappy) {
+      strokeCapsule(cx - rx * 0.95, cy + xf.h(2.6), cx, cy - xf.h(3.4), 1.8, false);
+      strokeCapsule(cx, cy - xf.h(3.4), cx + rx * 0.95, cy + xf.h(2.6), 1.8, false);
+      return;
+    }
+    if (openness <= 0.09) {
+      strokeArc(cx, cy - xf.h(1.0), rx * 0.92, xf.h(2.6), 0.30, 2.84, 1.85, false);
+      return;
+    }
+    if (heart) {
+      fillHeart(cx, cy, rx * 0.80, false);
+      return;
+    }
+
+    fillLens(cx, cy, rx, upper, lower, false);
+
+    if (Math.abs(lidSlant) > 1.3 && upper > xf.h(3.2)) {
+      var innerX = cx + (leftSide ? rx : -rx);
+      var outerX = cx + (leftSide ? -rx : rx);
+      var baseY = cy - upper * 0.58;
+      var limit = upper * 0.55;
+      var slant = clampf(lidSlant, -limit, limit);
+      var innerY = baseY + slant;
+      var outerY = baseY - slant * 0.35;
+      var pts = new Array(14);
+      for (var i = 0; i < 5; ++i) {
+        var tt = i / 4;
+        pts[2 * i] = lerpf(outerX - 2, innerX + 2, tt);
+        pts[2 * i + 1] = lerpf(outerY, innerY, tt) - Math.sin(tt * 3.14159265) * upper * 0.16;
+      }
+      pts[10] = innerX + 2; pts[11] = innerY - 26;
+      pts[12] = outerX - 2; pts[13] = outerY - 26;
+      fillPolygon(pts, 7, true);
+    }
+
+    var maxPupil = (upper < lower ? upper : lower);
+    var pr = xf.h(4.0) * pupilScale;
+    if (pr > maxPupil * 0.80) pr = maxPupil * 0.80;
+    if (pr > 1.15) {
+      var roomX = rx - pr - xf.w(1.6);
+      var roomY = maxPupil - pr - xf.h(1.0);
+      var px = cx + clampf(gx, -1, 1) * (roomX > 0 ? roomX : 0);
+      var py = cy + clampf(gy, -1, 1) * (roomY > 0 ? roomY : 0);
+      fillCircle(px, py, pr, true);
+      fillCircle(px - pr * 0.30, py - pr * 0.34, (pr * 0.26 > 0.62 ? pr * 0.26 : 0.62), false);
+    }
+  }
+
+  function drawBrow(xf, leftSide, halfW, eyeUpper, browRaise, browAngle) {
+    var cxw = G.pivotX + (leftSide ? -G.eyeDx : G.eyeDx);
+    var cx = xf.x(cxw);
+    var eyeTop = xf.y(G.eyeCy) - eyeUpper;
+    var baseY = eyeTop - xf.h(5.2) - xf.h(browRaise);
+    var minY = eyeTop - xf.h(2.6);
+    if (baseY > minY) baseY = minY;
+    var halfBrow = xf.w(halfW * 0.80);
+    var tilt = browAngle * xf.h(3.4);
+    var innerX = cx + (leftSide ? halfBrow : -halfBrow);
+    var outerX = cx + (leftSide ? -halfBrow : halfBrow);
+    var innerY = baseY - tilt;
+    var outerY = baseY + tilt * 0.42;
+    var midX = (outerX + innerX) * 0.5;
+    var midY = (outerY + innerY) * 0.5 - xf.h(0.4);
+    strokeCapsule(outerX, outerY, midX, midY, xf.h(1.6), false);
+    strokeCapsule(midX, midY, innerX, innerY, xf.h(1.3), false);
+  }
+
+  function drawMouth(xf, style, curve, open, widthPx) {
+    var cx = xf.x(G.pivotX);
+    var cy = xf.y(G.mouthCy);
+    var halfW = xf.w(widthPx * 0.62);
+    var c = Math.abs(curve);
+    switch (style) {
+      case M.NEUTRAL:
+        strokeCapsule(cx - halfW * 0.62, cy, cx + halfW * 0.62, cy, xf.h(1.35), false);
+        break;
+      case M.FLAT:
+        strokeCapsule(cx - halfW * 0.82, cy, cx + halfW * 0.82, cy, xf.h(1.20), false);
+        break;
+      case M.SMILE: {
+        var ryS = xf.h(1.6 + 4.6 * c);
+        strokeArc(cx, cy - xf.h(1.0), halfW, ryS, 0.30, 2.84, xf.h(1.55), false);
+        break;
+      }
+      case M.SMALL_SMILE: {
+        var rySS = xf.h(1.0 + 2.2 * c);
+        strokeArc(cx, cy - xf.h(0.4), halfW * 0.70, rySS, 0.45, 2.69, xf.h(1.40), false);
+        break;
+      }
+      case M.FROWN: {
+        var ryF = xf.h(1.4 + 3.8 * c);
+        strokeArc(cx, cy + ryF, halfW * 0.86, ryF, 3.50, 5.93, xf.h(1.50), false);
+        break;
+      }
+      case M.OPEN: {
+        var ryO = xf.h(1.8 + 5.4 * open);
+        fillEllipse(cx, cy, halfW * 0.60, ryO, false);
+        break;
+      }
+      case M.GRIN: {
+        var hh = xf.h(3.4 + 3.6 * open);
+        fillRoundRect(cx - halfW, cy - hh * 0.5, halfW * 2.0, hh, xf.h(2.2), false);
+        strokeCapsule(cx - halfW * 0.66, cy - hh * 0.16, cx + halfW * 0.66, cy - hh * 0.16, xf.h(0.85), true);
+        break;
+      }
+      case M.O_SHAPE: {
+        var ryQ = xf.h(2.7 + 3.2 * open);
+        var rxQ = halfW * 0.34;
+        fillEllipse(cx, cy, rxQ, ryQ, false);
+        fillEllipse(cx, cy, rxQ - xf.w(1.5), ryQ - xf.h(1.5), true);
+        break;
+      }
+      case M.WAVE: {
+        var rxW = halfW * 0.46;
+        strokeArc(cx - rxW * 0.95, cy + xf.h(1.3), rxW, xf.h(1.7), 3.45, 5.98, xf.h(1.30), false);
+        strokeArc(cx + rxW * 0.95, cy - xf.h(1.3), rxW, xf.h(1.7), 0.35, 2.79, xf.h(1.30), false);
+        break;
+      }
+      case M.SMIRK: {
+        strokeArc(cx + halfW * 0.12, cy - xf.h(1.0), halfW * 0.78,
+          xf.h(1.4 + 3.4 * c), 0.22, 2.05, xf.h(1.55), false);
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  function composeFrame(out) {
+    out.fill(0);
+    var bayer = G.bayer;
+    for (var y = 0; y < H; ++y) {
+      var page = (y >> 3) * W;
+      var bit = 1 << (y & 7);
+      var row = y * W;
+      var brow = (y & 3) * 4;
+      for (var x = 0; x < W; ++x) {
+        var c = cov[row + x];
+        var on;
+        if (c >= 15) on = true;
+        else if (c <= 1) on = false;
+        else on = c > bayer[brow + (x & 3)];
+        if (on) out[page + x] |= bit;
+      }
+    }
+    return out;
+  }
+
+  FaceEngine.prototype.render = function (nowMs, out) {
+    out = out || new Uint8Array(1024);
+    if (!this.initialised) this.update(nowMs);
+    canvasClear();
+
+    var breath = this.bob / 0.55;
+    var squash = clampf(this.squash, 0.86, 1.14) * (1 + 0.010 * breath);
+    var xf = new Xf(1 / Math.sqrt(squash), squash, this.bob);
+
+    var p = this.presets[this.expression];
+    var strong = this.intensity > 15;
+    var heart = strong && (p.flags & FLAG.HEART);
+    var closedHappy = strong && (p.flags & FLAG.CLOSED_HAPPY);
+
+    var openL = this.cur.lidOpen;
+    var openR = this.cur.lidOpen;
+    if (this.cur.asym > 0.01) {
+      openL *= (1 - 0.22 * this.cur.asym);
+      openR *= (1 + 0.10 * this.cur.asym);
+    }
+    if (this.winkLeft) openL = 0;
+    if (this.winkRight) openR = 0;
+
+    var halfW = this.cur.eyeWidth * 0.5;
+    var fullHalf = G.eyeFullH * 0.5;
+    var upperL = fullHalf * openL * (1 - 0.55 * this.cur.upperLid);
+    var upperR = fullHalf * openR * (1 - 0.55 * this.cur.upperLid);
+
+    var slant = -this.cur.browAngle * xf.h(3.2);
+    drawOneEye(xf, true, openL, halfW, this.cur.pupil, this.cur.gazeX, this.cur.gazeY,
+      this.cur.squint, this.cur.upperLid, slant, closedHappy, heart);
+    drawOneEye(xf, false, openR, halfW, this.cur.pupil, this.cur.gazeX, this.cur.gazeY,
+      this.cur.squint, this.cur.upperLid, slant, closedHappy, heart);
+    drawBrow(xf, true, halfW, xf.h(upperL), this.cur.browRaise, this.cur.browAngle);
+    drawBrow(xf, false, halfW, xf.h(upperR), this.cur.browRaise, this.cur.browAngle);
+    drawMouth(xf, this.mouthStyle, this.cur.mouthCurve, this.cur.mouthOpen, this.cur.mouthWidth);
+
+    return composeFrame(out);
+  };
+
+  FaceEngine.prototype.name = function () { return this.presets[this.expression].name; };
+
+  // ------------------------------------------------------------------ views
   var LIT = [246, 236, 208];
 
   function View(canvas, opts) {
@@ -383,30 +797,41 @@
     this.canvas.height = H;
     this.ctx = canvas.getContext('2d');
     this.engine = new FaceEngine();
-    this.fb = new Fb();
+    this.frame = new Uint8Array(1024);
     this.image = this.ctx.createImageData(W, H);
     this.last = 0;
     this.running = false;
     this.onFrame = opts.onFrame || null;
     this.animated = opts.animated !== false;
+    this.clock = 0;
   }
 
   View.prototype.paint = function () {
-    var fb = this.engine.render(this.fb);
+    var out = this.engine.render(this.clock, this.frame);
     var data = this.image.data;
-    for (var i = 0; i < fb.d.length; i++) {
-      var o = i * 4;
-      if (fb.d[i]) { data[o] = LIT[0]; data[o + 1] = LIT[1]; data[o + 2] = LIT[2]; data[o + 3] = 255; }
-      else { data[o] = 0; data[o + 1] = 0; data[o + 2] = 0; data[o + 3] = 0; }
+    for (var y = 0; y < H; ++y) {
+      var page = (y >> 3) * W;
+      for (var x = 0; x < W; ++x) {
+        var on = (out[page + x] >> (y & 7)) & 1;
+        var o = (y * W + x) * 4;
+        if (on) {
+          data[o] = LIT[0]; data[o + 1] = LIT[1]; data[o + 2] = LIT[2]; data[o + 3] = 255;
+        } else {
+          data[o] = 0; data[o + 1] = 0; data[o + 2] = 0; data[o + 3] = 0;
+        }
+      }
     }
     this.ctx.putImageData(this.image, 0, 0);
   };
 
   View.prototype.loop = function (ts) {
     if (!this.running) return;
-    var dt = this.last ? ts - this.last : FW.timing.fpsMs;
+    var dt = this.last ? ts - this.last : 33;
     this.last = ts;
-    if (this.animated) this.engine.update(Math.min(120, dt));
+    if (this.animated) {
+      this.clock += Math.min(120, Math.max(1, dt));
+      this.engine.update(this.clock);
+    }
     this.paint();
     if (this.onFrame) this.onFrame(this.engine);
     global.requestAnimationFrame(this.loop.bind(this));
@@ -418,49 +843,38 @@
     this.last = 0;
     global.requestAnimationFrame(this.loop.bind(this));
   };
-
   View.prototype.stop = function () { this.running = false; };
 
-  // Static thumbnail of one preset: used by the expression grid.
-  function thumbnail(canvas, name, intensity) {
+  // Still frame of one preset, rendered by the same engine (used by the grid).
+  function thumbnail(canvas, name, intensity, settleMs) {
     var eng = new FaceEngine();
-    eng.intensity = intensity === undefined ? 100 : intensity;
-    eng.setExpression(name, eng.intensity);
-    eng.cur = Object.assign({}, eng.target);
-    eng.cur.mouth = eng.target.mouth;
-    eng.blinkActive = false;
-    eng.nextBlinkAt = 1e9;
-    eng.nextGazeAt = 1e9;
-    eng.gazeOffX = eng.gazeOffY = 0;
-    var fb = new Fb();
-    eng.render(fb);
+    eng.reset(0, 7);
+    eng.setIntensity(intensity === undefined ? 100 : intensity);
+    var index = eng.byName[name];
+    if (index === undefined) return;
+    eng.setExpression(index);
+    var t = 0, until = settleMs === undefined ? 700 : settleMs;
+    while (t < until) { t += 33; eng.update(t); }
+    for (var guard = 0; guard < 40 && eng.blinkActive; ++guard) { t += 33; eng.update(t); }
+    var out = eng.render(t);
     canvas.width = W;
     canvas.height = H;
     var ctx = canvas.getContext('2d');
     var img = ctx.createImageData(W, H);
-    for (var i = 0; i < fb.d.length; i++) {
-      var o = i * 4;
-      if (fb.d[i]) { img.data[o] = LIT[0]; img.data[o + 1] = LIT[1]; img.data[o + 2] = LIT[2]; img.data[o + 3] = 255; }
+    for (var y = 0; y < H; ++y) {
+      var page = (y >> 3) * W;
+      for (var x = 0; x < W; ++x) {
+        if (((out[page + x] >> (y & 7)) & 1) === 0) continue;
+        var o = (y * W + x) * 4;
+        img.data[o] = LIT[0]; img.data[o + 1] = LIT[1]; img.data[o + 2] = LIT[2]; img.data[o + 3] = 255;
+      }
     }
     ctx.putImageData(img, 0, 0);
   }
 
-  // XBM frame for the firmware's MEDIA screen (1025-byte UDP packet: type + 1024).
-  function toXbm(fb) {
-    var out = new Uint8Array(1024);
-    for (var y = 0; y < H; y++) {
-      for (var x = 0; x < W; x++) {
-        if (!fb.d[y * W + x]) continue;
-        var byteIndex = y * 16 + (x >> 3);
-        out[byteIndex] |= 1 << (x & 7);
-      }
-    }
-    return out;
-  }
-
   global.EGOFace = {
-    W: W, H: H, MOUTH: MOUTH,
-    Fb: Fb, FaceEngine: FaceEngine, View: View,
-    thumbnail: thumbnail, toXbm: toXbm
+    W: W, H: H, MOUTH: M, FLAG: FLAG, MOODS: MOODS,
+    FaceEngine: FaceEngine, View: View, thumbnail: thumbnail,
+    toXbm: function (frame) { return frame.slice(); }
   };
 })(window);

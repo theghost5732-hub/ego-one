@@ -17,25 +17,33 @@ from one of three places, and the UI labels which:
 | --- | --- |
 | `متصل` / `مش بيرد` / `مش متصل` | `PONG` answer to a `PING` on UDP 4210 |
 | MIC / SPK / SEC, version, IP, RTT | the same `PONG` line |
+| fw, state, face, heap, uptime, wifi, ip, mic, spk, battery, persona, timers, router | the robot's `STATUS` JSON reply on UDP (polled every PING) |
 | STATE, FACE, heap, uptime, Wi-Fi, packets | `INFO` lines on the serial console (bridge only) |
-| the 128x64 face preview | `web/gen/firmware.js`, generated from the firmware source |
+| the 128x64 face preview | `web/gen/firmware.js` (presets, geometry, physics) + `web/face.js`, a verified port of `src/ego_faces.cpp` |
 
 Things the firmware does not have are said out loud instead of faked:
 
 * **Battery** - firmware v0.9.0 has no battery measurement, so the card says so and
-  shows no number. If a future firmware reports it in `INFO`, it appears automatically.
+  shows no number. Any `batt*` key that arrives later (serial `INFO` or a `STATUS`
+  reply) is displayed with its source, automatically.
 * **OTA** - no `ArduinoOTA`/`Update` in the firmware, so the card says updates are USB-only.
+  Any `ota*` telemetry key switches the card to "the robot is reporting" mode.
 * **mDNS** - no `ESPmDNS`, so there is no `ego-one.local`; you enter an IP, or use discovery.
 * **UDP telemetry** - only `PING` answers over UDP; everything else is serial-only.
 
-`tools/gen_firmware.py` parses the `.ino` (expression table, timing constants, state
-map, capabilities) into `web/gen/firmware.js`. `--check` fails when the firmware
+`tools/gen_firmware.py` parses the firmware sources (expression table, timing constants,
+state map, capabilities) into `web/gen/firmware.js`. It globs `firmware/**/*.{ino,h,cpp}`,
+so the table can move into a header or a `.cpp` (as it did once already) without breaking
+the dashboard. `--check` fails when the firmware
 changed and the dashboard is stale, and the test suite runs it.
 
 ## What you can do
 
-* **Face** - pick any of the 50 presets; the preview is a port of the firmware's
-  face engine (same geometry, 180 ms easing, blinks, gaze wander, heart eyes, winks).
+* **Face** - pick any of the 50 presets; the preview is a port of the firmware's own
+  engine (v1.0.0: 4x4 supersampled coverage, Bayer dithering, springs, blinks,
+  saccades, breathing, squash/stretch, heart eyes, winks). The port is verified
+  byte-for-byte against the compiled C++ (`dashboard/tests/face_parity.mjs`), so the
+  preview cannot drift from the panel.
   Intensity slider, gaze pad, state buttons, screen switcher.
 * **MEDIA frame** - push the current frame to the robot's screen as a real
   1025-byte packet (1 type byte + 1024-byte XBM). The robot switches to the MEDIA screen.
@@ -63,6 +71,7 @@ changed and the dashboard is stale, and the test suite runs it.
 | to robot | 1025-byte packet: type byte (0 player / 1 lyrics) + 1024-byte XBM | MEDIA frame |
 | serial only | `INFO`, `HELP`, `WIFI <ssid>\|<password>`, `WIFI CLEAR` | over UDP these are "ERR unknown command" |
 | pairing | `AUDIOHOST <ip> <port> [token]`, then `AUTH <token> <command>` | the bridge adds `AUTH` when you set a token |
+| to robot | `STATUS` (proposed, not in v0.9.0) | the bridge asks every poll; if a firmware answers with JSON it is merged into telemetry and shown in the dashboard with no code change |
 
 Lines are ASCII, no newline needed over UDP (the bridge strips any), and the
 firmware's UDP buffer is 128 bytes, so the bridge refuses longer commands instead of
@@ -99,7 +108,9 @@ node dashboard/tests/visual_check.mjs http://127.0.0.1:8099/ /tmp/shots
 node dashboard/tests/native_mode_check.mjs /tmp/shots
 ```
 
-`test_bridge.py` runs `tools/mock_robot.py` (a protocol-accurate fake with a pty
+`face_parity.mjs` compiles the firmware's `ego_faces.cpp`, renders 50 stills plus a
+12-frame animation through both the C++ and `web/face.js`, and fails on any pixel that
+differs. `test_bridge.py` runs `tools/mock_robot.py` (a protocol-accurate fake with a pty
 serial console) and drives the bridge's API. The two Node scripts drive real Chrome
 over CDP: they click controls, capture screenshots, fail on any console error, and the
 native one injects a stub `EgoNative` so the APK's code path is exercised too.

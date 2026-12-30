@@ -129,6 +129,21 @@ class BridgeTest(unittest.TestCase):
         time.sleep(0.2)
         self.assertNotIn("WIFI testnet|password123", [c for c in self.robot.commands if c.startswith("FACE")])
 
+    def test_06b_status_json_telemetry(self):
+        # The firmware answers STATUS with one-line JSON; the bridge merges it into
+        # telemetry so the dashboard shows heap, uptime, router and battery state.
+        self.post("/api/ping", {})
+        for _ in range(30):
+            state = self.get("/api/state")
+            if "fw" in state["telemetry"]["info"]:
+                break
+            time.sleep(0.1)
+        info = state["telemetry"]["info"]
+        self.assertEqual(info.get("fw"), "0.9.0")
+        self.assertEqual(info.get("battery"), "unknown")
+        self.assertIn(info.get("router"), ("idle", "busy", "error", "offline"))
+        self.assertIsNotNone(state["telemetry"]["status_age_s"])
+
     def test_07_chat_without_provider_is_a_clean_error(self):
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             self.post("/api/chat", {"message": "hi"})
