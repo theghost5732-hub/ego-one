@@ -12,3 +12,4 @@ name = "ego-faces"
 path = "src/main.rs"
 
 [dependencies]
+ego-face = { path = "../ego-face" }

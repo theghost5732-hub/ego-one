@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["ego-proto", "ego-face", "ego-router"]
+members = ["ego-proto", "ego-face", "ego-faces", "ego-router"]
 
 [workspace.package]
 version = "0.1.0"

@@ -55,6 +55,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ego-faces"
+version = "0.1.0"
+dependencies = [
+ "ego-face",
+]
+
+[[package]]
 name = "ego-proto"
 version = "0.1.0"
 

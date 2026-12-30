@@ -12,6 +12,7 @@ pub mod presets;
 pub mod raster;
 pub mod png;
 
-pub use engine::{Engine, Mouth, Mood, Snapshot};
+pub use engine::{Engine, Mood, Snapshot};
+pub use presets::Mouth;
 pub use presets::{Preset, PRESETS, PRESET_COUNT};
 pub use raster::{Canvas, FRAME_BYTES, HEIGHT, WIDTH};
