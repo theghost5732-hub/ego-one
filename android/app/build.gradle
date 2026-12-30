@@ -1,0 +1,41 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.m19.egoone'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId "com.m19.egoone"
+        minSdk 23
+        targetSdk 35
+        versionCode 1
+        versionName "1.0.0"
+    }
+
+    buildTypes {
+        debug {
+            applicationIdSuffix ""
+        }
+        release {
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+
+    // No AndroidX dependencies: the app is a WebView plus a UDP bridge.
+}
+
+// The dashboard is the single source of truth for the UI; it is copied into the
+// APK assets at build time so the app and the host dashboard can never drift.
+tasks.register('stageWebAssets', Copy) {
+    from "${rootDir}/../dashboard/web"
+    into "${projectDir}/src/main/assets/web"
+}
+preBuild.dependsOn stageWebAssets

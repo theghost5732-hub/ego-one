@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#08070a">
+<meta name="description" content="EGO One control dashboard — real UDP protocol, no demo data.">
+<title>EGO One — Control</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png" sizes="192x192">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-mark">EGO</span>
+    <span class="brand-sub">ONE</span>
+    <span class="brand-tag">CONTROL</span>
+  </div>
+  <div class="topbar-right">
+    <div class="fw-chip" id="fwChip" title="إصدار الفيرموير">v—</div>
+    <div class="conn" id="connPill" data-state="off">
+      <span class="dot"></span>
+      <span class="conn-text">مش متصل</span>
+    </div>
+  </div>
+</header>
+
+<div class="telemetry-strip" id="telemetryStrip" aria-live="polite">
+  <div class="t-item"><span class="t-k">IP</span><span class="t-v" id="tIp">—</span></div>
+  <div class="t-item"><span class="t-k">RTT</span><span class="t-v" id="tRtt">—</span></div>
+  <div class="t-item"><span class="t-k">STATE</span><span class="t-v" id="tState">—</span></div>
+  <div class="t-item"><span class="t-k">FACE</span><span class="t-v" id="tFace">—</span></div>
+  <div class="t-item"><span class="t-k">MIC</span><span class="t-v" id="tMic">—</span></div>
+  <div class="t-item"><span class="t-k">SPK</span><span class="t-v" id="tSpk">—</span></div>
+  <div class="t-item"><span class="t-k">SEC</span><span class="t-v" id="tSec">—</span></div>
+  <div class="t-item"><span class="t-k">TIER</span><span class="t-v" id="tTier">—</span></div>
+</div>
+
+<nav class="tabs" id="tabs">
+  <button class="tab is-active" data-view="face"><span>الوجه</span></button>
+  <button class="tab" data-view="models"><span>الموديلات</span></button>
+  <button class="tab" data-view="chat"><span>المحادثة</span></button>
+  <button class="tab" data-view="logs"><span>السجلات</span></button>
+  <button class="tab" data-view="link"><span>الاتصال</span></button>
+</nav>
+
+<main>
+
+  <!-- ============================== FACE ============================== -->
+  <section class="view is-active" id="view-face">
+    <div class="face-grid">
+
+      <div class="card oled-card">
+        <div class="card-head">
+          <h2>الشاشة</h2>
+          <span class="src-badge" id="faceSource" data-src="local">معاينة محلية</span>
+        </div>
+        <div class="oled-frame">
+          <div class="oled">
+            <canvas id="oled" width="128" height="64" aria-label="معاينة الوجه 128×64"></canvas>
+          </div>
+          <div class="oled-meta">
+            <span class="mono" id="faceName">calm</span>
+            <span class="mono dim">128×64 · 1-bit</span>
+          </div>
+        </div>
+        <p class="hint" id="faceHint">المعاينة من نفس جداول الوش في الفيرموير — مش قراءة من الروبوت.</p>
+        <div class="row gap">
+          <button class="btn ghost" id="btnMediaFrame">ثبّت الفريم على الشاشة (MEDIA)</button>
+          <button class="btn ghost" id="btnBlink">رمشة</button>
+        </div>
+      </div>
+
+      <div class="card controls-card">
+        <div class="card-head"><h2>التحكم</h2><span class="mono dim" id="cmdCount">0 أمر</span></div>
+
+        <label class="field-label">شدة التعبير <span class="mono" id="intensityVal">82</span></label>
+        <input type="range" id="intensity" min="0" max="100" value="82" step="1" class="slider">
+
+        <label class="field-label">الحالة</label>
+        <div class="chip-row" id="stateRow"></div>
+
+        <label class="field-label">الشاشة المعروضة</label>
+        <div class="chip-row" id="screenRow"></div>
+
+        <label class="field-label">نظرة <span class="mono dim">x −8..8 · y −6..6</span></label>
+        <div class="gaze-pad" id="gazePad" role="grid" aria-label="لوحة النظرة"></div>
+
+        <label class="field-label">الأمان (passive monitor)</label>
+        <div class="chip-row" id="secRow">
+          <button class="chip" data-cmd="SECURITY ON">ON</button>
+          <button class="chip" data-cmd="SECURITY OFF">OFF</button>
+          <button class="chip" data-cmd="SECURITY STATUS">STATUS</button>
+          <button class="chip" data-cmd="SECURITY RESET">RESET</button>
+        </div>
+      </div>
+
+      <div class="card expr-card">
+        <div class="card-head">
+          <h2>التعبيرات <span class="count mono" id="exprCount"></span></h2>
+          <input class="search" id="exprSearch" type="search" placeholder="بحث…" autocomplete="off">
+        </div>
+        <div class="expr-grid" id="exprGrid"></div>
+      </div>
+
+    </div>
+  </section>
+
+  <!-- ============================= MODELS ============================= -->
+  <section class="view" id="view-models">
+    <div class="card">
+      <div class="card-head">
+        <h2>راوتر الموديلات</h2>
+        <span class="mono dim" id="activeModelLabel">—</span>
+      </div>
+      <p class="hint">
+        الراوتر على المضيف: الفيرموير v0.9.0 مابيعرفش موديلات، اللي بيتحكم في الوش هو المضيف.
+        كل مزوّد هنا بيتفحص فعلياً على <span class="mono">/models</span> بتاعه — مفيش حالة مزوّدة وهمية.
+      </p>
+      <div class="providers" id="providerList"></div>
+      <details class="add-provider">
+        <summary>ضيف مزوّد</summary>
+        <form id="providerForm" class="form-grid">
+          <label>ID <input name="id" required placeholder="ollama"></label>
+          <label>الاسم <input name="label" placeholder="Ollama (محلي)"></label>
+          <label>Base URL <input name="base_url" required placeholder="http://127.0.0.1:11434/v1"></label>
+          <label>Model <input name="model" placeholder="llama3.2"></label>
+          <label>مفتاح من متغير بيئة <input name="api_key_env" placeholder="OPENAI_API_KEY"></label>
+          <label>مسار الشات <input name="chat_path" placeholder="/chat/completions"></label>
+          <label>مسار الموديلات <input name="models_path" placeholder="/models"></label>
+          <button class="btn gold" type="submit">حفظ المزوّد</button>
+        </form>
+      </details>
+    </div>
+  </section>
+
+  <!-- ============================== CHAT ============================== -->
+  <section class="view" id="view-chat">
+    <div class="card chat-card">
+      <div class="card-head"><h2>شات مع EGO</h2><span class="mono dim" id="chatProvider">—</span></div>
+      <p class="hint">الردود بتيجي من المزوّد النشط على المضيف، والأوامر اللي بتتبعت للروبوت بتظهر كـchips — كلها من البروتوكول الحقيقي.</p>
+      <div class="chat-log" id="chatLog"></div>
+      <form class="chat-form" id="chatForm">
+        <textarea id="chatInput" rows="1" placeholder="اكتب لـEGO…" autocomplete="off"></textarea>
+        <button class="btn gold" type="submit" id="chatSend">ابعت</button>
+      </form>
+    </div>
+  </section>
+
+  <!-- ============================== LOGS ============================== -->
+  <section class="view" id="view-logs">
+    <div class="card">
+      <div class="card-head">
+        <h2>السجلات</h2>
+        <div class="row gap">
+          <label class="toggle"><input type="checkbox" id="logAuto" checked><span>تلقائي</span></label>
+          <button class="btn ghost small" id="logClear">مسح العرض</button>
+        </div>
+      </div>
+      <p class="hint">سطور البروتوكول زي ما بتيجي: أوامر UDP خارجة، PONG/PONG-ردود، ومخرجات السيريال الخام.</p>
+      <div class="log-filters" id="logFilters">
+        <button class="chip is-on" data-src="all">الكل</button>
+        <button class="chip" data-src="udp">UDP</button>
+        <button class="chip" data-src="serial">سيريال</button>
+        <button class="chip" data-src="bridge">الجسر</button>
+        <button class="chip" data-src="model">الموديل</button>
+      </div>
+      <ol class="log-list" id="logList"></ol>
+    </div>
+  </section>
+
+  <!-- ============================== LINK ============================== -->
+  <section class="view" id="view-link">
+    <div class="link-grid">
+
+      <div class="card">
+        <div class="card-head"><h2>الروبوت</h2></div>
+        <form id="robotForm" class="stack">
+          <label class="field-label">عنوان IP</label>
+          <div class="row gap">
+            <input class="input mono" name="ip" id="robotIp" placeholder="192.168.1.50" inputmode="decimal">
+            <button class="btn gold" type="submit">حفظ</button>
+          </div>
+          <label class="field-label">توكن الاقتران (اختياري)</label>
+          <input class="input mono" name="token" id="robotToken" placeholder="AUTH token" autocomplete="off">
+          <div class="row gap">
+            <button class="btn ghost" type="button" id="btnDiscover">اكتشاف على الشبكة</button>
+            <button class="btn ghost" type="button" id="btnPing">PING</button>
+          </div>
+        </form>
+        <div class="discovered" id="discovered"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2>السيريال</h2><span class="src-badge" id="serialBadge">مقفول</span></div>
+        <p class="hint">
+          السيريال بيدي التيليمتري الكامل (heap، uptime، Wi-Fi، التعبير الحالي) وإعداد الواي فاي —
+          الأوامر دي في الفيرموير <span class="mono">serial-only</span>.
+        </p>
+        <form id="serialForm" class="row gap">
+          <input class="input mono" name="port" placeholder="COM5 أو /dev/ttyUSB0">
+          <button class="btn gold" type="submit">توصيل</button>
+        </form>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2>الواي فاي</h2><span class="src-badge" id="wifiBadge">سيريال فقط</span></div>
+        <form id="wifiForm" class="stack">
+          <input class="input" name="ssid" placeholder="اسم الشبكة" autocomplete="off">
+          <input class="input" name="password" type="password" placeholder="الباسورد (8 حروف على الأقل)" autocomplete="new-password">
+          <button class="btn gold" type="submit" disabled>حفظ على الروبوت</button>
+        </form>
+        <p class="hint" id="wifiHint">محتاج سيريال متوصل — UDP مايقبلش أمر WIFI في v0.9.0.</p>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2>التحديث (OTA)</h2><span class="src-badge" id="otaBadge">—</span></div>
+        <p class="hint" id="otaHint">—</p>
+        <div class="kv" id="otaKv"></div>
+        <p class="hint">قدرات الفيرموير المستخرجة من السورس نفسه (مش تخمين).</p>
+        <div class="kv" id="capsKv"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2>البطارية</h2></div>
+        <div class="kv" id="batteryKv"></div>
+        <p class="hint" id="batteryHint">—</p>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2>الفيرموير على الجهاز</h2></div>
+        <div class="kv" id="infoKv"></div>
+        <p class="hint">القيم دي بتيجي من رد <span class="mono">INFO</span> على السيريال. من غير سيريال، اللي عندنا هو رد PING بس.</p>
+      </div>
+
+    </div>
+  </section>
+
+</main>
+
+<footer class="foot">
+  <span class="mono" id="footBridge">bridge —</span>
+  <span class="dim">EGO One · MIT · بيانات حقيقية فقط</span>
+</footer>
+
+<div class="toasts" id="toasts"></div>
+
+<script src="gen/firmware.js"></script>
+<script src="face.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
