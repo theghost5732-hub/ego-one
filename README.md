@@ -46,6 +46,10 @@ Not implemented yet: external I2S amplifier backend, camera, motors, Spotify, de
 - Heartbeat in the `STATUS` JSON: `rssi`, `host_last_seen_s`, `commands_ok`, `commands_rejected`, `mqtt`, `ws`, `mdns`, `ota`, `ota_pending`.
 - `PROVISION START|STOP|STATUS`: opens an open AP named `EGO-One-XXXX` with a five-minute window and a single form; nothing is stored unless the pairing token matches, and the password is never logged. On success it writes NVS and restarts into station mode.
 
+## Testing
+
+`docs/testing.md` is one table of what is covered by automated tests and what still needs a physical board. Short version: the logic, the crypto, the protocol codecs and the build are tested; the display, touch, microphone, speaker, radio, OTA and provisioning are not.
+
 ## Flashing
 
 `docs/flashing.md` has the two procedures: OTA for firmware-only changes, and a **serial flash** the first time after any change to `partitions.csv` (the partition table is not updated by OTA).

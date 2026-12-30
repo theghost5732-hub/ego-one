@@ -1,0 +1,58 @@
+# What is actually tested
+
+One table, no adjectives. If a row says "unit tested", a command below runs it and fails when it breaks. If it says "needs hardware", nobody has ever run it.
+
+## Runs on every change (no board needed)
+
+| Area | What is covered | Command |
+|---|---|---|
+| Core logic | bounded command parser, strict integer parsing, JSON writer overflow, SHA-256 and HMAC against published vectors, constant-time compare, base64, text ring, provider router (select, timeout, overflow, failover, per-provider context), timer store, mood engine, gesture classifier, session lockout | `tests/test_core.cpp` — 430,818 checks incl. 200k fuzz inputs |
+| Signed OTA | manifest parsing (9 malformed shapes), size and hash enforcement, stream overrun, rollback timer incl. `millis()` wrap, and a real RSA-2048 signature made by openssl at test time (good, flipped byte, foreign key, modified image) | `tests/test_ota.cpp` — 69 checks |
+| MQTT codec | CONNECT/PUBLISH/SUBSCRIBE round trips, 8 malformed packet shapes refused, CONNACK return codes, backoff to its cap, 200k fuzz inputs | `tests/test_mqtt.cpp` — 15,133 checks |
+| WebSocket codec | SHA-1 vectors, the RFC 6455 accept example, masked frame round trip, fragmented/oversized/truncated frames refused, 200k fuzz inputs | `tests/test_ws.cpp` — 14,964 checks |
+| STATUS payload | worst-case JSON fits the firmware buffer (422 of 512 bytes) so a new field cannot break the reply | `tests/test_status_json.cpp` |
+| Firmware source | version, no `setInsecure`/`strcpy`/`strcat`/`sprintf`/`gets`, no credentials in the repo, pairing token from `esp_random`, AUTH required on UDP/MQTT/WS, OTA aborts before commit, provisioning requires the token, non-blocking loop, 50 presets, face engine present | `python3 -m unittest discover -s tests` + `firmware/EGO_One_Alpha_v0_9_0/test_firmware_regression.py` (38 + 35 tests) |
+| Firmware build | compiles for ESP32 core 2.0.17 with U8g2, with the stock table (83.4 % of 1.25 MiB) and with `partitions.csv` (56.0 % of 1.875 MiB) | `pio run` (PlatformIO, `espressif32@6.9.0`) |
+| Host bridge | 20 tests over the HTTP API, protocol framing, provider handling and the MQTT client against a fake broker | `python3 -m unittest discover -s dashboard/tests` |
+| Dashboard preview | 50/50 stills and 12/12 animation frames identical to `ego_faces.cpp`, generated mirror in sync with the firmware source | `node dashboard/tests/face_parity.mjs`, `python3 dashboard/tools/gen_firmware.py --check` |
+
+All of the C++ suites run under AddressSanitizer and UndefinedBehaviorSanitizer.
+
+## Needs a real board (never run)
+
+| Area | Why it cannot be tested here | What to check on the board |
+|---|---|---|
+| Display | no OLED in the loop | face draws, no tearing, contrast |
+| Touch | TTP223 not simulated | tap / double / triple / long press reach the right handlers |
+| Microphone (INMP441) | no I2S device | 16 kHz stream reaches the host, no frame loss |
+| Speaker (internal DAC) | nothing plays in CI | TTS audio is intelligible, no pop on start/stop |
+| Wi-Fi connect + reconnect | no radio | joins, survives an AP restart, reconnects with backoff |
+| TLS (MQTT, WebSocket) | no broker, no certificate | handshake succeeds against a real broker, fails against a wrong CA |
+| OTA | flash write + reboot | image verifies, boots, `OTA CONFIRM` cancels the rollback, a missing confirm rolls back |
+| Provisioning | no AP | `PROVISION START` serves the form, wrong token is rejected, right token stores and reboots |
+| mDNS | no network | `ego-one.local` resolves from another machine |
+| Battery | sense pin disabled (`EGO_BATTERY_SENSE_PIN = -1`) | wire a 1:1 divider to GPIO 35, then `BATTERY` reports a percentage instead of `unknown` |
+| Long-run stability | needs hours of uptime | heap flat over 1000 reconnect cycles (MQTT/WS), no watchdog resets |
+
+## Continuous integration
+
+`.github/workflows/build.yml` runs the native suites and the ESP32 compile on every push. **It has never run:** every workflow run in this repository has stayed `queued` with no runner assigned, which points at the account's Actions settings or minutes, not at the workflow. Until that is fixed, the compile evidence in this repository comes from a local PlatformIO build with the same core (2.0.17) and library (U8g2 2.36.18).
+
+## Running everything locally
+
+```bash
+# C++ suites
+g++ -std=c++11 -fsanitize=address,undefined -o /tmp/test_core tests/test_core.cpp firmware/EGO_One_Alpha_v0_9_0/ego_core.cpp && /tmp/test_core
+g++ -std=c++11 -fsanitize=address,undefined -o /tmp/test_ota  tests/test_ota.cpp  firmware/EGO_One_Alpha_v0_9_0/ego_ota.cpp  firmware/EGO_One_Alpha_v0_9_0/ego_core.cpp && /tmp/test_ota
+g++ -std=c++11 -fsanitize=address,undefined -o /tmp/test_mqtt tests/test_mqtt.cpp firmware/EGO_One_Alpha_v0_9_0/ego_mqtt.cpp && /tmp/test_mqtt
+g++ -std=c++11 -fsanitize=address,undefined -o /tmp/test_ws   tests/test_ws.cpp   firmware/EGO_One_Alpha_v0_9_0/ego_ws.cpp   firmware/EGO_One_Alpha_v0_9_0/ego_core.cpp && /tmp/test_ws
+g++ -std=c++11 -fsanitize=address,undefined -o /tmp/test_status tests/test_status_json.cpp firmware/EGO_One_Alpha_v0_9_0/ego_core.cpp && /tmp/test_status
+
+# Python suites
+python3 -m unittest discover -s tests -p 'test_*.py'
+python3 -m unittest firmware/EGO_One_Alpha_v0_9_0/test_firmware_regression.py
+python3 -m unittest discover -s dashboard/tests -p 'test_*.py'
+
+# Firmware build
+pip install platformio && pio run
+```
