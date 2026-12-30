@@ -539,6 +539,7 @@
     var providers = (Ctl.models && Ctl.models.providers) || [];
     var active = Ctl.models && Ctl.models.active;
     $('#activeModelLabel').textContent = active ? 'النشط: ' + active : 'مفيش مزوّد نشط';
+    renderRobotRouter();
     $('#chatProvider').textContent = active ? active : '—';
     if (!providers.length) {
       box.appendChild(el('div', 'empty', 'مفيش مزوّدين مضبوطين. ضيف واحد من الفورم تحت — مثلاً Ollama على http://127.0.0.1:11434/v1.'));
@@ -595,6 +596,25 @@
     });
   }
 
+  function renderRobotRouter() {
+    var info = Ctl.info || {};
+    if (!FW.capabilities.router) {
+      $('#rrStatus').textContent = 'مش موجود في الفيرموير';
+      $('#rrStatus').dataset.src = 'local';
+      renderKv('#rrKv', [['راوتر', 'الفيرموير ده مافيهوش راوتر', true]]);
+      return;
+    }
+    var state = info.router || null;
+    $('#rrStatus').textContent = state || '—';
+    $('#rrStatus').dataset.src = state ? 'device' : 'local';
+    renderKv('#rrKv', [
+      ['الحالة', val(state)],
+      ['الشخصية', val(info.persona)],
+      ['مؤقتات', val(info.timers)],
+      ['مصدر القيمة', state ? 'STATUS من الروبوت' : 'مفيش رد STATUS', !state]
+    ]);
+  }
+
   // ------------------------------------------------------------------- chat
   function addMessage(kind, text, cmds) {
     var log = $('#chatLog');
@@ -629,11 +649,17 @@
       btn.disabled = true;
       fetch('/api/chat', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message: text })
+        body: JSON.stringify({ message: text, via: $('#chatViaRobot').checked ? 'robot' : 'local' })
       }).then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
         .then(function (res) {
           if (!res.ok || !res.d.ok) { addMessage('err', res.d.error || 'فشل'); return; }
           addMessage('bot', res.d.reply, res.d.sent);
+          if (res.d.robot_route) {
+            var rr = res.d.robot_route;
+            addMessage('bot', 'اتبعت على راوتر الروبوت: ' + rr.sent_bytes + ' بايت'
+              + (rr.truncated ? ' (اتقص عند ' + rr.limit + ' بايت — حد بافر الفيرموير)' : ''), []);
+          }
+          if (res.d.robot_route_error) addMessage('err', 'راوتر الروبوت: ' + res.d.robot_route_error, []);
         })
         .catch(function (e) { addMessage('err', String(e)); })
         .finally(function () { btn.disabled = false; });
@@ -862,6 +888,35 @@
         logFilter = chip.dataset.src;
         renderLogs();
       });
+    });
+
+    // --- robot-side router (firmware v1.1.0) ---
+    function sendRouter(command) {
+      if (NATIVE) { toast('راوتر الروبوت محتاج الجسر', 'bad', 'الأوامر دي بتتبعت من الجسر'); return; }
+      fetch('/api/router', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command: command })
+      }).then(function (r) { return r.json(); }).then(function (d) {
+        if (!d.ok) { toast('مابعتش', 'bad', d.error); return; }
+        toast('اتبعت', 'ok', d.sent);
+      }).catch(function (e) { toast('مابعتش', 'bad', String(e)); });
+    }
+    $$('[data-router]').forEach(function (b) {
+      b.addEventListener('click', function () { sendRouter(b.dataset.router); });
+    });
+    $('#routerForm').addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      var f = new FormData(this);
+      sendRouter('ROUTER ADD ' + (f.get('id') || '') + ' ' + (f.get('model') || 'default')
+        + ' ' + (f.get('needs_key') || '0') + ' ' + (f.get('available') || '1'));
+      this.reset();
+    });
+    $('#routerSelectForm').addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      var id = this.querySelector('input[name=id]').value.trim();
+      if (!id) return;
+      sendRouter('ROUTER SELECT ' + id);
+      this.reset();
     });
 
     $('#providerForm').addEventListener('submit', function (ev) {

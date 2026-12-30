@@ -144,6 +144,11 @@ class BridgeTest(unittest.TestCase):
         self.assertIn(info.get("router"), ("idle", "busy", "error", "offline"))
         self.assertIsNotNone(state["telemetry"]["status_age_s"])
 
+    def test_06c_router_commands_reach_the_robot(self):
+        self.post("/api/router", {"command": "STATUS"})
+        time.sleep(0.3)
+        self.assertIn("ROUTER STATUS", self.robot.commands)
+
     def test_07_chat_without_provider_is_a_clean_error(self):
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             self.post("/api/chat", {"message": "hi"})
@@ -164,6 +169,29 @@ class BridgeTest(unittest.TestCase):
             fw = r.read().decode()
         self.assertIn("window.EGO_FW", fw)
 
+
+class RobotRouterTest(unittest.TestCase):
+    """The bridge drives the firmware's router (ASK -> DELTA... -> DONE)."""
+
+    def test_streaming_respects_the_384_byte_buffer(self):
+        import argparse
+        from ego_bridge import Bridge
+
+        port = free_port()
+        robot = MockRobot(port=port).start()
+        try:
+            args = argparse.Namespace(robot="127.0.0.1", udp_port=port, speaker_udp_port=4211,
+                                      token=None, serial=None, verbose=False)
+            bridge = Bridge(args)
+            result = bridge.speak_through_robot("A" * 600, chunk=64, delay=0)
+            self.assertTrue(result["truncated"])
+            self.assertLessEqual(result["sent_bytes"], 384)
+            time.sleep(0.2)
+            self.assertTrue(any(c.startswith("ROUTER ASK") for c in robot.commands))
+            self.assertTrue(any(c == "ROUTER DONE" for c in robot.commands))
+            self.assertLessEqual(len(robot.router["reply"]), 384)
+        finally:
+            robot.stop()
 
 class FirmwareDataTest(unittest.TestCase):
     def test_generated_data_matches_firmware(self):

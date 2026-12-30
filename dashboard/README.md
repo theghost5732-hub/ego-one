@@ -47,7 +47,13 @@ changed and the dashboard is stale, and the test suite runs it.
   Intensity slider, gaze pad, state buttons, screen switcher.
 * **MEDIA frame** - push the current frame to the robot's screen as a real
   1025-byte packet (1 type byte + 1024-byte XBM). The robot switches to the MEDIA screen.
-* **Model router** - the host brain lives on the PC, not in the firmware. Providers are
+* **Robot router** - firmware v1.1.0 has its own model router. The dashboard sends
+  `ROUTER LIST / STATUS / FAILOVER / ADD / SELECT` for real, and the chat can stream
+  its answer through the robot (`ROUTER ASK` -> `ROUTER DELTA`... -> `ROUTER DONE`), so
+  the face goes THINKING/SPEAKING while the reply plays. The bridge honours both
+  firmware buffers: 128 bytes per command and 384 bytes of reply, and reports a
+  truncation instead of silently cutting the answer.
+* **Host model router** - the host brain lives on the PC, not in the firmware. Providers are
   configured in the dashboard and probed for real against their `/models` endpoint;
   the active one is what the chat uses. Nothing is marked "connected" without an answer.
 * **Chat** - talks to the active provider (any OpenAI-compatible endpoint: Ollama, LM Studio,

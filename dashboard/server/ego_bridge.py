@@ -543,6 +543,39 @@ class Bridge:
         self.log.add("model", f"{provider.get('label') or provider.get('id')} replied in {elapsed} ms", "info")
         return {"reply": reply, "face": face, "provider": provider.get("id"), "ms": elapsed}
 
+    # ---------------------------------------------------------- robot router
+    def router_status(self):
+        """Ask the robot for its router state; the reply lands in the serial log."""
+        try:
+            self.send_command("ROUTER STATUS")
+        except Exception:
+            return None
+        return True
+
+    def speak_through_robot(self, text, chunk=48, delay=0.05):
+        """Drive the firmware's router: ASK -> DELTA... -> DONE.
+
+        The firmware keeps a 384-byte reply buffer and rejects an overflow, so the
+        bridge stops at that limit and says so instead of silently truncating.
+        """
+        limit = 384                      # the firmware's reply buffer
+        max_wire = 128                   # the firmware's UDP command buffer
+        body = " ".join(text.split())
+        # send_command refuses a wire length >= 128, so leave one byte of headroom.
+        ask_room = max_wire - 1 - len(self._frame("ROUTER ASK "))
+        chunk = max(1, min(chunk, max_wire - 1 - len(self._frame("ROUTER DELTA "))))
+        self.send_command("ROUTER ASK " + body[:ask_room])
+        sent = 0
+        for i in range(0, len(body), chunk):
+            piece = body[i:i + chunk]
+            if sent + len(piece) > limit:
+                break
+            self.send_command("ROUTER DELTA " + piece)
+            sent += len(piece)
+            time.sleep(delay)
+        self.send_command("ROUTER DONE")
+        return {"sent_bytes": sent, "truncated": sent < len(body), "limit": limit}
+
     # ------------------------------------------------------------------- state
     def snapshot(self):
         now = time.time()
@@ -784,8 +817,22 @@ class Handler(BaseHTTPRequestHandler):
                         sent.append(f"EMOTION {result['face']} 92")
                     except Exception as exc:
                         result["face_error"] = str(exc)
+                if body.get("via") == "robot":
+                    try:
+                        result["robot_route"] = b.speak_through_robot(result["reply"])
+                        sent.append("ROUTER ASK/DELTA/DONE")
+                    except Exception as exc:
+                        result["robot_route_error"] = str(exc)
                 result["sent"] = sent
                 return self._json({"ok": True, **result})
+            if path == "/api/router":
+                command = (body.get("command") or "").strip()
+                if not command:
+                    return self._error("command required")
+                if not command.upper().startswith("ROUTER"):
+                    command = "ROUTER " + command
+                b.send_command(command)
+                return self._json({"ok": True, "sent": command})
             return self._error("unknown endpoint", 404)
         except ValueError as exc:
             return self._error(exc, 400)
