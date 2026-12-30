@@ -40,6 +40,10 @@ All of the C++ suites run under AddressSanitizer and UndefinedBehaviorSanitizer.
 
 `.github/workflows/build.yml` runs the native suites and the ESP32 compile on every push. **It has never run:** every workflow run in this repository has stayed `queued` with no runner assigned, which points at the account's Actions settings or minutes, not at the workflow. Until that is fixed, the compile evidence in this repository comes from a local PlatformIO build with the same core (2.0.17) and library (U8g2 2.36.18).
 
+## The dashboard's own claim
+
+`dashboard/README.md` has a section that says what the dashboard does (face preview from the firmware's renderer, router, signed OTA, timers, persona, mood, notifications, provisioning window, token rotation, command log with the channel) and what still needs the real board. It is written to match this table; if the two ever disagree, this file wins and the dashboard README is the bug.
+
 ## Running everything locally
 
 ```bash
