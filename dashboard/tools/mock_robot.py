@@ -25,7 +25,7 @@ import sys
 import threading
 import time
 
-VERSION = "0.9.0"
+VERSION = "1.4.0"
 FACES = [
     "neutral", "happy", "very_happy", "excited", "delighted", "curious", "very_curious",
     "thinking", "deep_thinking", "listening", "attentive", "speaking", "whispering",

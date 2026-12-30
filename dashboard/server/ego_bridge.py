@@ -47,6 +47,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]          # dashboard/
 WEB = ROOT / "web"
 CONFIG = ROOT / "config" / "bridge.json"
+try:
+    from mqtt_client import MqttClient
+except ImportError:                                     # run from another cwd
+    import sys as _sys
+    _sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from mqtt_client import MqttClient
+
 DEFAULT_UDP_PORT = 4210
 MAX_LOG = 400
 
@@ -233,6 +240,11 @@ class Bridge:
         # with JSON, it lands here and shows up in the dashboard unchanged.
         self.status = {}
         self.status_at = 0.0
+        self.mqtt = None
+        self.mqtt_device = None
+        self.mqtt_cmd_topic = None
+        self.mqtt_status_topic = None
+        self.mqtt_messages = deque(maxlen=50)
         self.serial = None
         self.serial_status = "off"
         self.models = self.config.get("models", {"providers": [], "active": None})
@@ -273,8 +285,10 @@ class Bridge:
             return f"AUTH {self.token} {command}"
         return command
 
-    def send_command(self, command, record=True):
-        """Send one protocol line to the robot over UDP. Returns what was sent."""
+    def send_command(self, command, record=True, transport="udp"):
+        """Send one protocol line to the robot. Returns what was sent."""
+        if transport == "mqtt":
+            return self.mqtt_publish_command(command)
         command = (command or "").strip()
         if not command:
             raise ValueError("empty command")
@@ -543,6 +557,59 @@ class Bridge:
         self.log.add("model", f"{provider.get('label') or provider.get('id')} replied in {elapsed} ms", "info")
         return {"reply": reply, "face": face, "provider": provider.get("id"), "ms": elapsed}
 
+    def _merged_info(self):
+        """Serial INFO and STATUS JSON overlap; the newer report wins per key."""
+        status = {k: str(v) for k, v in self.status.items()}
+        if self.status_at and self.status_at >= (self.info_at or 0):
+            return {**self.info, **status}
+        return {**status, **self.info}
+
+    # ------------------------------------------------------------------ mqtt
+    def start_mqtt(self, host, port, user, password, use_tls, insecure, ca_file):
+        def on_message(topic, payload):
+            self.mqtt_messages.append({"topic": topic, "payload": payload,
+                                       "ts": datetime.now().isoformat(timespec="seconds")})
+            self.log.add("mqtt", f"\u2190 {topic}: {payload}", "rx")
+            parts = topic.split("/")
+            if len(parts) >= 3 and parts[0] == "ego":
+                self.mqtt_device = parts[1]
+                self.mqtt_cmd_topic = f"ego/{parts[1]}/cmd"
+                self.mqtt_status_topic = f"ego/{parts[1]}/status"
+            if topic.endswith("/status"):
+                self._parse_status(payload)
+            elif topic.endswith("/cmd"):
+                # A command someone else published: mirror it, the robot already has it.
+                body = payload[5:] if payload.startswith("AUTH ") else payload
+                body = body.split(" ", 1)[1] if payload.startswith("AUTH ") else body
+                self.log.add("mqtt", f"command seen on the broker: {body}", "info")
+
+        client = MqttClient(host, port, client_id="ego-bridge",
+                            user=user or None, password=password or None,
+                            use_tls=use_tls, ca_file=ca_file, insecure=insecure,
+                            on_message=on_message, log=self.log.add)
+        try:
+            client.connect()
+        except Exception as exc:
+            self.mqtt = client
+            client.last_error = f"{type(exc).__name__}: {exc}"
+            self.log.add("mqtt", f"connect failed: {client.last_error}", "error")
+            return False
+        client.subscribe("ego/+/status")
+        client.subscribe("ego/+/cmd")
+        self.mqtt = client
+        self.log.add("mqtt", f"connected to {host}:{port} (tls={'on' if use_tls else 'off'})", "info")
+        return True
+
+    def mqtt_publish_command(self, command):
+        if not self.mqtt or not self.mqtt.connected:
+            raise ValueError("MQTT is not connected")
+        if not self.mqtt_cmd_topic:
+            raise ValueError("no robot on the broker yet (no ego/<id>/status message seen)")
+        payload = self._frame(command) if self.token else command
+        self.mqtt.publish(self.mqtt_cmd_topic, payload)
+        self.log.add("mqtt", f"\u2192 {self.mqtt_cmd_topic}: {command}", "tx")
+        return self.mqtt_cmd_topic
+
     # ---------------------------------------------------------- robot router
     def router_status(self):
         """Ask the robot for its router state; the reply lands in the serial log."""
@@ -603,10 +670,14 @@ class Bridge:
                 },
                 "telemetry": {
                     "tier": "serial" if serial_live else ("udp" if online else "none"),
-                    "info": {**{k: str(v) for k, v in self.status.items()}, **self.info},
+                    "info": self._merged_info(),
                     "status_age_s": round(now - self.status_at, 1) if self.status_at else None,
                     "info_age_s": info_age,
                 },
+                "mqtt": self.mqtt.state() if self.mqtt else {"enabled": False},
+                "mqtt_device": self.mqtt_device,
+                "mqtt_cmd_topic": self.mqtt_cmd_topic,
+                "mqtt_status_topic": self.mqtt_status_topic,
                 "models": {
                     "active": self.models.get("active"),
                     "providers": [
@@ -696,6 +767,12 @@ class Handler(BaseHTTPRequestHandler):
                         if pair.startswith("after="):
                             after = int(pair.split("=", 1)[1] or 0)
                 return self._json({"logs": b.log.tail(after), "seq": b.log.seq})
+            if path == "/api/mqtt/state":
+                return self._json({"ok": True, "mqtt": b.mqtt.state() if b.mqtt else {"enabled": False},
+                                   "device": b.mqtt_device,
+                                   "cmd_topic": b.mqtt_cmd_topic,
+                                   "status_topic": b.mqtt_status_topic,
+                                   "recent": list(b.mqtt_messages)})
             if path == "/api/events":
                 return self._sse()
             if path.startswith("/api/"):
@@ -743,8 +820,17 @@ class Handler(BaseHTTPRequestHandler):
             body = self._body()
             if path == "/api/command":
                 cmd = body.get("command", "")
-                sent = b.send_command(cmd)
-                return self._json({"ok": True, "sent": sent})
+                transport = (body.get("transport") or "udp").lower()
+                if transport not in ("udp", "mqtt"):
+                    return self._error("transport must be udp or mqtt")
+                sent = b.send_command(cmd, transport=transport)
+                return self._json({"ok": True, "sent": sent, "transport": transport})
+            if path == "/api/mqtt/send":
+                cmd = (body.get("command") or "").strip()
+                if not cmd:
+                    return self._error("command required")
+                topic = b.mqtt_publish_command(cmd)
+                return self._json({"ok": True, "topic": topic, "sent": cmd})
             if path == "/api/commands":
                 results = []
                 for cmd in body.get("commands", [])[:20]:
@@ -854,12 +940,24 @@ def main(argv=None):
     ap.add_argument("--serial", help="serial port for full telemetry and Wi-Fi setup (e.g. COM5, /dev/ttyUSB0)")
     ap.add_argument("--bind", default="127.0.0.1", help="HTTP bind address (0.0.0.0 to open the dashboard to your LAN)")
     ap.add_argument("--http-port", type=int, default=8080)
+    ap.add_argument("--mqtt-host", help="MQTT broker host (the robot connects out to the same broker)")
+    ap.add_argument("--mqtt-port", type=int, default=8883)
+    ap.add_argument("--mqtt-user")
+    ap.add_argument("--mqtt-pass")
+    ap.add_argument("--mqtt-ca", help="CA file for the broker certificate")
+    ap.add_argument("--mqtt-insecure", action="store_true",
+                    help="do not verify the broker certificate (test brokers only)")
+    ap.add_argument("--mqtt-plain", action="store_true",
+                    help="plain TCP instead of TLS (local test broker only)")
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args(argv)
 
     bridge = Bridge(args)
     if args.serial:
         bridge.start_serial(args.serial)
+    if args.mqtt_host:
+        bridge.start_mqtt(args.mqtt_host, args.mqtt_port, args.mqtt_user, args.mqtt_pass,
+                          not args.mqtt_plain, args.mqtt_insecure, args.mqtt_ca)
 
     Handler.bridge = bridge
     httpd = ThreadingHTTPServer((args.bind, args.http_port), Handler)

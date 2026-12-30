@@ -142,8 +142,7 @@
         <span class="mono dim" id="activeModelLabel">—</span>
       </div>
       <p class="hint">
-        الراوتر على المضيف: الفيرموير v0.9.0 مابيعرفش موديلات، اللي بيتحكم في الوش هو المضيف.
-        كل مزوّد هنا بيتفحص فعلياً على <span class="mono">/models</span> بتاعه — مفيش حالة مزوّدة وهمية.
+        <span id="hostRouterNote">الراوتر على المضيف: مزوّدين OpenAI-compatible بيتفحصوا فعلياً على <span class="mono">/models</span> — مفيش حالة مزوّدة وهمية.</span>
       </p>
       <div class="providers" id="providerList"></div>
       <div class="robot-router" id="robotRouter">
@@ -249,13 +248,15 @@
       </div>
 
       <div class="card">
-        <div class="card-head"><h2>MQTT</h2><span class="src-badge" id="mqttBadge">—</span></div>
-        <div class="row gap">
-          <button class="btn ghost" type="button" data-robot="MQTT ON">ON</button>
-          <button class="btn ghost" type="button" data-robot="MQTT OFF">OFF</button>
-          <button class="btn ghost" type="button" data-robot="MQTT">STATUS</button>
-        </div>
+        <div class="card-head"><h2>قناة MQTT</h2><span class="src-badge" id="mqttBadge">—</span></div>
+        <div class="kv" id="mqttKv"></div>
+        <label class="toggle"><input type="checkbox" id="mqttTransport"><span>ابعت أوامر الواجهة على MQTT بدل UDP</span></label>
+        <form id="mqttForm" class="row gap">
+          <input class="input mono" name="command" placeholder="أمر على ego/<id>/cmd">
+          <button class="btn gold" type="submit">publish</button>
+        </form>
         <p class="hint" id="mqttHint">—</p>
+        <p class="hint" id="mqttLast">—</p>
       </div>
 
       <div class="card">
@@ -283,6 +284,7 @@
         <button class="chip" data-src="udp">UDP</button>
         <button class="chip" data-src="serial">سيريال</button>
         <button class="chip" data-src="bridge">الجسر</button>
+        <button class="chip" data-src="mqtt">MQTT</button>
         <button class="chip" data-src="model">الموديل</button>
       </div>
       <ol class="log-list" id="logList"></ol>

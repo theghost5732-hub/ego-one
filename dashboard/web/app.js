@@ -101,6 +101,8 @@
     bridge: {},
     robot: {},
     models: { providers: [], active: null },
+    transport: 'udp',
+    mqtt: { enabled: false },
     logs: [],
     seq: 0,
     listeners: [],
@@ -139,6 +141,9 @@
       this.infoAge = tel.info_age_s;
       this.tier = tel.tier || 'none';
       if (s.models) this.models = s.models;
+      this.mqtt = s.mqtt || { enabled: false };
+      this.mqttDevice = s.mqtt_device || null;
+      this.mqttCmdTopic = s.mqtt_cmd_topic || null;
       this.emit('state');
     },
 
@@ -154,7 +159,7 @@
       var r = await fetch('/api/command', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ command: cmd })
+        body: JSON.stringify({ command: cmd, transport: Ctl.transport })
       });
       var data = await r.json();
       if (!r.ok || !data.ok) throw new Error(data.error || ('HTTP ' + r.status));
@@ -280,7 +285,7 @@
     $('#faceHint').textContent = kind === 'device'
       ? 'التعبير جاي من تقرير INFO على السيريال — ده اللي الروبوت بيقوله عن نفسه.'
       : (kind === 'sent'
-        ? 'أمر FACE اتبعت على UDP. الفيرموير v0.9.0 مابيردّش تأكيد على الأوامر، فالتأكيد الوحيد المتاح هو PING.'
+        ? 'أمر FACE اتبعت على UDP. الفيرموير v' + FW.firmwareVersion + ' مابيردّش تأكيد على أوامر الوش، فالتأكيد الوحيد المتاح هو STATUS/PING.'
         : 'المعاينة من نفس جداول الوش في الفيرموير — مش قراءة من الروبوت.');
   }
 
@@ -499,12 +504,7 @@
       b.classList.toggle('is-on', b.dataset.persona === info.persona);
     });
     $('#timerCount').textContent = info.timers !== undefined ? info.timers + ' نشط' : '—';
-    var mqttBadge = $('#mqttBadge');
-    mqttBadge.textContent = FW.capabilities.mqtt ? 'موجود (TLS)' : 'مش موجود';
-    mqttBadge.dataset.src = FW.capabilities.mqtt ? 'device' : 'local';
-    $('#mqttHint').textContent = FW.capabilities.mqtt
-      ? 'MQTT over TLS ببيانات الاعتماد في secrets.h على الجهاز. الأزرار بتبعت MQTT ON/OFF والرد في السجلات.'
-      : 'الفيرموير ده مافيهوش MQTT.';
+    renderMqtt();
 
     // Battery: shown only when a real value arrives (serial INFO or a STATUS reply).
     var battKeys = Object.keys(info).filter(function (k) { return /^batt/i.test(k); });
@@ -643,6 +643,43 @@
       card.appendChild(actions);
       box.appendChild(card);
     });
+  }
+
+  function renderMqtt() {
+    var mqtt = Ctl.mqtt || { enabled: false };
+    var badge = $('#mqttBadge');
+    var host = mqtt.host || '';
+    var isTestBroker = /test\.mosquitto\.org|localhost|127\.0\.0\.1|broker\.hivemq\.com/i.test(host);
+    if (!mqtt.enabled) {
+      badge.textContent = 'مش متوصل';
+      badge.dataset.src = 'local';
+      renderKv('#mqttKv', [['الجسر', 'مفيش broker مضبوط', true]]);
+      $('#mqttHint').textContent = 'شغّل الجسر بـ --mqtt-host <broker> --mqtt-user … --mqtt-pass … والروبوت بيتصل بنفس الـbroker.';
+      $('#mqttLast').textContent = '';
+      return;
+    }
+    badge.textContent = mqtt.connected ? 'متصل' : 'مقفول';
+    badge.dataset.src = mqtt.connected ? 'device' : 'local';
+    renderKv('#mqttKv', [
+      ['Broker', (mqtt.tls ? 'mqtts://' : 'mqtt://') + host + ':' + mqtt.port],
+      ['TLS', mqtt.tls ? (mqtt.insecure ? 'مفتوح (اختبار)' : 'متحقَّق') : 'مقفول (اختبار)'],
+      ['جهاز الروبوت', val(Ctl.mqttDevice)],
+      ['توبيك الأوامر', val(Ctl.mqttCmdTopic)],
+      ['مستلَم / مُرسَل', (mqtt.stats ? mqtt.stats.rx + ' / ' + mqtt.stats.tx : '—')],
+      ['آخر خطأ', val(mqtt.last_error), !!mqtt.last_error]
+    ]);
+    var hint = mqtt.connected
+      ? 'القناة شغالة: الرسائل الواصلة على ego/<id>/status بقت تيليمتري، وأي أمر هنا بيتبعت على ego/<id>/cmd بـAUTH.'
+      : 'الجسر ماقدرش يتصل بالـbroker. شوف آخر خطأ فوق.';
+    if (isTestBroker) hint += ' (الـbroker ده تجريبي — للاختبار بس، مش للاستخدام اليومي.)';
+    $('#mqttHint').textContent = hint;
+    var last = mqtt.last_message;
+    $('#mqttLast').textContent = last
+      ? 'آخر رسالة ' + last.ts + ' على ' + last.topic + ': ' + (last.payload.length > 120 ? last.payload.slice(0, 120) + '…' : last.payload)
+      : 'مفيش رسائل واصلة لسه.';
+    if (mqtt.connected) {
+      $$('#logFilters .chip').forEach(function (c) { if (c.dataset.src === 'mqtt') c.disabled = false; });
+    }
   }
 
   function renderRobotRouter() {
@@ -914,7 +951,7 @@
       var ssid = this.querySelector('input[name=ssid]').value.trim();
       var pass = this.querySelector('input[name=password]').value;
       if (!ssid || pass.length < 8) { toast('بيانات ناقصة', 'bad', 'الباسورد 8 حروف على الأقل'); return; }
-      if (NATIVE) { toast('محتاج سيريال', 'bad', 'الواي فاي serial-only في v0.9.0'); return; }
+      if (NATIVE) { toast('محتاج سيريال', 'bad', 'الواي فاي serial-only في v' + FW.firmwareVersion); return; }
       // WIFI is serial-only in the firmware: the bridge writes it to the serial link.
       fetch('/api/serial/command', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -965,6 +1002,26 @@
       sendRobot('NOTIFY ' + text);
       this.reset();
     });
+    $('#mqttForm').addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      var cmd = this.querySelector('input[name=command]').value.trim();
+      if (!cmd) return;
+      if (Ctl.mode === 'native') { toast('MQTT محتاج الجسر', 'bad'); return; }
+      fetch('/api/mqtt/send', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command: cmd })
+      }).then(function (r) { return r.json(); }).then(function (d) {
+        if (!d.ok) { toast('مابعتش', 'bad', d.error); return; }
+        toast('publish', 'ok', d.topic);
+      }).catch(function (e) { toast('مابعتش', 'bad', String(e)); });
+      this.reset();
+    });
+    $('#mqttTransport').addEventListener('change', function () {
+      Ctl.transport = this.checked ? 'mqtt' : 'udp';
+      toast('قناة الأوامر: ' + Ctl.transport.toUpperCase(), 'ok',
+        this.checked ? 'لازم MQTT يكون متصل' : 'رجعت على UDP');
+    });
+
     $('#btnTokenRotate').addEventListener('click', function () {
       sendRobot('TOKEN ROTATE');
     });
