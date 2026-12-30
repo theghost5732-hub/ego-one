@@ -4,3 +4,10 @@ tools/preview/preview
 
 # PlatformIO
 .pio/
+
+# polyglot ports
+rust/target/
+c/build/
+__pycache__/
+*.pyc
+micropython/frames/

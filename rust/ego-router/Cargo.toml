@@ -1,0 +1,19 @@
+[package]
+name = "ego-router"
+description = "EGO One host bridge: one interface over API and browser-bridge model providers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "ego-router"
+path = "src/main.rs"
+
+[dependencies]
+ego-proto = { path = "../ego-proto" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tiny_http = "0.12"
+ureq = { version = "2", default-features = false, features = ["tls", "json"] }
