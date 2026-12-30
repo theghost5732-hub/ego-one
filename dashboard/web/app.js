@@ -371,6 +371,27 @@
     }
   }
 
+  // Commands the firmware only accepts on the serial console.
+  var SERIAL_ONLY = ['TOKEN', 'SELFTEST', 'TEST', 'WIFI', 'INFO', 'HELP'];
+
+  function sendRobot(cmd) {
+    var word = (cmd.split(' ')[0] || '').toUpperCase();
+    if (SERIAL_ONLY.indexOf(word) !== -1) {
+      if (Ctl.mode === 'native' || Ctl.tier !== 'serial') {
+        toast('الأمر ده سيريال فقط', 'bad', cmd + ' — وصّل السيريال من تبويب الاتصال');
+        return Promise.resolve();
+      }
+      return fetch('/api/serial/command', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command: cmd })
+      }).then(function (r) { return r.json(); }).then(function (d) {
+        if (!d.ok) { toast('مابعتش', 'bad', d.error); return; }
+        toast('اتبعت على السيريال', 'ok', cmd);
+      }).catch(function (e) { toast('مابعتش', 'bad', String(e)); });
+    }
+    return send(cmd);
+  }
+
   // ------------------------------------------------------------------- send
   function send(cmd) {
     return Ctl.send(cmd).then(function () {
@@ -463,9 +484,25 @@
       otaBadge.textContent = 'مدعوم';
       otaBadge.dataset.src = 'device';
     }
-    var otaRows = [['الإصدار على الجهاز', val(Ctl.pong && Ctl.pong.version, '—')]];
-    otaKeys.forEach(function (k) { otaRows.push([k, String(info[k])]); });
+    var otaRows = [['الإصدار على الجهاز', val(info.fw || (Ctl.pong && Ctl.pong.version), '—')],
+                   ['حالة OTA', val(info.ota)],
+                   ['محتاج تأكيد', info.ota_pending === true ? 'أيوة — OTA CONFIRM' : (info.ota_pending === false ? 'لأ' : '—')]];
+    otaKeys.forEach(function (k) { if (k !== 'ota') otaRows.push([k, String(info[k])]); });
     renderKv('#otaKv', otaRows);
+    $('#otaBadge').textContent = FW.capabilities.ota ? 'موقّع ومحتاج تأكيد' : 'غير مدعوم';
+    $('#otaBadge').dataset.src = FW.capabilities.ota ? 'device' : 'local';
+
+    $('#personaNow').textContent = info.persona ? 'الحالية: ' + info.persona : '—';
+    $$('#personaRow .chip').forEach(function (b) {
+      b.classList.toggle('is-on', b.dataset.persona === info.persona);
+    });
+    $('#timerCount').textContent = info.timers !== undefined ? info.timers + ' نشط' : '—';
+    var mqttBadge = $('#mqttBadge');
+    mqttBadge.textContent = FW.capabilities.mqtt ? 'موجود (TLS)' : 'مش موجود';
+    mqttBadge.dataset.src = FW.capabilities.mqtt ? 'device' : 'local';
+    $('#mqttHint').textContent = FW.capabilities.mqtt
+      ? 'MQTT over TLS ببيانات الاعتماد في secrets.h على الجهاز. الأزرار بتبعت MQTT ON/OFF والرد في السجلات.'
+      : 'الفيرموير ده مافيهوش MQTT.';
 
     // Battery: shown only when a real value arrives (serial INFO or a STATUS reply).
     var battKeys = Object.keys(info).filter(function (k) { return /^batt/i.test(k); });
@@ -493,7 +530,10 @@
       ['OTA', FW.capabilities.ota ? 'موجود' : 'مش موجود', !FW.capabilities.ota],
       ['mDNS', FW.capabilities.mdns ? 'موجود' : 'مش موجود', !FW.capabilities.mdns],
       ['قياس البطارية', FW.capabilities.batteryTelemetry ? 'موجود' : 'مش موجود', !FW.capabilities.batteryTelemetry],
-      ['رد INFO على UDP', FW.capabilities.udpInfoReply ? 'موجود' : 'لأ — PING بس', !FW.capabilities.udpInfoReply],
+      ['STATUS JSON على UDP', FW.capabilities.statusJson ? 'موجود' : 'مش موجود', !FW.capabilities.statusJson],
+      ['راوتر موديلات', FW.capabilities.router ? 'موجود' : 'مش موجود', !FW.capabilities.router],
+      ['OTA موقّع', FW.capabilities.otaSigned ? 'موجود (RSA-2048)' : (FW.capabilities.ota ? 'موجود' : 'مش موجود'), !FW.capabilities.ota],
+      ['MQTT/TLS', FW.capabilities.mqtt ? 'موجود' : 'مش موجود', !FW.capabilities.mqtt],
       ['مصدر الجداول', FW.source.sha256.slice(0, 12) + '…']
     ]);
 
@@ -874,6 +914,56 @@
         if (!d.ok) { toast('مابعتش', 'bad', d.error); return; }
         toast('اتبعت على السيريال', 'ok', 'لو الباسورد غلط هتشوف ERR في السجلات');
       });
+    });
+
+    // --- robot tab: power, timers, persona, mood, notify, mqtt, token ---
+    $$('[data-robot]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        var cmd = b.dataset.robot;
+        sendRobot(cmd);
+        if (cmd === 'SLEEP' || cmd === 'WAKE') {
+          $('#sleepBadge').textContent = 'آخر أمر: ' + cmd;
+          $('#sleepBadge').dataset.src = 'sent';
+        }
+      });
+    });
+    $('#timerForm').addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      var f = new FormData(this);
+      var seconds = String(f.get('seconds') || '').trim();
+      if (!/^\d+$/.test(seconds)) { toast('محتاج رقم ثواني', 'bad'); return; }
+      var label = String(f.get('label') || '').trim();
+      sendRobot('TIMER ADD ' + seconds + (label ? ' ' + label : ''));
+      this.reset();
+    });
+    var personaRow = $('#personaRow');
+    (FW.personas || []).forEach(function (name) {
+      var b = el('button', 'chip', name);
+      b.type = 'button';
+      b.dataset.persona = name;
+      b.addEventListener('click', function () { sendRobot('PERSONA ' + name); });
+      personaRow.appendChild(b);
+    });
+    $('#btnMood').addEventListener('click', function () {
+      var v = $('#moodValue').value.trim();
+      if (!/^\d+$/.test(v)) { toast('محتاج رقم', 'bad'); return; }
+      sendRobot('MOOD SET ' + v);
+    });
+    $('#notifyForm').addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      var text = this.querySelector('input[name=text]').value.trim();
+      if (!text) return;
+      sendRobot('NOTIFY ' + text);
+      this.reset();
+    });
+    $('#btnTokenRotate').addEventListener('click', function () {
+      sendRobot('TOKEN ROTATE');
+    });
+    $('#otaForm').addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      var url = this.querySelector('input[name=url]').value.trim();
+      if (!/^https:\/\//.test(url)) { toast('محتاج رابط https', 'bad', 'الفيرموير بيقبل https بس'); return; }
+      sendRobot('OTA UPDATE ' + url);
     });
 
     $('#logClear').addEventListener('click', function () {

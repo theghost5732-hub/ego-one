@@ -26,8 +26,9 @@ Things the firmware does not have are said out loud instead of faked:
 * **Battery** - firmware v0.9.0 has no battery measurement, so the card says so and
   shows no number. Any `batt*` key that arrives later (serial `INFO` or a `STATUS`
   reply) is displayed with its source, automatically.
-* **OTA** - no `ArduinoOTA`/`Update` in the firmware, so the card says updates are USB-only.
-  Any `ota*` telemetry key switches the card to "the robot is reporting" mode.
+* **OTA** - firmware 1.2.0 ships signed OTA (`OTA UPDATE <https url>`, `OTA STATUS`,
+  `OTA CONFIRM`), so the card shows the robot's real OTA state and the pending-confirm
+  flag from STATUS JSON, and can start an update from a signed manifest URL.
 * **mDNS** - no `ESPmDNS`, so there is no `ego-one.local`; you enter an IP, or use discovery.
 * **UDP telemetry** - only `PING` answers over UDP; everything else is serial-only.
 
@@ -61,7 +62,9 @@ changed and the dashboard is stale, and the test suite runs it.
   tag and sends `EMOTION happy 92` to the robot.
 * **Logs** - the real protocol stream: outgoing commands, `PONG` replies, raw serial lines.
 * **Link** - robot IP, pairing token, LAN discovery by broadcast `PING`, serial port,
-  Wi-Fi credentials (serial-only in v0.9.0), firmware capability report.
+  Wi-Fi credentials (serial-only), signed OTA, battery, firmware capability report.
+* **Robot** - SLEEP / WAKE, NOTIFY, TIMER ADD|LIST|CLEAR, PERSONA, MOOD SET, MQTT ON|OFF
+  and TOKEN ROTATE (serial-only, with the warning that it evicts every paired host).
 
 ## Protocol used (firmware v0.9.0)
 

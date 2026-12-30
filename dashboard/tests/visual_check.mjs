@@ -130,6 +130,11 @@ await evaluate(`document.querySelector('.tab[data-view="models"]').click()`);
 await sleep(600);
 await shot('05-desktop-models');
 
+// Robot tab: power, timers, persona, MQTT, token, OTA.
+await evaluate(`document.querySelector('.tab[data-view="robot"]').click()`);
+await sleep(700);
+await shot('05b-desktop-robot');
+
 // Mobile viewport.
 await S('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 3, mobile: true });
 await S('Emulation.setUserAgentOverride', { userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Mobile Safari/537.36' });
