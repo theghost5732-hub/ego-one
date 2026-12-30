@@ -1,5 +1,7 @@
 # What is actually tested
 
+Scope note: the MQTT/TLS row below is the **host bridge's** client talking to a local broker that serves a CA-signed certificate. The firmware's own TLS client has never opened a socket to anything. Those are different claims and they are kept apart on purpose.
+
 One table, no adjectives. If a row says "unit tested", a command below runs it and fails when it breaks. If it says "needs hardware", nobody has ever run it.
 
 ## Runs on every change (no board needed)
@@ -13,7 +15,7 @@ One table, no adjectives. If a row says "unit tested", a command below runs it a
 | STATUS payload | worst-case JSON fits the firmware buffer (422 of 512 bytes) so a new field cannot break the reply | `tests/test_status_json.cpp` |
 | Firmware source | version, no `setInsecure`/`strcpy`/`strcat`/`sprintf`/`gets`, no credentials in the repo, pairing token from `esp_random`, AUTH required on UDP/MQTT/WS, OTA aborts before commit, provisioning requires the token, non-blocking loop, 50 presets, face engine present | `python3 -m unittest discover -s tests` + `firmware/EGO_One_Alpha_v0_9_0/test_firmware_regression.py` (38 + 35 tests) |
 | Firmware build | compiles for ESP32 core 2.0.17 with U8g2, with the stock table (83.4 % of 1.25 MiB) and with `partitions.csv` (56.0 % of 1.875 MiB) | `pio run` (PlatformIO, `espressif32@6.9.0`) |
-| Host bridge | 20 tests over the HTTP API, protocol framing, provider handling and the MQTT client against a fake broker | `python3 -m unittest discover -s dashboard/tests` |
+| Host bridge | 23 tests over the HTTP API, protocol framing, provider handling, and the bridge's MQTT client **over TLS** against a local broker with a CA-signed certificate: one test proves the handshake succeeds with `--mqtt-ca`, another proves it **fails** without it (so verification is not bypassed), and a third reads the status topic through the encrypted link | `python3 -m unittest discover -s dashboard/tests` |
 | Dashboard preview | 50/50 stills and 12/12 animation frames identical to `ego_faces.cpp`, generated mirror in sync with the firmware source | `node dashboard/tests/face_parity.mjs`, `python3 dashboard/tools/gen_firmware.py --check` |
 
 All of the C++ suites run under AddressSanitizer and UndefinedBehaviorSanitizer.
@@ -27,7 +29,7 @@ All of the C++ suites run under AddressSanitizer and UndefinedBehaviorSanitizer.
 | Microphone (INMP441) | no I2S device | 16 kHz stream reaches the host, no frame loss |
 | Speaker (internal DAC) | nothing plays in CI | TTS audio is intelligible, no pop on start/stop |
 | Wi-Fi connect + reconnect | no radio | joins, survives an AP restart, reconnects with backoff |
-| TLS (MQTT, WebSocket) | no broker, no certificate | handshake succeeds against a real broker, fails against a wrong CA |
+| Firmware TLS (MQTT, WebSocket) | the device has no certificate store and there is no broker on the LAN here; only the *bridge* side has been exercised over TLS | handshake succeeds against a real broker with the CA from `secrets.h`, fails with a wrong CA, and survives a broker restart |
 | OTA | flash write + reboot | image verifies, boots, `OTA CONFIRM` cancels the rollback, a missing confirm rolls back |
 | Provisioning | no AP | `PROVISION START` serves the form, wrong token is rejected, right token stores and reboots |
 | mDNS | no network | `ego-one.local` resolves from another machine |
