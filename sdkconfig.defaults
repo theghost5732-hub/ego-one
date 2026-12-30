@@ -1,0 +1,6 @@
+# Only read when the ESP-IDF side is built from source (framework = espidf, or
+# arduino as an ESP-IDF component). With the prebuilt Arduino-ESP32 libraries
+# the WiFi mesh code is already inside libnet80211.a/libmesh.a, so this file is
+# documentation of intent rather than a size lever - see README.
+CONFIG_ESP_WIFI_MESH_SUPPORT=n
+CONFIG_ESP_WIFI_ENABLED=y

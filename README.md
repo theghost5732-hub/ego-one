@@ -46,6 +46,12 @@ Not implemented yet: external I2S amplifier backend, camera, motors, Spotify, de
 - Heartbeat in the `STATUS` JSON: `rssi`, `host_last_seen_s`, `commands_ok`, `commands_rejected`, `mqtt`, `ws`, `mdns`, `ota`, `ota_pending`.
 - `PROVISION START|STOP|STATUS`: opens an open AP named `EGO-One-XXXX` with a five-minute window and a single form; nothing is stored unless the pairing token matches, and the password is never logged. On success it writes NVS and restarts into station mode.
 
+## Flash layout and the first flash after changing it
+
+`partitions.csv` gives the two OTA slots 1.875 MiB each (stock is 1.25 MiB) and drops the unused `spiffs` and `coredump` partitions, which takes the firmware from 83.4 % of a slot to 56 %. `partitions.default.csv` is the stock table kept for an easy rollback.
+
+**The partition table is not updated by OTA.** The first flash after this change has to go over the serial port (`pio run -t upload` with the board plugged in); an `OTA UPDATE` would write an image for the old, smaller table. After that serial flash, OTA works normally.
+
 ## Hardware
 
 | Part | Pin (ESP32) |

@@ -90,6 +90,7 @@
 #include <Update.h>
 #include <esp_ota_ops.h>
 #include <ESPmDNS.h>
+#include <time.h>
 #include <mbedtls/pk.h>
 #include <WiFiClientSecure.h>
 #include "ego_mqtt.h"
@@ -395,6 +396,8 @@ static void egoWsTick(uint32_t now);
 static void egoWsSend(const char* text);
 static void egoWsHandleIncoming();
 static void egoMdnsStart();
+void egoNtpStart();
+void egoNtpTick(uint32_t now);
 static void egoProvisionTick(uint32_t now);
 static bool egoProvisionStart();
 static void egoProvisionStop(const char* reason);
@@ -466,6 +469,12 @@ uint32_t wsReconnects = 0;
 char wsPath[48] = EGO_WS_PATH;
 // ---- mDNS, heartbeat and Wi-Fi provisioning (v1.4.0) ----
 bool mdnsStarted = false;
+// Egypt has used a fixed UTC+2 offset with no DST since 2023; "EET-2" is the
+// POSIX form of exactly that (no DST rules attached).
+static const char EGO_TIMEZONE[] = "EET-2";
+bool timeSynced = false;
+uint32_t lastNtpRequestAt = 0;
+uint8_t ntpAttempts = 0;
 uint32_t lastHostCommandAt = 0;
 uint32_t commandsAccepted = 0;
 uint32_t commandsRejected = 0;
@@ -625,14 +634,56 @@ void updateTouch(uint32_t now) {
 }
 
 // ---------------------------- Screen Manager ------------------------------
+void egoNtpStart() {
+  // Two servers, Cairo timezone, no DST. SNTP runs in the background.
+  configTzTime(EGO_TIMEZONE, "pool.ntp.org", "time.google.com");
+  lastNtpRequestAt = millis();
+  if (ntpAttempts < 255) ++ntpAttempts;
+  Serial.printf("[NTP] sync requested (attempt %u, tz %s)\n", ntpAttempts, EGO_TIMEZONE);
+}
+
+void egoNtpTick(uint32_t now) {
+  if (timeSynced) return;
+  const time_t current = time(nullptr);
+  if (current > 1700000000) {  // 2023-11-14: anything later means a real time arrived
+    timeSynced = true;
+    struct tm localTime;
+    localtime_r(&current, &localTime);
+    Serial.printf("[NTP] synced: %04d-%02d-%02d %02d:%02d local\n", localTime.tm_year + 1900,
+                  localTime.tm_mon + 1, localTime.tm_mday, localTime.tm_hour, localTime.tm_min);
+    return;
+  }
+  if (WiFi.status() == WL_CONNECTED && ntpAttempts < 20 &&
+      (uint32_t)(now - lastNtpRequestAt) > 15000UL) {
+    egoNtpStart();
+  }
+}
+
 void renderClock() {
-  // Placeholder clock until a time source is connected in a later task.
   u8g2.setFont(u8g2_font_6x12_tf);
-  u8g2.drawStr(33, 25, "EGO ONE");
+  if (!timeSynced) {
+    // Never show a guessed time: an unsynced clock says so.
+    u8g2.drawStr(33, 22, "EGO ONE");
+    u8g2.setFont(u8g2_font_logisoso24_tf);
+    u8g2.drawStr(27, 50, "--:--");
+    u8g2.setFont(u8g2_font_5x8_tf);
+    u8g2.drawStr(30, 63, WiFi.status() == WL_CONNECTED ? "SYNCING TIME" : "NO WIFI / NO TIME");
+    return;
+  }
+  const time_t current = time(nullptr);
+  struct tm localTime;
+  localtime_r(&current, &localTime);
+  char clockText[8];
+  char dateText[20];
+  strftime(clockText, sizeof(clockText), "%H:%M", &localTime);
+  strftime(dateText, sizeof(dateText), "%a %d %b", &localTime);
+  u8g2.drawStr(36, 12, "CAIRO");
   u8g2.setFont(u8g2_font_logisoso24_tf);
-  u8g2.drawStr(27, 53, "--:--");
-  u8g2.setFont(u8g2_font_5x8_tf);
-  u8g2.drawStr(39, 63, "TIME NOT SET");
+  const uint8_t width = (uint8_t)u8g2.getStrWidth(clockText);
+  u8g2.drawStr((int16_t)((128 - width) / 2), 42, clockText);
+  u8g2.setFont(u8g2_font_6x12_tf);
+  const uint8_t dateWidth = (uint8_t)u8g2.getStrWidth(dateText);
+  u8g2.drawStr((int16_t)((128 - dateWidth) / 2), 60, dateText);
 }
 
 void renderStatus() {
@@ -1828,6 +1879,17 @@ static void egoDispatch(const ego::Command& cmd) {
     writer.key("ssid"); writer.string(provisioningSsid);
     writer.key("remaining_ms"); writer.number((long)((int32_t)(provisioningUntil - millis()) > 0 ? (int32_t)(provisioningUntil - millis()) : 0));
     writer.key("mdns"); writer.boolean(mdnsStarted);
+    writer.key("time_synced"); writer.boolean(timeSynced);
+    if (timeSynced) {
+      char clockText[8];
+      const time_t current = time(nullptr);
+      struct tm localTime;
+      localtime_r(&current, &localTime);
+      strftime(clockText, sizeof(clockText), "%H:%M", &localTime);
+      writer.key("clock"); writer.string(clockText);
+    } else {
+      writer.key("clock"); writer.string("--:--");
+    }
     writer.endObject();
     Serial.print("OK "); Serial.println(writer.ok() ? json : "{\"error\":\"too big\"}");
     return;
@@ -2698,6 +2760,7 @@ void updateNetwork(uint32_t now) {
       wifiWasConnected = true;
       Serial.print("[WIFI] connected ip="); Serial.println(WiFi.localIP());
       egoMdnsStart();
+      if (!timeSynced) egoNtpStart();
     }
     if (!udpStarted) {
       if (udp.begin(UDP_PORT)) {
@@ -2852,6 +2915,7 @@ void loop() {
   egoMqttTick(now);
   egoWsTick(now);
   egoProvisionTick(now);
+  egoNtpTick(now);
   updateNetwork(now);
   updateSecurityMonitor(now);
   updateMicrophone();
