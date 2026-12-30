@@ -448,6 +448,7 @@
     var info = Ctl.info || {};
     var robot = Ctl.robot || {};
 
+    $('#mdnsHint').textContent = FW.mdnsHost ? 'مثال: ' + FW.mdnsHost : '';
     var ipField = $('#robotIp');
     if (NATIVE) {
       if (document.activeElement !== ipField) ipField.value = localStorage.getItem('ego.host') || '';
@@ -465,8 +466,8 @@
     wifiBtn.disabled = !serialOk;
     $('#wifiHint').textContent = serialOk
       ? 'السيريال متوصل: الأمر WIFI هيتحفظ في NVS على الروبوت.'
-      : 'محتاج سيريال متوصل — UDP مايقبلش أمر WIFI في v0.9.0.';
-    $('#wifiBadge').textContent = serialOk ? 'جاهز' : 'سيريال فقط';
+      : 'الأمر WIFI سيريال فقط. من غير سيريال استخدم نافذة الإعداد (PROVISION) تحت — بتفتح شبكة مؤقتة على الروبوت بدل ما الباسورد يعدّي على الشبكة.';
+    $('#wifiBadge').textContent = serialOk ? 'جاهز' : (FW.capabilities.provisioning ? 'PROVISION' : 'سيريال فقط');
     $('#wifiBadge').dataset.src = serialOk ? 'device' : 'local';
 
     // OTA: the firmware has no OTA path; say so plainly and show any real INFO keys.
@@ -486,7 +487,8 @@
     }
     var otaRows = [['الإصدار على الجهاز', val(info.fw || (Ctl.pong && Ctl.pong.version), '—')],
                    ['حالة OTA', val(info.ota)],
-                   ['محتاج تأكيد', info.ota_pending === true ? 'أيوة — OTA CONFIRM' : (info.ota_pending === false ? 'لأ' : '—')]];
+                   ['محتاج تأكيد', (info.ota_pending === true || info.ota_pending === 'True') ? 'أيوة، OTA CONFIRM'
+                     : ((info.ota_pending === false || info.ota_pending === 'False') ? 'لأ' : '—')]];
     otaKeys.forEach(function (k) { if (k !== 'ota') otaRows.push([k, String(info[k])]); });
     renderKv('#otaKv', otaRows);
     $('#otaBadge').textContent = FW.capabilities.ota ? 'موقّع ومحتاج تأكيد' : 'غير مدعوم';
@@ -528,18 +530,23 @@
 
     renderKv('#capsKv', [
       ['OTA', FW.capabilities.ota ? 'موجود' : 'مش موجود', !FW.capabilities.ota],
-      ['mDNS', FW.capabilities.mdns ? 'موجود' : 'مش موجود', !FW.capabilities.mdns],
       ['قياس البطارية', FW.capabilities.batteryTelemetry ? 'موجود' : 'مش موجود', !FW.capabilities.batteryTelemetry],
       ['STATUS JSON على UDP', FW.capabilities.statusJson ? 'موجود' : 'مش موجود', !FW.capabilities.statusJson],
       ['راوتر موديلات', FW.capabilities.router ? 'موجود' : 'مش موجود', !FW.capabilities.router],
       ['OTA موقّع', FW.capabilities.otaSigned ? 'موجود (RSA-2048)' : (FW.capabilities.ota ? 'موجود' : 'مش موجود'), !FW.capabilities.ota],
       ['MQTT/TLS', FW.capabilities.mqtt ? 'موجود' : 'مش موجود', !FW.capabilities.mqtt],
+      ['WebSocket/TLS', FW.capabilities.websocket ? 'موجود' : 'مش موجود', !FW.capabilities.websocket],
+      ['mDNS', FW.mdnsHost || 'مش موجود', !FW.mdnsHost],
+      ['إعداد Wi-Fi (AP)', FW.capabilities.provisioning ? 'موجود' : 'مش موجود', !FW.capabilities.provisioning],
       ['مصدر الجداول', FW.source.sha256.slice(0, 12) + '…']
     ]);
 
     var rows = [];
     var known = {
       fw: 'الفيرموير', engine: 'محرك الوش', face_engine: 'محرك الوش',
+      mdns: 'mDNS', rssi: 'قوة الإشارة (dBm)', host_last_seen_s: 'آخر ظهور للمضيف (ث)',
+      commands_ok: 'أوامر مقبولة', commands_rejected: 'أوامر مرفوضة',
+      mqtt: 'MQTT', ws: 'WebSocket', ota: 'OTA', ota_pending: 'تأكيد OTA مطلوب',
       face: 'الوجه', uptime_s: 'وقت التشغيل (ث)', heap: 'heap حر (بايت)',
       persona: 'الشخصية', timers: 'مؤقتات', router: 'الراوتر',
       battery: 'البطارية',
@@ -555,6 +562,8 @@
     Object.keys(known).forEach(function (k) {
       if (info[k] === undefined) return;
       var v = info[k];
+      if (v === 'True' || v === 'true') v = 'ON';
+      else if (v === 'False' || v === 'false') v = 'OFF';
       if (k === 'uptime_ms') v = (parseInt(v, 10) / 1000).toFixed(0) + ' ث';
       if (k === 'free_heap') v = Math.round(parseInt(v, 10) / 1024) + ' KB';
       rows.push([known[k], String(v)]);
