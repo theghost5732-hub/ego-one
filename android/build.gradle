@@ -1,0 +1,5 @@
+// Build with Android Studio (Giraffe or newer) or `gradle assembleDebug`.
+// The same APK can be produced without Gradle by android/build_apk.sh.
+plugins {
+    id 'com.android.application' version '8.5.2' apply false
+}

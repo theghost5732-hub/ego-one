@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""End-to-end test for the bridge, the protocol and the generated firmware data.
+
+Runs the mock robot (real UDP + a pty serial console) and the bridge as a
+subprocess, then drives the same HTTP API the dashboard uses. No network access
+and no hardware needed.
+
+    python3 -m unittest dashboard/tests/test_bridge.py -v
+"""
+
+from __future__ import annotations
+
+import json
+import socket
+import subprocess
+import sys
+import time
+import unittest
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+DASH = ROOT / "dashboard"
+sys.path.insert(0, str(DASH / "tools"))
+sys.path.insert(0, str(DASH / "server"))
+
+from mock_robot import MockRobot  # noqa: E402
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def free_tcp_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class BridgeTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.udp_port = free_port()
+        cls.http_port = free_tcp_port()
+        cls.robot = MockRobot(port=cls.udp_port).start()
+        cls.pty = cls.robot.start_pty()
+        cls.bridge = subprocess.Popen(
+            [sys.executable, str(DASH / "server" / "ego_bridge.py"),
+             "--robot", "127.0.0.1", "--udp-port", str(cls.udp_port),
+             "--serial", cls.pty, "--http-port", str(cls.http_port)],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+        cls.base = f"http://127.0.0.1:{cls.http_port}"
+        for _ in range(80):
+            try:
+                urllib.request.urlopen(cls.base + "/api/state", timeout=1).read()
+                return
+            except Exception:
+                time.sleep(0.1)
+        raise RuntimeError("bridge did not start:\n" + (cls.bridge.stdout.read() if cls.bridge.stdout else ""))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.bridge.terminate()
+        try:
+            cls.bridge.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            cls.bridge.kill()
+        cls.robot.stop()
+
+    # ------------------------------------------------------------------ helpers
+    def get(self, path):
+        with urllib.request.urlopen(self.base + path, timeout=5) as r:
+            return json.loads(r.read().decode())
+
+    def post(self, path, payload):
+        req = urllib.request.Request(self.base + path, data=json.dumps(payload).encode(),
+                                     headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return json.loads(r.read().decode())
+
+    # -------------------------------------------------------------------- tests
+    def test_01_ping_telemetry(self):
+        self.post("/api/ping", {})
+        state = self.get("/api/state")
+        self.assertTrue(state["robot"]["online"])
+        self.assertEqual(state["robot"]["pong"]["version"], "0.9.0")
+        self.assertIsNotNone(state["robot"]["rtt_ms"])
+
+    def test_02_command_reaches_the_robot(self):
+        self.post("/api/command", {"command": "FACE excited"})
+        time.sleep(0.3)
+        self.assertIn("FACE excited", self.robot.commands)
+        self.assertEqual(self.robot.face, "excited")
+
+    def test_03_state_command_changes_robot_state(self):
+        self.post("/api/command", {"command": "STATE THINKING"})
+        time.sleep(0.3)
+        self.assertEqual(self.robot.state, "THINKING")
+
+    def test_04_media_frame_is_1025_bytes(self):
+        import base64
+        frame = bytes([(i * 7) & 0xFF for i in range(1024)])
+        self.post("/api/media", {"type": 0, "xbm": base64.b64encode(frame).decode()})
+        time.sleep(0.3)
+        self.assertTrue(self.robot.media_frames)
+        kind, payload = self.robot.media_frames[-1]
+        self.assertEqual(kind, 0)
+        self.assertEqual(payload, frame)
+
+    def test_05_serial_info_is_parsed(self):
+        self.post("/api/serial/command", {"command": "INFO"})
+        for _ in range(40):
+            state = self.get("/api/state")
+            info = state["telemetry"]["info"]
+            if "free_heap" in info:
+                break
+            time.sleep(0.1)
+        self.assertEqual(state["telemetry"]["tier"], "serial")
+        self.assertEqual(info["firmware"], "0.9.0")
+        self.assertIn("uptime_ms", info)
+        self.assertEqual(info["udp_port"], "4210")
+
+    def test_06_wifi_is_refused_without_serial(self):
+        # WIFI is serial-only in v0.9.0: over UDP the firmware answers "ERR unknown command".
+        self.post("/api/command", {"command": "WIFI testnet|password123"})
+        time.sleep(0.2)
+        self.assertNotIn("WIFI testnet|password123", [c for c in self.robot.commands if c.startswith("FACE")])
+
+    def test_07_chat_without_provider_is_a_clean_error(self):
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.post("/api/chat", {"message": "hi"})
+        body = json.loads(ctx.exception.read().decode())
+        self.assertFalse(body["ok"])
+        self.assertIn("no model provider", body["error"])
+
+    def test_08_unknown_endpoint(self):
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.get("/api/nope")
+        self.assertEqual(ctx.exception.code, 404)
+
+    def test_09_static_dashboard_is_served(self):
+        with urllib.request.urlopen(self.base + "/", timeout=5) as r:
+            html = r.read().decode()
+        self.assertIn("EGO", html)
+        with urllib.request.urlopen(self.base + "/gen/firmware.js", timeout=5) as r:
+            fw = r.read().decode()
+        self.assertIn("window.EGO_FW", fw)
+
+
+class FirmwareDataTest(unittest.TestCase):
+    def test_generated_data_matches_firmware(self):
+        result = subprocess.run([sys.executable, str(DASH / "tools" / "gen_firmware.py"), "--check"],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

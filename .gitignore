@@ -4,3 +4,19 @@ tools/preview/preview
 
 # PlatformIO
 .pio/
+.pioenvs/
+
+# bridge runtime state (holds your robot IP / token)
+dashboard/config/bridge.json
+
+# android build outputs
+android/build/
+android/.gradle/
+android/local.properties
+android/app/build/
+android/app/src/main/assets/web/
+android/debug.keystore
+
+# python
+__pycache__/
+*.pyc

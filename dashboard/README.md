@@ -1,0 +1,128 @@
+# EGO One control dashboard
+
+A single-page control panel for EGO One, plus a small host bridge that speaks the
+robot's real protocol. Black and gold, no build step, no CDN, works offline.
+
+```
+python3 dashboard/server/ego_bridge.py --robot 192.168.1.50
+# open http://127.0.0.1:8080/
+```
+
+## What is actually real
+
+The dashboard has no demo data and no simulated device. Every value on screen comes
+from one of three places, and the UI labels which:
+
+| Shown as | Source |
+| --- | --- |
+| `متصل` / `مش بيرد` / `مش متصل` | `PONG` answer to a `PING` on UDP 4210 |
+| MIC / SPK / SEC, version, IP, RTT | the same `PONG` line |
+| STATE, FACE, heap, uptime, Wi-Fi, packets | `INFO` lines on the serial console (bridge only) |
+| the 128x64 face preview | `web/gen/firmware.js`, generated from the firmware source |
+
+Things the firmware does not have are said out loud instead of faked:
+
+* **Battery** - firmware v0.9.0 has no battery measurement, so the card says so and
+  shows no number. If a future firmware reports it in `INFO`, it appears automatically.
+* **OTA** - no `ArduinoOTA`/`Update` in the firmware, so the card says updates are USB-only.
+* **mDNS** - no `ESPmDNS`, so there is no `ego-one.local`; you enter an IP, or use discovery.
+* **UDP telemetry** - only `PING` answers over UDP; everything else is serial-only.
+
+`tools/gen_firmware.py` parses the `.ino` (expression table, timing constants, state
+map, capabilities) into `web/gen/firmware.js`. `--check` fails when the firmware
+changed and the dashboard is stale, and the test suite runs it.
+
+## What you can do
+
+* **Face** - pick any of the 50 presets; the preview is a port of the firmware's
+  face engine (same geometry, 180 ms easing, blinks, gaze wander, heart eyes, winks).
+  Intensity slider, gaze pad, state buttons, screen switcher.
+* **MEDIA frame** - push the current frame to the robot's screen as a real
+  1025-byte packet (1 type byte + 1024-byte XBM). The robot switches to the MEDIA screen.
+* **Model router** - the host brain lives on the PC, not in the firmware. Providers are
+  configured in the dashboard and probed for real against their `/models` endpoint;
+  the active one is what the chat uses. Nothing is marked "connected" without an answer.
+* **Chat** - talks to the active provider (any OpenAI-compatible endpoint: Ollama, LM Studio,
+  vLLM, OpenAI...). If the model ends its reply with `[face:happy]`, the bridge strips the
+  tag and sends `EMOTION happy 92` to the robot.
+* **Logs** - the real protocol stream: outgoing commands, `PONG` replies, raw serial lines.
+* **Link** - robot IP, pairing token, LAN discovery by broadcast `PING`, serial port,
+  Wi-Fi credentials (serial-only in v0.9.0), firmware capability report.
+
+## Protocol used (firmware v0.9.0)
+
+| Direction | Wire | Notes |
+| --- | --- | --- |
+| to robot | `PING` | any sender may ping; robot answers to the sender's port |
+| from robot | `PONG EGO_ONE 0.9.0 <ip> MIC=0 SPK=0 SEC=1` | the only UDP reply that exists |
+| to robot | `FACE <name>`, `EMOTION <name> [0-100]`, `INTENSITY <0-100>` | |
+| to robot | `GAZE <x -8..8> <y -6..6>`, `LEVEL <0-100>` | |
+| to robot | `STATE IDLE\|LISTENING\|THINKING\|SPEAKING\|FOCUS\|MUSIC\|OFFLINE\|ERROR` | |
+| to robot | `SCREEN FACE\|CLOCK\|STATUS\|MEDIA` | |
+| to robot | `SECURITY ON\|OFF\|STATUS\|RESET`, `SECURITY THRESHOLD <1-100>` | |
+| to robot | 1025-byte packet: type byte (0 player / 1 lyrics) + 1024-byte XBM | MEDIA frame |
+| serial only | `INFO`, `HELP`, `WIFI <ssid>\|<password>`, `WIFI CLEAR` | over UDP these are "ERR unknown command" |
+| pairing | `AUDIOHOST <ip> <port> [token]`, then `AUTH <token> <command>` | the bridge adds `AUTH` when you set a token |
+
+Lines are ASCII, no newline needed over UDP (the bridge strips any), and the
+firmware's UDP buffer is 128 bytes, so the bridge refuses longer commands instead of
+letting the robot drop them.
+
+## Run it
+
+```
+python3 dashboard/server/ego_bridge.py --help
+
+  --robot 192.168.1.50      robot IP (or discover it in the dashboard)
+  --udp-port 4210           control port
+  --token <token>           send commands as AUTH <token> <command>
+  --serial COM5             full telemetry + Wi-Fi setup (pyserial on Windows,
+                            raw termios on Linux/macOS with no extra packages)
+  --bind 0.0.0.0            open the dashboard to your LAN (default 127.0.0.1)
+  --http-port 8080
+```
+
+The bridge binds to localhost by default on purpose: it can send commands to your
+robot, so it should not be open to the network unless you want the phone to reach it.
+
+### Install as an app (PWA)
+
+Open the dashboard in Chrome on Android, menu, "Add to Home screen". `sw.js` caches the
+shell so the UI still opens with no network; the live values then show `مش متصل`
+rather than stale numbers, because `/api/*` is never cached.
+
+## Tests
+
+```
+python3 -m unittest dashboard/tests/test_bridge.py -v        # 10 tests, no hardware
+node dashboard/tests/visual_check.mjs http://127.0.0.1:8099/ /tmp/shots
+node dashboard/tests/native_mode_check.mjs /tmp/shots
+```
+
+`test_bridge.py` runs `tools/mock_robot.py` (a protocol-accurate fake with a pty
+serial console) and drives the bridge's API. The two Node scripts drive real Chrome
+over CDP: they click controls, capture screenshots, fail on any console error, and the
+native one injects a stub `EgoNative` so the APK's code path is exercised too.
+
+## Layout
+
+```
+dashboard/
+  server/ego_bridge.py     host bridge: HTTP + UDP + serial + model router
+  web/index.html|app.js|style.css|face.js|sw.js|manifest.webmanifest
+  web/gen/firmware.js      generated from the firmware (do not edit)
+  web/icons/               generated by tools/make_icons.py
+  tools/gen_firmware.py    firmware -> JSON extractor (+ --check)
+  tools/mock_robot.py      protocol-accurate mock for tests
+  tools/make_icons.py      PNG icon generator (PWA + Android)
+  tests/                   python API tests + two CDP browser checks
+```
+
+## Known limits
+
+* The face preview is a local render, not a screen capture from the robot. The firmware
+  has no way to read back what the OLED shows, so the dashboard says which it is.
+* A command over UDP gets no acknowledgement in v0.9.0. "أُرسل · غير مؤكد" is the
+  honest state until the serial `INFO` line confirms the expression.
+* Discovery uses a broadcast `PING`; a network that blocks broadcast, or a robot that
+  is already paired to another host, will not answer.

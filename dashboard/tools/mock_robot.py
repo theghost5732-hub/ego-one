@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""Protocol-accurate EGO One mock, for testing the bridge and dashboard offline.
+
+It implements the same wire behaviour as firmware v0.9.0:
+  - UDP 4210: PING -> "PONG EGO_ONE <ver> <ip> MIC=<0|1> SPK=<0|1> SEC=<0|1>"
+  - UDP 4210: FACE / EMOTION / INTENSITY / GAZE / LEVEL / STATE / SCREEN / SECURITY ...
+  - UDP 4210: a 1025-byte packet is a MEDIA frame (1 type byte + 1024-byte XBM)
+  - optional pairing: first AUDIOHOST binds the sender; "AUTH <token> <cmd>" afterwards
+  - optional pseudo-terminal that answers INFO/HELP/WIFI like the serial console
+
+This is a test harness. The dashboard never ships it and never talks to it unless
+you point it there yourself.
+
+    python3 dashboard/tools/mock_robot.py --pty          # prints the pty path
+    python3 dashboard/tools/mock_robot.py --port 4210 --verbose
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import socket
+import sys
+import threading
+import time
+
+VERSION = "0.9.0"
+FACES = [
+    "neutral", "happy", "very_happy", "excited", "delighted", "curious", "very_curious",
+    "thinking", "deep_thinking", "listening", "attentive", "speaking", "whispering",
+    "confused", "very_confused", "surprised", "shocked", "sad", "very_sad", "worried",
+    "concerned", "sleepy", "very_sleepy", "waking_up", "focused", "determined", "playful",
+    "mischievous", "shy", "proud", "love", "grateful", "relieved", "bored", "unimpressed",
+    "annoyed", "angry", "furious", "suspicious", "skeptical", "embarrassed", "nervous",
+    "scared", "tired", "calm", "serious", "silly", "laughing", "wink_left", "wink_right",
+]
+STATES = ["IDLE", "LISTENING", "THINKING", "SPEAKING", "FOCUS", "MUSIC", "OFFLINE", "ERROR"]
+STATE_FACE = {
+    "IDLE": "calm", "LISTENING": "listening", "THINKING": "thinking", "SPEAKING": "speaking",
+    "FOCUS": "focused", "MUSIC": "happy", "OFFLINE": "concerned", "ERROR": "worried",
+}
+
+
+class MockRobot:
+    def __init__(self, port=4210, token=None, host="127.0.0.1", verbose=False, log_path=None):
+        self.port = port
+        self.token = token or ""
+        self.host = host
+        self.verbose = verbose
+        self.log_path = log_path
+        self.commands = []          # every command line received, in order
+        self.media_frames = []
+        self.bound_host = None
+        self.face = "curious"
+        self.state = "BOOTING"
+        self.intensity = 100
+        self.screen = "FACE"
+        self.mic = False
+        self.spk = False
+        self.sec = False
+        self.sec_threshold = 10
+        self.sock = None
+        self.thread = None
+        self.running = False
+        self.pty_master = None
+        self.pty_path = None
+
+    # ------------------------------------------------------------------ setup
+    def start(self):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("0.0.0.0", self.port))
+        self.sock.settimeout(0.2)
+        self.running = True
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+        return self
+
+    def start_pty(self):
+        """Serial console emulation: answers INFO/HELP like the firmware."""
+        master, slave = os.openpty()
+        self.pty_master = master
+        self.pty_path = os.ttyname(slave)
+        os.set_blocking(master, False)
+        threading.Thread(target=self._pty_loop, daemon=True).start()
+        return self.pty_path
+
+    def stop(self):
+        self.running = False
+        if self.sock:
+            self.sock.close()
+        if self.pty_master is not None:
+            try:
+                os.close(self.pty_master)
+            except OSError:
+                pass
+
+    # ------------------------------------------------------------------- loop
+    def _note(self, line):
+        self.commands.append(line)
+        if self.verbose:
+            print(f"[mock] {line}", flush=True)
+        if self.log_path:
+            with open(self.log_path, "a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+
+    def _loop(self):
+        while self.running:
+            try:
+                data, addr = self.sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if len(data) == 1025:
+                frame_type = data[0]
+                self.media_frames.append((frame_type, data[1:]))
+                self._note(f"MEDIA type={frame_type} bytes=1024")
+                self.screen = "MEDIA"
+                continue
+            line = data.decode("utf-8", "replace").strip()
+            self._note(line)
+            reply = self._handle(line, addr)
+            if reply:
+                self.sock.sendto(reply.encode("utf-8"), addr)
+
+    def _handle(self, line, addr):
+        if line == "PING":
+            return (f"PONG EGO_ONE {VERSION} {self.host} "
+                    f"MIC={1 if self.mic else 0} SPK={1 if self.spk else 0} SEC={1 if self.sec else 0}")
+        # pairing model of v0.9.0
+        if self.bound_host and addr[0] != self.bound_host and not line.startswith("PING"):
+            return None
+        if self.token:
+            if line.startswith("AUTH "):
+                tok, _, rest = line[5:].partition(" ")
+                if tok != self.token:
+                    self._note("ERR token mismatch")
+                    return None
+                line = rest
+            elif not (line.startswith("AUDIOHOST ") or line == "PING"):
+                self._note("ERR missing AUTH")
+                return None
+        if line.startswith("AUDIOHOST "):
+            self.bound_host = addr[0]
+            return None
+        if line.startswith("FACE "):
+            name = line[5:].strip()
+            if name not in FACES:
+                return None
+            self.face = name
+            return None
+        if line.startswith("EMOTION "):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1] in FACES:
+                self.face = parts[1]
+                if len(parts) > 2:
+                    self.intensity = max(0, min(100, int(parts[2])))
+            return None
+        if line.startswith("INTENSITY "):
+            self.intensity = max(0, min(100, int(line.split()[1])))
+            return None
+        if line.startswith("GAZE "):
+            return None
+        if line.startswith("LEVEL "):
+            return None
+        if line.startswith("STATE "):
+            name = line[6:].strip()
+            if name in STATES:
+                self.state = name
+                self.face = STATE_FACE.get(name, self.face)
+            return None
+        if line.startswith("SCREEN "):
+            name = line[7:].strip()
+            if name in ("FACE", "CLOCK", "STATUS", "MEDIA"):
+                self.screen = name
+            return None
+        if line == "SECURITY ON":
+            self.sec = True
+            return None
+        if line == "SECURITY OFF":
+            self.sec = False
+            return None
+        if line.startswith("SECURITY THRESHOLD "):
+            self.sec_threshold = int(line.split()[2])
+            return None
+        if line == "AUDIO START":
+            self.mic = True
+            return None
+        if line == "AUDIO STOP":
+            self.mic = False
+            return None
+        if line == "TTS START":
+            self.spk = True
+            return None
+        if line == "TTS END" or line == "TTS ABORT":
+            self.spk = False
+            return None
+        return None
+
+    # -------------------------------------------------------------- serial side
+    def _pty_loop(self):
+        buf = b""
+        while self.running and self.pty_master is not None:
+            try:
+                chunk = os.read(self.pty_master, 512)
+            except (BlockingIOError, OSError):
+                time.sleep(0.05)
+                continue
+            if not chunk:
+                time.sleep(0.05)
+                continue
+            buf += chunk
+            while b"\n" in buf:
+                raw, buf = buf.split(b"\n", 1)
+                line = raw.decode("utf-8", "replace").strip()
+                if line:
+                    self._note("serial: " + line)
+                    self._serial_reply(line)
+
+    def _write_serial(self, text):
+        try:
+            os.write(self.pty_master, (text + "\r\n").encode("utf-8"))
+        except OSError:
+            pass
+
+    def _serial_reply(self, line):
+        if line == "INFO":
+            for k, v in [
+                ("firmware", VERSION), ("state", self.state), ("screen", self.screen),
+                ("expression", self.face), ("intensity", self.intensity),
+                ("expression_count", len(FACES)),
+                ("wifi", "CONNECTED"), ("ip", self.host), ("udp_port", 4210),
+                ("speaker_port", 4211), ("mic", "STREAMING" if self.mic else "STOPPED"),
+                ("audio_packets", 0), ("speaker", "PLAYING" if self.spk else "STOPPED"),
+                ("unpaired_commands_dropped", 0), ("host_paired", "YES"),
+                ("free_heap", 148512), ("uptime_ms", 42000),
+                ("security_monitor", "ON" if self.sec else "OFF"),
+                ("deauth_total", 0), ("disassoc_total", 0), ("security_alerts", 0),
+                ("media_frame", "PLAYER" if self.media_frames else "NONE"),
+                ("chip_target", "classic_esp32_with_internal_dac"),
+            ]:
+                self._write_serial(f"{k}={v}")
+        elif line == "HELP":
+            self._write_serial("FACE <name> | EMOTION <name> [0-100] | INTENSITY <0-100>")
+        elif line.startswith("WIFI "):
+            self._write_serial("OK Wi-Fi saved; connecting")
+        elif line.startswith("FACE "):
+            name = line[5:].strip()
+            if name in FACES:
+                self.face = name
+                self._write_serial(f"[FACE] {name} intensity={self.intensity}")
+            else:
+                self._write_serial("ERR unknown expression")
+        else:
+            self._write_serial("ERR unknown command; send HELP")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int, default=4210)
+    ap.add_argument("--token", default=None)
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--pty", action="store_true", help="also expose a serial console on a pty")
+    ap.add_argument("--log", default=None)
+    ap.add_argument("--verbose", action="store_true")
+    args = ap.parse_args()
+    robot = MockRobot(args.port, args.token, args.host, args.verbose, args.log).start()
+    print(f"mock EGO One on udp/{args.port}", flush=True)
+    if args.pty:
+        print(f"pty {robot.start_pty()}", flush=True)
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        robot.stop()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,825 @@
+#!/usr/bin/env python3
+"""EGO One host bridge: serves the dashboard and talks to the robot.
+
+Standard library only. Two jobs:
+
+  1. Serve dashboard/web/ over HTTP and expose a small JSON API.
+  2. Speak the EGO One protocol for real:
+       - UDP control channel (default port 4210, same as the firmware)
+       - PING / PONG telemetry, plus LAN discovery by broadcast PING
+       - optional serial link (115200) for the full telemetry and Wi-Fi config,
+         because those commands are serial-only in firmware v0.9.0
+       - MEDIA frames (1025-byte packet: 1 type byte + 1024-byte XBM)
+       - model router + chat through an OpenAI-compatible endpoint you configure
+
+Nothing is simulated. If the robot is not reachable the dashboard says so; if the
+firmware does not report a value (battery, for instance) the dashboard says that
+too instead of inventing a number.
+
+Usage:
+    python3 dashboard/server/ego_bridge.py                       # localhost only
+    python3 dashboard/server/ego_bridge.py --robot 192.168.1.50
+    python3 dashboard/server/ego_bridge.py --bind 0.0.0.0 --serial COM5
+    python3 dashboard/server/ego_bridge.py --token <pairing-token>
+
+Then open http://127.0.0.1:8080/ (or the LAN address the bridge prints).
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import queue
+import socket
+import struct
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from collections import deque
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]          # dashboard/
+WEB = ROOT / "web"
+CONFIG = ROOT / "config" / "bridge.json"
+DEFAULT_UDP_PORT = 4210
+MAX_LOG = 400
+
+
+def load_firmware():
+    """Read the generated firmware data the dashboard uses (same file, one source)."""
+    path = WEB / "gen" / "firmware.js"
+    text = path.read_text(encoding="utf-8")
+    return json.loads(text.split("window.EGO_FW = ", 1)[1].rstrip().rstrip(";"))
+
+# --------------------------------------------------------------------------- log
+
+
+class Log:
+    def __init__(self, size=MAX_LOG):
+        self.items = deque(maxlen=size)
+        self.lock = threading.Lock()
+        self.seq = 0
+        self.subscribers = []
+
+    def add(self, source, text, direction=None):
+        with self.lock:
+            self.seq += 1
+            entry = {
+                "seq": self.seq,
+                "ts": datetime.now().isoformat(timespec="milliseconds"),
+                "source": source,             # bridge | udp | serial | model
+                "dir": direction,             # tx | rx | info | error
+                "text": text,
+            }
+            self.items.append(entry)
+            subs = list(self.subscribers)
+        for q in subs:
+            q.put(("log", entry))
+        return entry
+
+    def tail(self, after=0):
+        with self.lock:
+            return [e for e in self.items if e["seq"] > after]
+
+    def subscribe(self):
+        q = queue.Queue(maxsize=256)
+        with self.lock:
+            self.subscribers.append(q)
+        return q
+
+    def unsubscribe(self, q):
+        with self.lock:
+            if q in self.subscribers:
+                self.subscribers.remove(q)
+
+
+# ------------------------------------------------------------------------ serial
+
+
+class SerialLink:
+    """115200 serial link. Uses pyserial when present, raw termios otherwise."""
+
+    def __init__(self, port, baud=115200, log=None):
+        self.port = port
+        self.baud = baud
+        self.log = log
+        self.fd = None
+        self.ser = None
+        self.mode = None
+        self.lock = threading.Lock()
+        self.running = False
+        self.last_error = None
+        self.last_line_at = 0.0
+
+    def open(self):
+        try:
+            import serial  # type: ignore
+            self.ser = serial.Serial(self.port, self.baud, timeout=0.2)
+            self.mode = "pyserial"
+            return True
+        except ImportError:
+            self.ser = None
+        except Exception as exc:                                  # port busy / missing
+            self.last_error = f"{type(exc).__name__}: {exc}"
+            return False
+
+        if os.name == "nt":
+            self.last_error = ("pyserial is required for serial on Windows: "
+                               "pip install pyserial")
+            return False
+        try:
+            import termios
+            self.fd = os.open(self.port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+            attrs = termios.tcgetattr(self.fd)
+            attrs[0] = 0
+            attrs[1] = 0
+            attrs[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
+            attrs[3] = 0
+            speed = getattr(termios, f"B{self.baud}")
+            attrs[4] = speed
+            attrs[5] = speed
+            attrs[6][termios.VMIN] = 0
+            attrs[6][termios.VTIME] = 1
+            termios.tcsetattr(self.fd, termios.TCSANOW, attrs)
+            self.mode = "termios"
+            return True
+        except Exception as exc:
+            self.last_error = f"{type(exc).__name__}: {exc}"
+            return False
+
+    def write(self, line):
+        data = (line.rstrip("\n") + "\n").encode("utf-8", "replace")
+        with self.lock:
+            try:
+                if self.ser is not None:
+                    self.ser.write(data)
+                elif self.fd is not None:
+                    os.write(self.fd, data)
+                else:
+                    return False
+                return True
+            except Exception as exc:
+                self.last_error = f"{type(exc).__name__}: {exc}"
+                return False
+
+    def readline(self):
+        if self.ser is not None:
+            try:
+                raw = self.ser.readline()
+            except Exception as exc:
+                self.last_error = f"{type(exc).__name__}: {exc}"
+                time.sleep(0.3)
+                return None
+            return raw.decode("utf-8", "replace").strip() if raw else None
+        if self.fd is None:
+            return None
+        buf = getattr(self, "_buf", b"")
+        if b"\n" in buf:                       # drain what we already read first
+            line, self._buf = buf.split(b"\n", 1)
+            return line.decode("utf-8", "replace").strip()
+        try:
+            chunk = os.read(self.fd, 512)
+        except BlockingIOError:
+            return None
+        except Exception as exc:
+            self.last_error = f"{type(exc).__name__}: {exc}"
+            time.sleep(0.3)
+            return None
+        if not chunk:
+            return None
+        buf += chunk
+        if b"\n" not in buf:
+            self._buf = buf if len(buf) < 4096 else b""
+            return None
+        line, self._buf = buf.split(b"\n", 1)
+        return line.decode("utf-8", "replace").strip()
+
+    def close(self):
+        try:
+            if self.ser is not None:
+                self.ser.close()
+            if self.fd is not None:
+                os.close(self.fd)
+        except Exception:
+            pass
+
+
+# ------------------------------------------------------------------------ bridge
+
+
+class Bridge:
+    def __init__(self, args):
+        self.args = args
+        self.log = Log()
+        self.lock = threading.RLock()
+        self.config = self._load_config()
+        self.robot_ip = args.robot or self.config.get("robot_ip") or ""
+        self.udp_port = args.udp_port
+        self.speaker_port = args.speaker_udp_port
+        self.token = args.token if args.token is not None else self.config.get("token", "")
+        self.connected = False
+        self.last_pong = 0.0
+        self.rtt_ms = None
+        self.pong = {}
+        self.info = {}
+        self.info_at = 0.0
+        self.serial = None
+        self.serial_status = "off"
+        self.models = self.config.get("models", {"providers": [], "active": None})
+        self.chat_history = []
+        self.started_at = time.time()
+        self.commands_sent = 0
+        self.stats = {"sent": 0, "errors": 0, "pongs": 0}
+
+        self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.udp.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        self.udp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.udp.bind(("", 0))
+        self.udp.settimeout(0.25)
+        self.log.add("bridge", f"UDP control socket bound to local port {self.udp.getsockname()[1]}", "info")
+
+    # ------------------------------------------------------------------ config
+    def _load_config(self):
+        if CONFIG.exists():
+            try:
+                return json.loads(CONFIG.read_text(encoding="utf-8"))
+            except Exception as exc:
+                self.log.add("bridge", f"config unreadable ({exc}); using defaults", "error")
+        return {}
+
+    def save_config(self):
+        data = {
+            "robot_ip": self.robot_ip,
+            "udp_port": self.udp_port,
+            "token": self.token,
+            "models": self.models,
+        }
+        CONFIG.parent.mkdir(parents=True, exist_ok=True)
+        CONFIG.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    # --------------------------------------------------------------------- udp
+    def _frame(self, command):
+        if self.token:
+            return f"AUTH {self.token} {command}"
+        return command
+
+    def send_command(self, command, record=True):
+        """Send one protocol line to the robot over UDP. Returns what was sent."""
+        command = (command or "").strip()
+        if not command:
+            raise ValueError("empty command")
+        if not self.robot_ip:
+            raise ValueError("no robot address set")
+        wire = self._frame(command)
+        if len(wire) >= 128:
+            raise ValueError("command is longer than the firmware's 128-byte UDP buffer")
+        try:
+            self.udp.sendto(wire.encode("utf-8"), (self.robot_ip, self.udp_port))
+        except OSError as exc:
+            self.stats["errors"] += 1
+            self.log.add("udp", f"send failed: {exc}", "error")
+            raise
+        self.stats["sent"] += 1
+        if record:
+            self.log.add("udp", f"→ {command}", "tx")
+        return command
+
+    def send_media(self, frame_type, xbm):
+        if len(xbm) != 1024:
+            raise ValueError("media frame must be exactly 1024 bytes")
+        if not self.robot_ip:
+            raise ValueError("no robot address set")
+        packet = bytes([frame_type & 0xFF]) + bytes(xbm)
+        self.udp.sendto(packet, (self.robot_ip, self.udp_port))
+        self.stats["sent"] += 1
+        self.log.add("udp", f"→ MEDIA frame type={frame_type} ({len(packet)} bytes)", "tx")
+
+    def _parse_pong(self, text, rtt):
+        # "PONG EGO_ONE 0.9.0 192.168.1.50 MIC=1 SPK=0 SEC=1"
+        parts = text.split()
+        data = {"raw": text, "version": None, "ip": None, "mic": None, "spk": None, "sec": None}
+        if len(parts) >= 3 and parts[0] == "PONG":
+            data["device"] = parts[1]
+            if len(parts) >= 4:
+                data["version"] = parts[2]
+                data["ip"] = parts[3]
+            for token in parts[4:]:
+                if "=" not in token:
+                    continue
+                k, v = token.split("=", 1)
+                k = k.lower()
+                if k in ("mic", "spk", "sec"):
+                    data[k] = v == "1"
+        with self.lock:
+            self.pong = data
+            self.last_pong = time.time()
+            self.rtt_ms = round(rtt * 1000, 1)
+            self.connected = True
+            if data.get("ip") and not self.robot_ip:
+                self.robot_ip = data["ip"]
+            self.stats["pongs"] += 1
+
+    def ping(self, timeout=0.8):
+        if not self.robot_ip:
+            return None
+        wire = self._frame("PING")
+        started = time.time()
+        self.udp.sendto(wire.encode("utf-8"), (self.robot_ip, self.udp_port))
+        deadline = started + timeout
+        while time.time() < deadline:
+            try:
+                data, addr = self.udp.recvfrom(2048)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            text = data.decode("utf-8", "replace").strip()
+            if text.startswith("PONG"):
+                rtt = time.time() - started
+                self._parse_pong(text, rtt)
+                self.log.add("udp", f"← {text}  ({round(rtt*1000,1)} ms)", "rx")
+                return self.pong
+        return None
+
+    def discover(self, seconds=2.0):
+        """Broadcast PING; collect every device that answers."""
+        found = {}
+        self.udp.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        try:
+            self.udp.sendto(b"PING", ("255.255.255.255", self.udp_port))
+        except OSError as exc:
+            self.log.add("udp", f"broadcast failed: {exc}", "error")
+        deadline = time.time() + seconds
+        while time.time() < deadline:
+            try:
+                data, addr = self.udp.recvfrom(2048)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            text = data.decode("utf-8", "replace").strip()
+            if text.startswith("PONG"):
+                parts = text.split()
+                found[addr[0]] = {
+                    "ip": addr[0],
+                    "version": parts[2] if len(parts) > 2 else None,
+                    "raw": text,
+                }
+                self.log.add("udp", f"← {text} from {addr[0]}", "rx")
+        return list(found.values())
+
+    # ------------------------------------------------------------------ serial
+    def start_serial(self, port):
+        link = SerialLink(port, 115200, self.log)
+        if not link.open():
+            self.serial_status = f"error: {link.last_error}"
+            self.log.add("serial", f"open {port} failed: {link.last_error}", "error")
+            return False
+        self.serial = link
+        self.serial_status = f"open ({link.mode})"
+        self.log.add("serial", f"opened {port} at 115200 ({link.mode})", "info")
+        threading.Thread(target=self._serial_reader, daemon=True).start()
+        threading.Thread(target=self._serial_info_poll, daemon=True).start()
+        return True
+
+    def _serial_reader(self):
+        link = self.serial
+        while link is not None and link is self.serial:
+            line = link.readline()
+            if line is None:
+                time.sleep(0.02)
+                continue
+            if not line:
+                continue
+            link.last_line_at = time.time()
+            self._handle_serial_line(line)
+
+    def _handle_serial_line(self, line):
+        # Real firmware output: key=value (INFO), [STATE]/[FACE]/[TOUCH] events, OK/ERR replies.
+        if "=" in line and " " not in line.split("=", 1)[0]:
+            key, value = line.split("=", 1)
+            with self.lock:
+                self.info[key.strip()] = value.strip()
+                self.info_at = time.time()
+            self.log.add("serial", line, "rx")
+            return
+        self.log.add("serial", line, "rx")
+        if line.startswith("[STATE]"):
+            with self.lock:
+                self.info["state"] = line.split("]", 1)[1].strip()
+                self.info_at = time.time()
+        elif line.startswith("[FACE]"):
+            with self.lock:
+                self.info["expression"] = line.split("]", 1)[1].strip().split(" ")[0]
+                self.info_at = time.time()
+
+    def _serial_info_poll(self):
+        link = self.serial
+        while link is not None and link is self.serial:
+            if link.write("INFO"):
+                pass
+            time.sleep(3.0)
+
+    # ------------------------------------------------------------------ models
+    def _provider(self, pid=None):
+        providers = self.models.get("providers", [])
+        target = pid or self.models.get("active")
+        for p in providers:
+            if p.get("id") == target:
+                return p
+        return None
+
+    def probe_provider(self, provider):
+        base = (provider.get("base_url") or "").rstrip("/")
+        if not base:
+            return {"ok": False, "error": "no base_url configured"}
+        url = base + (provider.get("models_path") or "/models")
+        req = urllib.request.Request(url, headers=self._auth_headers(provider))
+        started = time.time()
+        try:
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                body = resp.read(65536).decode("utf-8", "replace")
+            models = []
+            try:
+                parsed = json.loads(body)
+                for item in parsed.get("data", []) if isinstance(parsed, dict) else []:
+                    if isinstance(item, dict) and item.get("id"):
+                        models.append(item["id"])
+            except Exception:
+                pass
+            return {"ok": True, "ms": round((time.time() - started) * 1000),
+                    "models": models[:50], "count": len(models)}
+        except urllib.error.HTTPError as exc:
+            return {"ok": False, "error": f"HTTP {exc.code} {exc.reason}"}
+        except Exception as exc:
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    def _auth_headers(self, provider):
+        headers = {"Content-Type": "application/json"}
+        env = provider.get("api_key_env")
+        if env and os.environ.get(env):
+            headers["Authorization"] = "Bearer " + os.environ[env]
+        return headers
+
+    def chat(self, message):
+        provider = self._provider()
+        if not provider:
+            raise ValueError("no model provider configured; add one in the dashboard")
+        base = (provider.get("base_url") or "").rstrip("/")
+        if not base:
+            raise ValueError("active provider has no base_url")
+        if not provider.get("system_prompt"):
+            faces = ", ".join(f["name"] for f in load_firmware()["expressions"])
+            system = (
+                "You are the host brain of EGO One, a small ESP32 companion robot with a 128x64 OLED face. "
+                "Answer in the user's language, short and warm. You may choose the robot's face by ending "
+                "your reply with one tag like [face:happy]. Valid faces: " + faces + "."
+            )
+        else:
+            system = provider["system_prompt"]
+        messages = [{"role": "system", "content": system}]
+        messages += self.chat_history[-8:]
+        messages.append({"role": "user", "content": message})
+        payload = json.dumps({
+            "model": provider.get("model") or "default",
+            "messages": messages,
+            "stream": False,
+            "temperature": provider.get("temperature", 0.7),
+        }).encode("utf-8")
+        url = base + (provider.get("chat_path") or "/chat/completions")
+        req = urllib.request.Request(url, data=payload, headers=self._auth_headers(provider), method="POST")
+        started = time.time()
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            body = json.loads(resp.read().decode("utf-8", "replace"))
+        elapsed = round((time.time() - started) * 1000)
+        try:
+            reply = body["choices"][0]["message"]["content"] or ""
+        except Exception:
+            raise ValueError("provider reply had no choices[0].message.content")
+        face = None
+        marker = "[face:"
+        if marker in reply:
+            start = reply.rindex(marker)
+            end = reply.find("]", start)
+            if end > start:
+                face = reply[start + len(marker):end].strip()
+                reply = (reply[:start] + reply[end + 1:]).strip()
+        self.chat_history.append({"role": "user", "content": message})
+        self.chat_history.append({"role": "assistant", "content": reply})
+        self.log.add("model", f"{provider.get('label') or provider.get('id')} replied in {elapsed} ms", "info")
+        return {"reply": reply, "face": face, "provider": provider.get("id"), "ms": elapsed}
+
+    # ------------------------------------------------------------------- state
+    def snapshot(self):
+        now = time.time()
+        with self.lock:
+            online = bool(self.last_pong) and (now - self.last_pong) < 6.0
+            if not online and self.connected:
+                self.connected = False
+            info_age = round(now - self.info_at, 1) if self.info_at else None
+            serial_live = bool(self.info_at) and (now - self.info_at) < 8.0
+            return {
+                "bridge": {
+                    "uptime_s": round(now - self.started_at),
+                    "stats": dict(self.stats),
+                    "serial_status": self.serial_status,
+                    "config_path": str(CONFIG),
+                },
+                "robot": {
+                    "ip": self.robot_ip,
+                    "udp_port": self.udp_port,
+                    "token_set": bool(self.token),
+                    "online": online,
+                    "last_pong_age_s": round(now - self.last_pong, 1) if self.last_pong else None,
+                    "rtt_ms": self.rtt_ms,
+                    "pong": self.pong,
+                },
+                "telemetry": {
+                    "tier": "serial" if serial_live else ("udp" if online else "none"),
+                    "info": dict(self.info),
+                    "info_age_s": info_age,
+                },
+                "models": {
+                    "active": self.models.get("active"),
+                    "providers": [
+                        {"id": p.get("id"), "label": p.get("label"), "kind": p.get("kind"),
+                         "base_url": p.get("base_url"), "model": p.get("model"),
+                         "api_key_env": p.get("api_key_env")}
+                        for p in self.models.get("providers", [])
+                    ],
+                },
+                "chat_len": len(self.chat_history),
+            }
+
+
+# ------------------------------------------------------------------------ http
+
+
+class Handler(BaseHTTPRequestHandler):
+    bridge: Bridge = None
+    server_version = "EGO-Bridge/1.0"
+
+    def log_message(self, fmt, *args):        # keep the console readable
+        if self.bridge.args.verbose:
+            sys.stderr.write("  http %s\n" % (fmt % args))
+
+    # -- helpers
+    def _json(self, obj, status=200):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _error(self, message, status=400):
+        self._json({"ok": False, "error": str(message)}, status)
+
+    def _body(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if not length:
+            return {}
+        raw = self.rfile.read(length)
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except Exception:
+            raise ValueError("body must be JSON")
+
+    def _static(self, path):
+        if path in ("/", ""):
+            path = "/index.html"
+        rel = path.lstrip("/")
+        if ".." in rel:
+            self._error("bad path", 403)
+            return
+        target = (WEB / rel).resolve()
+        if not str(target).startswith(str(WEB.resolve())) or not target.is_file():
+            self._error("not found", 404)
+            return
+        ctype = {
+            ".html": "text/html; charset=utf-8",
+            ".css": "text/css; charset=utf-8",
+            ".js": "application/javascript; charset=utf-8",
+            ".json": "application/json; charset=utf-8",
+            ".svg": "image/svg+xml",
+            ".png": "image/png",
+            ".webmanifest": "application/manifest+json",
+        }.get(target.suffix, "application/octet-stream")
+        data = target.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        self.wfile.write(data)
+
+    # -- routes
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        b = self.bridge
+        try:
+            if path == "/api/state":
+                return self._json(b.snapshot())
+            if path == "/api/logs":
+                after = 0
+                if "?" in self.path:
+                    for pair in self.path.split("?", 1)[1].split("&"):
+                        if pair.startswith("after="):
+                            after = int(pair.split("=", 1)[1] or 0)
+                return self._json({"logs": b.log.tail(after), "seq": b.log.seq})
+            if path == "/api/events":
+                return self._sse()
+            if path.startswith("/api/"):
+                return self._error("unknown endpoint", 404)
+            return self._static(path)
+        except BrokenPipeError:
+            pass
+        except Exception as exc:
+            self._error(f"{type(exc).__name__}: {exc}", 500)
+
+    def _sse(self):
+        b = self.bridge
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "keep-alive")
+        self.end_headers()
+        q = b.log.subscribe()
+        try:
+            self.wfile.write(b"retry: 2000\n\n")
+            self.wfile.flush()
+            last_state = 0
+            while True:
+                try:
+                    kind, entry = q.get(timeout=1.0)
+                    payload = json.dumps({"kind": kind, "entry": entry}, ensure_ascii=False)
+                    self.wfile.write(f"data: {payload}\n\n".encode("utf-8"))
+                except queue.Empty:
+                    pass
+                now = time.time()
+                if now - last_state > 2.0:
+                    last_state = now
+                    payload = json.dumps({"kind": "state", "state": b.snapshot()}, ensure_ascii=False)
+                    self.wfile.write(f"data: {payload}\n\n".encode("utf-8"))
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            b.log.unsubscribe(q)
+
+    def do_POST(self):
+        path = self.path.split("?", 1)[0]
+        b = self.bridge
+        try:
+            body = self._body()
+            if path == "/api/command":
+                cmd = body.get("command", "")
+                sent = b.send_command(cmd)
+                return self._json({"ok": True, "sent": sent})
+            if path == "/api/commands":
+                results = []
+                for cmd in body.get("commands", [])[:20]:
+                    try:
+                        b.send_command(cmd)
+                        results.append({"command": cmd, "ok": True})
+                    except Exception as exc:
+                        results.append({"command": cmd, "ok": False, "error": str(exc)})
+                return self._json({"ok": True, "results": results})
+            if path == "/api/ping":
+                pong = b.ping()
+                return self._json({"ok": bool(pong), "pong": pong, "rtt_ms": b.rtt_ms})
+            if path == "/api/discover":
+                return self._json({"ok": True, "devices": b.discover(float(body.get("seconds", 2.0)))})
+            if path == "/api/robot":
+                ip = (body.get("ip") or "").strip()
+                if ip:
+                    b.robot_ip = ip
+                if body.get("token") is not None:
+                    b.token = body["token"]
+                b.save_config()
+                b.log.add("bridge", f"robot set to {b.robot_ip}:{b.udp_port}", "info")
+                return self._json({"ok": True, "robot": b.robot_ip})
+            if path == "/api/serial/command":
+                if not b.serial:
+                    return self._error("no serial link open (this command is serial-only in v0.9.0)", 409)
+                cmd = (body.get("command") or "").strip()
+                if not cmd:
+                    return self._error("command required")
+                if not b.serial.write(cmd):
+                    return self._error(f"serial write failed: {b.serial.last_error}", 500)
+                b.log.add("serial", f"→ {cmd if not cmd.startswith('WIFI ') else 'WIFI <redacted>'}", "tx")
+                return self._json({"ok": True, "sent": cmd if not cmd.startswith("WIFI ") else "WIFI <redacted>"})
+            if path == "/api/serial":
+                port = (body.get("port") or "").strip()
+                if not port:
+                    return self._error("port required")
+                ok = b.start_serial(port)
+                return self._json({"ok": ok, "status": b.serial_status}, 200 if ok else 400)
+            if path == "/api/media":
+                raw = base64.b64decode(body.get("xbm", ""))
+                b.send_media(int(body.get("type", 0)), raw)
+                return self._json({"ok": True, "bytes": len(raw)})
+            if path == "/api/models/probe":
+                provider = b._provider(body.get("id"))
+                if not provider:
+                    return self._error("unknown provider", 404)
+                return self._json({"ok": True, "probe": b.probe_provider(provider)})
+            if path == "/api/models/active":
+                pid = body.get("id")
+                if not b._provider(pid):
+                    return self._error("unknown provider", 404)
+                b.models["active"] = pid
+                b.save_config()
+                b.log.add("model", f"active provider -> {pid}", "info")
+                return self._json({"ok": True, "active": pid})
+            if path == "/api/models":
+                b.models = body.get("models", b.models)
+                b.save_config()
+                return self._json({"ok": True, "models": b.models})
+            if path == "/api/chat":
+                message = (body.get("message") or "").strip()
+                if not message:
+                    return self._error("message required")
+                result = b.chat(message)
+                sent = []
+                if result.get("face"):
+                    try:
+                        b.send_command(f"EMOTION {result['face']} 92")
+                        sent.append(f"EMOTION {result['face']} 92")
+                    except Exception as exc:
+                        result["face_error"] = str(exc)
+                result["sent"] = sent
+                return self._json({"ok": True, **result})
+            return self._error("unknown endpoint", 404)
+        except ValueError as exc:
+            return self._error(exc, 400)
+        except urllib.error.URLError as exc:
+            return self._error(f"provider unreachable: {exc.reason}", 502)
+        except Exception as exc:
+            return self._error(f"{type(exc).__name__}: {exc}", 500)
+
+
+# ------------------------------------------------------------------------ main
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="EGO One host bridge + dashboard")
+    ap.add_argument("--robot", help="robot IPv4 address (or use discovery in the dashboard)")
+    ap.add_argument("--udp-port", type=int, default=DEFAULT_UDP_PORT)
+    ap.add_argument("--speaker-udp-port", type=int, default=4211)
+    ap.add_argument("--token", help="pairing token; commands are sent as 'AUTH <token> <command>'")
+    ap.add_argument("--serial", help="serial port for full telemetry and Wi-Fi setup (e.g. COM5, /dev/ttyUSB0)")
+    ap.add_argument("--bind", default="127.0.0.1", help="HTTP bind address (0.0.0.0 to open the dashboard to your LAN)")
+    ap.add_argument("--http-port", type=int, default=8080)
+    ap.add_argument("--verbose", action="store_true")
+    args = ap.parse_args(argv)
+
+    bridge = Bridge(args)
+    if args.serial:
+        bridge.start_serial(args.serial)
+
+    Handler.bridge = bridge
+    httpd = ThreadingHTTPServer((args.bind, args.http_port), Handler)
+    httpd.daemon_threads = True
+
+    print("EGO One bridge")
+    print(f"  dashboard : http://{'127.0.0.1' if args.bind in ('0.0.0.0', '') else args.bind}:{args.http_port}/")
+    if args.bind == "0.0.0.0":
+        print(f"  LAN       : http://<this-PC-IP>:{args.http_port}/  (open to the network)")
+    print(f"  robot     : {bridge.robot_ip or '(not set, use discovery)'}:{bridge.udp_port}")
+    print(f"  serial    : {bridge.serial_status}")
+    print("  Ctrl+C to stop")
+
+    # keep the console honest about connection state
+    def pinger():
+        while True:
+            try:
+                if bridge.robot_ip:
+                    if not bridge.ping(timeout=0.7):
+                        with bridge.lock:
+                            if bridge.connected and time.time() - bridge.last_pong > 6:
+                                bridge.connected = False
+            except Exception as exc:
+                bridge.log.add("udp", f"ping failed: {exc}", "error")
+            time.sleep(1.5)
+
+    threading.Thread(target=pinger, daemon=True).start()
+
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\nstopping")
+    finally:
+        httpd.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
