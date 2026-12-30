@@ -74,6 +74,53 @@ class Security(unittest.TestCase):
         self.assertNotIn('WIFI_REASON_', CODE)
 
 
+class SignedOta(unittest.TestCase):
+    def test_ota_requires_https(self):
+        self.assertIn('ERR OTA requires https', CODE)
+
+    def test_failed_check_aborts_before_commit(self):
+        body = CODE.split('static void egoOtaRun(const char* url) {', 1)[1].split('static void egoOtaStatus() {', 1)[0]
+        self.assertIn('Update.abort();', body)
+        # The signature check must run before Update.end().
+        self.assertLess(body.index('otaJob.finish(egoOtaVerify'), body.index('Update.end(true)'))
+
+    def test_public_key_only_in_repo(self):
+        self.assertIn('EGO_OTA_PUBLIC_KEY', CODE)
+        self.assertNotIn('BEGIN RSA PRIVATE KEY', CODE)
+        self.assertNotIn('BEGIN PRIVATE KEY', CODE)
+
+    def test_rollback_window_enforced(self):
+        self.assertIn('OTA_ROLLBACK_WINDOW_MS', CODE)
+        self.assertIn('esp_ota_set_boot_partition', CODE)
+        self.assertIn('egoOtaRollbackTick(now);', CODE)
+
+    def test_ota_commands_present(self):
+        for token in ('OTA UPDATE', 'OTA STATUS', 'OTA CONFIRM'):
+            self.assertIn(token, CODE)
+
+
+class MqttTls(unittest.TestCase):
+    def test_mqtt_is_tls_only(self):
+        self.assertIn('mqttClient.setCACert(EGO_MQTT_ROOT_CA);', CODE)
+        self.assertNotIn('mqttClient.setInsecure', CODE)
+        self.assertNotIn('WiFiClient mqttClient', CODE)
+
+    def test_mqtt_commands_require_auth(self):
+        body = CODE.split('static void egoMqttHandleIncoming() {', 1)[1].split('static void egoMqttTick(', 1)[0]
+        self.assertIn('AUTH ', body)
+        self.assertIn('pairToken', body)
+
+    def test_mqtt_has_backoff(self):
+        self.assertIn('ego::mqtt::Backoff mqttBackoff', CODE)
+        self.assertIn('mqttBackoff.next()', CODE)
+        self.assertIn('mqttBackoff.reset()', CODE)
+
+    def test_no_broker_secrets_in_repo(self):
+        self.assertNotIn('broker.example.com', CODE)
+        self.assertTrue((SKETCH_DIR / 'secrets.h.example').exists())
+        self.assertIn('secrets.h', (ROOT / '.gitignore').read_text(encoding='utf-8'))
+
+
 class Features(unittest.TestCase):
     def test_50_expression_presets_retained(self):
         # The preset table lives in the face engine module (v1.0.0 refactor).
