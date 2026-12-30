@@ -1,0 +1,6 @@
+# preview generator output (the PNGs under preview/ are committed)
+preview/raw/
+tools/preview/preview
+
+# PlatformIO
+.pio/

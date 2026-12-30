@@ -6,8 +6,10 @@ Firmware for EGO One, a small ESP32 companion robot with an expressive OLED face
 
 ## What it does (v0.9.0)
 
-- Draws a face on a 128x64 monochrome SSD1306 OLED (I2C) at about 30 FPS.
-- 50 named expression presets, with smooth transitions, idle gaze wandering, natural and double blinks, winks, heart eyes for "love", and a speech-mouth level.
+- Draws a face on a 128x64 monochrome SSD1306 OLED (I2C) at about 30 FPS, through the face engine in `firmware/EGO_One_Alpha_v0_9_0/src/ego_faces.cpp` (engine version 1.0.0).
+- 50 named expression presets. Eyes have a real moving lid (smooth open and close), a slanted lid for angry and sad looks, a pupil that dilates and carries a catch light, and brows that raise and tilt.
+- Life layer on top of the presets: irregular blinks (random interval, occasional double and slow blinks), saccades and idle gaze wander, squint and brow blips, breathing bob, and light squash/stretch on every expression change. Every parameter is a spring, so expression changes ease in instead of snapping.
+- Anti-aliased drawing: each frame is rendered at 4x4 supersamples and reduced to 1 bit with an ordered dither, so curved lids, pupils and mouth arcs are smooth on a panel that has no grey levels.
 - Touch input on one pad: short tap changes screen, double tap, long press toggles the microphone.
 - Wi-Fi with non-blocking reconnect and saved credentials.
 - UDP command channel on port 4210 (set expression, intensity, gaze, state, status, ping).
@@ -16,7 +18,7 @@ Firmware for EGO One, a small ESP32 companion robot with an expressive OLED face
 - Host pairing: the device only accepts commands and audio from the paired host IP, with an optional token.
 - Optional passive Wi-Fi management-frame monitor that only listens and raises an alert on bursts of deauth/disassoc frames. It cannot transmit deauthentication frames or jam anything.
 
-Not implemented yet: external I2S amplifier backend, camera, motors, Spotify, desktop action skills. The OLED is 1-bit, so smoothness comes from arcs, rounded shapes and slower motion, not anti-aliasing.
+Not implemented yet: external I2S amplifier backend, camera, motors, Spotify, desktop action skills.
 
 ## Hardware
 
@@ -34,7 +36,31 @@ Target board: classic ESP32 (not S2/S3/C3). Pins are constants at the top of the
 - Arduino-ESP32 core **2.0.17** (ESP-IDF 4.4.7), board `esp32:esp32:esp32`.
 - Library: U8g2 (built with 2.36.19).
 - The `.ino` must sit in a folder with the same name (as in this repo).
-- Last verified compile: 62% flash, 15% RAM.
+- Last verified compile: 65% flash, 21% RAM (the face engine keeps a 16 KB coverage buffer).
+- The face engine has no Arduino dependency, so the same file also builds on a PC for the previews below.
+
+## See the face without a board
+
+`preview/` holds a PNG of every expression, rendered by the firmware's own face code, not by a separate drawing:
+
+| | |
+|---|---|
+| [neutral](preview/expressions/01_neutral_x6.png) | [happy](preview/expressions/02_happy_x6.png) |
+| [angry](preview/expressions/37_angry_x6.png) | [laughing](preview/expressions/48_laughing_x6.png) |
+
+- `preview/expressions/` one PNG per expression at 128x64 and at 6x (`*_x6.png`).
+- `preview/states/` the face in each firmware state (idle, listening, thinking, speaking, and so on).
+- `preview/anim/` film strips of a blink, a double blink, a saccade, an expression transition, a wink, 6 seconds of idle life, and speech.
+
+Regenerate them after any face change:
+
+```
+make -C tools/preview
+./tools/preview/preview dump preview/raw
+python3 tools/preview/render_png.py preview/raw preview
+```
+
+`./tools/preview/preview distinct` prints how many pixels differ between the closest expression pairs, which is how the 50 presets are kept visually distinct.
 
 ## Simulate it (Wokwi)
 
@@ -51,6 +77,10 @@ python3 -m unittest firmware/EGO_One_Alpha_v0_9_0/test_firmware_regression.py
 ## Not yet verified on the board
 
 Display output, touch, microphone and speaker paths of v0.9.0 have not been confirmed on hardware by the tooling that produced this build. Reports and fixes are welcome.
+
+## Acknowledgements
+
+The face engine is original code. Ideas for mood-driven lids, the auto-blinker and state-driven faces on small panels were taken from two MIT-licensed projects: [FluxGarage/RoboEyes](https://github.com/FluxGarage/RoboEyes) and [78/xiaozhi-esp32](https://github.com/78/xiaozhi-esp32). No code was copied from either.
 
 ## License
 

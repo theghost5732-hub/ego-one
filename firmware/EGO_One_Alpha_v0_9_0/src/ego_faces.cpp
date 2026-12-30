@@ -1,0 +1,1163 @@
+/*
+  EGO ONE — face engine implementation (v1.0.0)
+
+  Rendering model
+  ---------------
+  Every frame is drawn into a 4x4 supersampled coverage buffer (16 samples
+  per pixel), then reduced to 1 bit with an ordered 4x4 Bayer threshold.
+  That gives 17 coverage levels on a panel that only has two: curved lids,
+  pupils and mouth arcs come out smooth instead of stair-stepped, and the
+  dither only appears on true edge pixels (coverage 2..14).
+
+  Animation model
+  ---------------
+  Each facial parameter is a spring (stiffness 330, damping 34) chasing a
+  target, so expression changes ease in with a small natural overshoot
+  instead of snapping. On top of the preset targets the engine adds the
+  life layer: irregular blinks, saccades, idle wander, squint blips, brow
+  flashes, breathing and squash/stretch.
+
+  Inspiration (ideas only, no copied code): FluxGarage/RoboEyes (MIT) for
+  mood-driven lids and the auto-blinker idea, 78/xiaozhi-esp32 (MIT) for
+  state-driven faces on small panels.
+*/
+#include "ego_faces.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+namespace ego {
+namespace faces {
+namespace {
+
+constexpr int W = (int)kWidth;
+constexpr int H = (int)kHeight;
+
+// ------------------------- supersampled canvas ----------------------------
+constexpr int SS = 4;                 // 4x4 subsamples per pixel
+constexpr int SSN = SS * SS;          // 16
+constexpr float SS_OFF[SS] = {0.125f, 0.375f, 0.625f, 0.875f};
+
+uint16_t gCov[W * H];
+
+inline float clampf(float v, float lo, float hi) {
+  return v < lo ? lo : (v > hi ? hi : v);
+}
+inline float lerpf(float a, float b, float t) { return a + (b - a) * t; }
+inline float smooth01(float t) {
+  t = clampf(t, 0.0f, 1.0f);
+  return t * t * (3.0f - 2.0f * t);
+}
+
+void canvasClear() { memset(gCov, 0, sizeof(gCov)); }
+
+inline void coverAdd(int x, int y, int n) {
+  if (n <= 0) return;
+  const int i = y * W + x;
+  const int v = (int)gCov[i] + n;
+  gCov[i] = (uint16_t)(v > SSN ? SSN : v);
+}
+inline void coverSub(int x, int y, int n) {
+  if (n <= 0) return;
+  const int i = y * W + x;
+  const int v = (int)gCov[i] - n;
+  gCov[i] = (uint16_t)(v < 0 ? 0 : v);
+}
+
+template <typename Fn>
+void rasterBounds(float x0, float y0, float x1, float y1, bool erase, Fn inside) {
+  int ix0 = (int)floorf(x0);
+  int iy0 = (int)floorf(y0);
+  int ix1 = (int)ceilf(x1);
+  int iy1 = (int)ceilf(y1);
+  if (ix0 < 0) ix0 = 0;
+  if (iy0 < 0) iy0 = 0;
+  if (ix1 > W - 1) ix1 = W - 1;
+  if (iy1 > H - 1) iy1 = H - 1;
+  for (int y = iy0; y <= iy1; ++y) {
+    for (int x = ix0; x <= ix1; ++x) {
+      int hits = 0;
+      for (int sy = 0; sy < SS; ++sy) {
+        const float py = (float)y + SS_OFF[sy];
+        for (int sx = 0; sx < SS; ++sx) {
+          const float px = (float)x + SS_OFF[sx];
+          if (inside(px, py)) ++hits;
+        }
+      }
+      if (erase) coverSub(x, y, hits);
+      else coverAdd(x, y, hits);
+    }
+  }
+}
+
+// ------------------------------ primitives --------------------------------
+void fillEllipse(float cx, float cy, float rx, float ry, bool erase) {
+  if (rx <= 0.0f || ry <= 0.0f) return;
+  const float rx2 = rx * rx, ry2 = ry * ry;
+  rasterBounds(cx - rx, cy - ry, cx + rx, cy + ry, erase,
+               [=](float px, float py) {
+                 const float dx = px - cx, dy = py - cy;
+                 return (dx * dx) / rx2 + (dy * dy) / ry2 <= 1.0f;
+               });
+}
+
+// Ellipse with a different radius above and below the centre: the shape an
+// eyelid opening actually has. upperR / lowerR are >= 0.
+void fillLens(float cx, float cy, float rx, float upperR, float lowerR, bool erase) {
+  if (rx <= 0.0f) return;
+  const float top = upperR > 0.01f ? upperR : 0.01f;
+  const float bot = lowerR > 0.01f ? lowerR : 0.01f;
+  const float rx2 = rx * rx;
+  rasterBounds(cx - rx, cy - top, cx + rx, cy + bot, erase,
+               [=](float px, float py) {
+                 const float dx = px - cx;
+                 const float dy = py - cy;
+                 const float ry = (dy < 0.0f) ? top : bot;
+                 return (dx * dx) / rx2 + (dy * dy) / (ry * ry) <= 1.0f;
+               });
+}
+
+void fillCircle(float cx, float cy, float r, bool erase) { fillEllipse(cx, cy, r, r, erase); }
+
+void fillRoundRect(float x, float y, float w, float h, float r, bool erase) {
+  if (w <= 0.0f || h <= 0.0f) return;
+  const float rr = clampf(r, 0.0f, 0.5f * (w < h ? w : h));
+  const float cx0 = x + rr, cx1 = x + w - rr;
+  const float cy0 = y + rr, cy1 = y + h - rr;
+  const float rr2 = rr * rr;
+  rasterBounds(x, y, x + w, y + h, erase, [=](float px, float py) {
+    if (px < x || px > x + w || py < y || py > y + h) return false;
+    const float qx = px < cx0 ? (cx0 - px) : (px > cx1 ? (px - cx1) : 0.0f);
+    const float qy = py < cy0 ? (cy0 - py) : (py > cy1 ? (py - cy1) : 0.0f);
+    return qx * qx + qy * qy <= rr2;
+  });
+}
+
+void fillPolygon(const float* pts, int count, bool erase) {
+  if (count < 3) return;
+  float minX = pts[0], maxX = pts[0], minY = pts[1], maxY = pts[1];
+  for (int i = 1; i < count; ++i) {
+    const float px = pts[2 * i], py = pts[2 * i + 1];
+    if (px < minX) minX = px;
+    if (px > maxX) maxX = px;
+    if (py < minY) minY = py;
+    if (py > maxY) maxY = py;
+  }
+  rasterBounds(minX, minY, maxX, maxY, erase, [=](float px, float py) {
+    bool in = false;
+    for (int i = 0, j = count - 1; i < count; j = i++) {
+      const float xi = pts[2 * i], yi = pts[2 * i + 1];
+      const float xj = pts[2 * j], yj = pts[2 * j + 1];
+      if (((yi > py) != (yj > py)) &&
+          (px < (xj - xi) * (py - yi) / (yj - yi) + xi)) {
+        in = !in;
+      }
+    }
+    return in;
+  });
+}
+
+// Capsule: everything within r of the segment. Fill-only use in practice.
+void strokeCapsule(float x0, float y0, float x1, float y1, float r, bool erase) {
+  if (r <= 0.0f) return;
+  const float dx = x1 - x0, dy = y1 - y0;
+  const float len2 = dx * dx + dy * dy;
+  rasterBounds((x0 < x1 ? x0 : x1) - r, (y0 < y1 ? y0 : y1) - r,
+               (x0 > x1 ? x0 : x1) + r, (y0 > y1 ? y0 : y1) + r, erase,
+               [=](float px, float py) {
+                 float t = 0.0f;
+                 if (len2 > 0.0001f) {
+                   t = ((px - x0) * dx + (py - y0) * dy) / len2;
+                   t = clampf(t, 0.0f, 1.0f);
+                 }
+                 const float qx = px - (x0 + dx * t);
+                 const float qy = py - (y0 + dy * t);
+                 return qx * qx + qy * qy <= r * r;
+               });
+}
+
+// Stroke along an elliptical arc. a0/a1 in radians, point = centre +
+// (rx*cos a, ry*sin a); with y pointing down, sin > 0 is below the centre.
+void strokeArc(float cx, float cy, float rx, float ry, float a0, float a1,
+               float thickness, bool erase) {
+  if (rx <= 0.0f || ry <= 0.0f || thickness <= 0.0f) return;
+  const float rmin = (rx < ry ? rx : ry);
+  const float norm = thickness / rmin;   // radial tolerance, normalized
+  const float lo = (a0 < a1 ? a0 : a1), hi = (a0 < a1 ? a1 : a0);
+  const float ex = (rx > ry ? rx : ry) + thickness;
+  rasterBounds(cx - ex, cy - ex, cx + ex, cy + ex, erase, [=](float px, float py) {
+    const float ux = (px - cx) / rx;
+    const float uy = (py - cy) / ry;
+    const float e = sqrtf(ux * ux + uy * uy);
+    if (e < 1.0f - norm || e > 1.0f + norm) return false;
+    float a = atan2f(uy, ux);
+    if (a < 0.0f) a += 6.28318530718f;
+    return a >= lo && a <= hi;
+  });
+}
+
+void fillHeart(float cx, float cy, float r, bool erase) {
+  fillCircle(cx - r * 0.52f, cy - r * 0.34f, r * 0.60f, erase);
+  fillCircle(cx + r * 0.52f, cy - r * 0.34f, r * 0.60f, erase);
+  const float pts[6] = {cx - r * 1.02f, cy - r * 0.18f,
+                        cx + r * 1.02f, cy - r * 0.18f,
+                        cx, cy + r * 1.05f};
+  fillPolygon(pts, 3, erase);
+}
+
+// ------------------------------- randomness -------------------------------
+uint32_t gRng = 0x9E3779B9u;
+
+inline uint32_t rndNext() {
+  uint32_t x = gRng;
+  x ^= x << 13;
+  x ^= x >> 17;
+  x ^= x << 5;
+  gRng = x;
+  return x;
+}
+inline float rndUnit() { return (float)(rndNext() >> 8) * (1.0f / 16777216.0f); }
+inline float rndRange(float a, float b) { return a + (b - a) * rndUnit(); }
+inline int rndInt(int a, int b) { return a + (int)(rndNext() % (uint32_t)(b - a + 1)); }
+inline bool rndChance(float p) { return rndUnit() < p; }
+
+}  // namespace
+
+namespace {
+
+// ------------------------------ presets -----------------------------------
+// One row per expression. Fields are deliberately coarse integers so the
+// table stays readable and a row can be retuned without touching the engine.
+//
+//   lidOpen    0..100  how far the lids are apart (100 = wide open)
+//   eyeWidth   16..32  full eye width in pixels
+//   gazeX/Y   -10..10  where the pupil rests, -10 = far left/up
+//   browRaise -10..10  brow height offset
+//   browAngle -10..10  + raises the inner end (sad/surprised), - drops it (angry)
+//   squint     0..10   lower lid rise
+//   upperLid   0..10   upper lid droop
+//   pupil     -10..10  pupil dilation
+//   mouthCurve-10..10  smile (+) / frown (-) depth
+//   mouthOpen  0..10   mouth opening
+//   mouthWidth 10..24  mouth width in pixels
+//   asym       0..10   left/right eye asymmetry
+//   flags              bit0 heart eyes, bit1 happy closed eyes, bit2/3 wink
+struct Preset {
+  const char* name;
+  int8_t lidOpen;
+  int8_t eyeWidth;
+  int8_t gazeX;
+  int8_t gazeY;
+  int8_t browRaise;
+  int8_t browAngle;
+  int8_t squint;
+  int8_t upperLid;
+  int8_t pupil;
+  int8_t mouthCurve;
+  int8_t mouthOpen;
+  int8_t mouthWidth;
+  int8_t asym;
+  uint8_t flags;
+  Mouth mouth;
+};
+
+enum PresetFlags : uint8_t {
+  FlagHeartEyes   = 0x01,
+  FlagClosedHappy = 0x02,
+  FlagWinkLeft    = 0x04,
+  FlagWinkRight   = 0x08
+};
+
+const Preset kPresets[] = {
+  {"neutral",      84,26,  0, 0,  0, 0, 0,0, 0,  0,0,16, 0, 0, Mouth::Neutral},
+  {"happy",        74,28,  0,-1,  4, 1, 2,0, 2,  6,1,19, 0, 0, Mouth::Smile},
+  {"very_happy",   62,30,  0,-1,  6, 2, 3,0, 3,  8,2,21, 1, 0, Mouth::Grin},
+  {"excited",     100,28,  0,-2,  7, 2, 0,0, 5,  7,3,19, 1, 0, Mouth::Open},
+  {"delighted",    84,28,  3,-1,  6, 2, 2,0, 3,  7,2,19, 3, 0, Mouth::Grin},
+  {"curious",      94,24,  5,-1,  5, 3, 1,0, 2,  4,0,16, 4, 0, Mouth::SmallSmile},
+  {"very_curious",100,26,  7,-3,  7, 4, 0,0, 4,  0,3,13, 5, 0, Mouth::OShape},
+  {"thinking",     62,23,  4,-4,  2,-2, 2,1, 0,  0,0,15, 2, 0, Mouth::Flat},
+  {"deep_thinking",46,21, -4,-4, -1,-3, 4,2,-2, -2,0,14, 1, 0, Mouth::Flat},
+  {"listening",    98,27,  0, 0,  4, 0, 0,0, 3,  1,0,16, 0, 0, Mouth::Neutral},
+  {"attentive",    96,26,  2,-1,  5, 1, 1,0, 2,  3,0,16, 1, 0, Mouth::SmallSmile},
+  {"speaking",     84,26,  0, 0,  1, 0, 0,0, 0,  3,3,15, 0, 0, Mouth::Open},
+  {"whispering",   58,22,  2, 1,  0,-1, 2,1,-1,  2,1,12, 1, 0, Mouth::OShape},
+  {"confused",     74,24, -5, 0,  6, 4, 1,0, 0, -3,0,16, 6, 0, Mouth::Wave},
+  {"very_confused",54,23,  5, 1, -3,-4, 4,2, 2,  0,2,13, 7, 0, Mouth::OShape},
+  {"surprised",   100,28,  0,-1,  8, 3, 0,0, 6,  2,3,14, 0, 0, Mouth::OShape},
+  {"shocked",     100,31,  0, 0,  9, 4, 0,0, 7,  0,4,16, 0, 0, Mouth::Open},
+  {"sad",          58,25,  0, 3, -6,-3, 3,2,-2, -6,0,16, 1, 0, Mouth::Frown},
+  {"very_sad",     40,24, -1, 4, -8,-4, 5,3,-3, -8,0,16, 2, 0, Mouth::Frown},
+  {"worried",      66,23,  0, 2,  4, 3, 3,1,-1, -4,0,14, 2, 0, Mouth::Frown},
+  {"concerned",    74,24, -2, 1,  3, 2, 2,1,-1, -3,0,15, 2, 0, Mouth::Wave},
+  {"sleepy",       24,26,  0, 3, -2,-1, 6,4,-2,  0,0,13, 0, 0, Mouth::Neutral},
+  {"very_sleepy",   8,25,  0, 4, -4,-2, 8,6,-2, -1,0,13, 0, 0, Mouth::Flat},
+  {"waking_up",    48,25,  0, 2,  3, 1, 3,2, 2,  0,2,13, 0, 0, Mouth::OShape},
+  {"focused",      56,29,  0, 0, -6,-5, 3,2, 2,  0,0,14, 0, 0, Mouth::Flat},
+  {"determined",   64,29,  0,-1, -6,-6, 2,1, 2,  2,0,16, 0, 0, Mouth::Flat},
+  {"playful",      80,26,  5,-1,  5, 2, 1,0, 3,  6,1,17, 4, 0, Mouth::Smile},
+  {"mischievous",  52,27,  6, 1, -2, 3, 4,2, 2,  5,1,16, 6, 0, Mouth::Smirk},
+  {"shy",          48,22, -5, 3,  2, 2, 3,1, 0,  4,0,13, 3, 0, Mouth::SmallSmile},
+  {"proud",        72,28,  0,-3,  6, 1, 1,0, 3,  7,2,19, 0, 0, Mouth::Grin},
+  {"love",         84,27,  0, 0,  4, 1, 1,0, 4,  7,1,19, 0, FlagHeartEyes, Mouth::Smile},
+  {"grateful",     76,25,  0, 2,  3, 1, 2,0, 1,  6,1,16, 0, 0, Mouth::Smile},
+  {"relieved",     66,25,  0, 1,  2, 1, 3,1, 1,  5,0,16, 0, 0, Mouth::SmallSmile},
+  {"bored",        38,27,  3, 2, -2,-1, 5,3,-1,  0,0,14, 0, 0, Mouth::Flat},
+  {"unimpressed",  46,28, -3, 1, -4,-5, 4,3, 0, -1,0,16, 0, 0, Mouth::Flat},
+  {"annoyed",      58,26,  0, 0, -5,-6, 3,2, 1, -3,0,14, 0, 0, Mouth::Frown},
+  {"angry",        62,28,  0, 1, -8,-8, 3,2, 2, -4,0,14, 0, 0, Mouth::Frown},
+  {"furious",      54,31,  0, 1, -9,-9, 3,3, 3,  0,4,15, 1, 0, Mouth::Open},
+  {"suspicious",   50,23,  6, 0, -3, 2, 4,2, 1,  0,0,13, 5, 0, Mouth::Flat},
+  {"skeptical",    52,25,  5, 0,  3, 3, 3,1, 1, -1,0,14, 7, 0, Mouth::Wave},
+  {"embarrassed",  44,23, -4, 3,  3, 2, 3,1, 0,  4,1,14, 5, 0, Mouth::SmallSmile},
+  {"nervous",      56,23, -5,-1,  4, 2, 3,1, 1, -2,1,14, 5, 0, Mouth::Wave},
+  {"scared",       98,25,  0, 2,  7, 4, 0,0, 6,  2,3,13, 2, 0, Mouth::OShape},
+  {"tired",        36,25,  1, 3, -3,-1, 6,4,-2, -2,0,14, 1, 0, Mouth::Frown},
+  {"calm",         86,26,  0, 0,  1, 0, 1,0, 0,  2,0,15, 0, 0, Mouth::SmallSmile},
+  {"serious",      66,23,  0, 0, -3,-4, 2,1, 0,  0,0,14, 0, 0, Mouth::Flat},
+  {"silly",        92,25, -5,-2,  5, 3, 1,0, 3,  5,2,14, 6, 0, Mouth::OShape},
+  {"laughing",     26,28,  0, 1,  6, 2, 0,0, 3,  8,4,22, 0, FlagClosedHappy, Mouth::Grin},
+  {"wink_left",    78,27,  0, 0,  4, 1, 1,0, 2,  6,1,16, 0, FlagWinkLeft, Mouth::Smile},
+  {"wink_right",   78,27,  0, 0,  4, 1, 1,0, 2,  6,1,16, 0, FlagWinkRight, Mouth::Smile}
+};
+
+constexpr uint8_t kPresetCount = (uint8_t)(sizeof(kPresets) / sizeof(kPresets[0]));
+static_assert(kPresetCount == kExpressionCount, "preset table size must match kExpressionCount");
+
+const char* const kMouthNames[] = {"neutral", "flat", "smile", "small_smile", "frown",
+                                   "open", "grin", "o_shape", "wave", "smirk"};
+
+// ------------------------------ live state --------------------------------
+struct Params {
+  float lidOpen;      // 0..1
+  float eyeWidth;     // px
+  float gazeX;        // -1..1
+  float gazeY;
+  float browRaise;    // px
+  float browAngle;    // -1..1
+  float squint;       // 0..1
+  float upperLid;     // 0..1
+  float pupil;        // scale
+  float mouthCurve;   // -1..1
+  float mouthOpen;    // 0..1
+  float mouthWidth;   // px
+  float asym;         // 0..1
+};
+
+Params gBase;     // preset, intensity applied
+Params gTarget;   // base + life layer (recomputed each update)
+Params gCur;      // sprung current values
+Params gVel;      // spring velocities
+
+float gSquash = 1.0f;
+float gSquashVel = 0.0f;
+float gBob = 0.0f;
+float gWanderX = 0.0f, gWanderVelX = 0.0f;
+float gWanderY = 0.0f, gWanderVelY = 0.0f;
+float gWanderTargetX = 0.0f, gWanderTargetY = 0.0f;
+float gMicroX = 0.0f, gMicroY = 0.0f;
+float gSquintBlip = 0.0f, gSquintBlipTarget = 0.0f;
+float gBrowBlip = 0.0f, gBrowBlipTarget = 0.0f;
+float gBreathPhase = 0.0f;
+float gBlinkAmount = 0.0f;
+
+uint8_t gExpression = 0;
+uint8_t gIntensity = 100;
+Mood gMood = Mood::Idle;
+uint8_t gSpeechLevel = 0;
+uint32_t gSpeechUntil = 0;
+float gManualGazeX = 0.0f, gManualGazeY = 0.0f;
+uint32_t gManualGazeUntil = 0;
+uint32_t gLastUpdate = 0;
+bool gInitialised = false;
+
+bool gBlinkActive = false;
+uint32_t gBlinkStart = 0;
+uint32_t gBlinkDuration = 220;
+uint32_t gBlinkNext = 0;
+bool gBlinkSecond = false;
+
+bool gWinkLeft = false, gWinkRight = false;
+uint32_t gWinkUntil = 0;
+uint32_t gExpressionExpiresAt = 0;
+
+uint32_t gNextWanderAt = 0;
+uint32_t gNextMicroAt = 0;
+uint32_t gNextSquintAt = 0;
+uint32_t gNextBrowAt = 0;
+
+Mouth gMouthStyle = Mouth::Neutral;
+uint32_t gStyleChangedAt = 0;
+
+// ------------------------------ helpers -----------------------------------
+const char* moodExpressionName(Mood mood) {
+  switch (mood) {
+    case Mood::Boot:      return "curious";
+    case Mood::Listening: return "listening";
+    case Mood::Thinking:  return "thinking";
+    case Mood::Speaking:  return "speaking";
+    case Mood::Focus:     return "focused";
+    case Mood::Music:     return "happy";
+    case Mood::Offline:   return "concerned";
+    case Mood::Error:     return "worried";
+    case Mood::Idle:
+    default:              return "calm";
+  }
+}
+
+uint32_t blinkBaseInterval(Mood mood) {
+  switch (mood) {
+    case Mood::Listening: return 2900;
+    case Mood::Thinking:  return 4300;
+    case Mood::Speaking:  return 3200;
+    case Mood::Focus:     return 5200;
+    case Mood::Music:     return 3100;
+    case Mood::Offline:   return 4200;
+    case Mood::Error:     return 3000;
+    case Mood::Boot:      return 2600;
+    case Mood::Idle:
+    default:              return 3500;
+  }
+}
+
+void scheduleNextBlink(uint32_t now) {
+  uint32_t base = blinkBaseInterval(gMood);
+  const float sleepy = (gTarget.lidOpen < 0.42f) ? 1.8f : 1.0f;
+  uint32_t interval = (uint32_t)((float)base * rndRange(0.55f, 1.65f) * sleepy);
+  if (interval < 900u) interval = 900u;
+  gBlinkNext = now + interval;
+}
+
+float blinkCurve(float p) {
+  if (p < 0.36f) return smooth01(p / 0.36f);
+  if (p < 0.56f) return 1.0f;
+  return 1.0f - smooth01((p - 0.56f) / 0.44f);
+}
+
+void startBlink(uint32_t now, uint32_t duration) {
+  gBlinkActive = true;
+  gBlinkStart = now;
+  gBlinkDuration = duration;
+  gSquashVel -= 0.45f;   // the tiniest head-dip on each blink
+}
+
+void applyPreset() {
+  const Preset& p = kPresets[gExpression];
+  const Preset& n = kPresets[0];
+  const float a = clampf((float)gIntensity / 100.0f, 0.0f, 1.0f);
+  const float ai = smooth01(a);
+
+  auto mix = [&](int pv, int nv) -> float {
+    return ((float)nv + ((float)pv - (float)nv) * ai);
+  };
+
+  gBase.lidOpen    = clampf(mix(p.lidOpen, n.lidOpen) / 100.0f, 0.0f, 1.0f);
+  gBase.eyeWidth   = clampf(mix(p.eyeWidth, n.eyeWidth), 14.0f, 32.0f);
+  gBase.gazeX      = clampf(mix(p.gazeX, n.gazeX) / 10.0f, -1.0f, 1.0f);
+  gBase.gazeY      = clampf(mix(p.gazeY, n.gazeY) / 10.0f, -1.0f, 1.0f);
+  gBase.browRaise  = clampf(mix(p.browRaise, n.browRaise) / 10.0f * 3.0f, -3.6f, 3.6f);
+  gBase.browAngle  = clampf(mix(p.browAngle, n.browAngle) / 10.0f, -1.0f, 1.0f);
+  gBase.squint     = clampf(mix(p.squint, n.squint) / 10.0f, 0.0f, 1.0f);
+  gBase.upperLid   = clampf(mix(p.upperLid, n.upperLid) / 10.0f, 0.0f, 1.0f);
+  gBase.pupil      = clampf(1.0f + mix(p.pupil, n.pupil) / 10.0f * 0.45f, 0.6f, 1.5f);
+  gBase.mouthCurve = clampf(mix(p.mouthCurve, n.mouthCurve) / 10.0f, -1.0f, 1.0f);
+  gBase.mouthOpen  = clampf(mix(p.mouthOpen, n.mouthOpen) / 10.0f, 0.0f, 1.0f);
+  gBase.mouthWidth = clampf(mix(p.mouthWidth, n.mouthWidth), 9.0f, 26.0f);
+  gBase.asym       = clampf(mix(p.asym, n.asym) / 10.0f, 0.0f, 1.0f);
+
+  if (ai > 0.15f) {
+    if (p.flags & FlagWinkLeft) gWinkLeft = true;
+    if (p.flags & FlagWinkRight) gWinkRight = true;
+  }
+}
+
+inline void springTo(float& v, float& vel, float target, float stiffness, float damping, float dt) {
+  const float acc = (target - v) * stiffness - vel * damping;
+  vel += acc * dt;
+  v += vel * dt;
+}
+
+void springParams(const Params& target, float dt, float stiffness, float damping) {
+  springTo(gCur.lidOpen, gVel.lidOpen, target.lidOpen, stiffness, damping, dt);
+  springTo(gCur.eyeWidth, gVel.eyeWidth, target.eyeWidth, stiffness, damping, dt);
+  springTo(gCur.gazeX, gVel.gazeX, target.gazeX, stiffness * 1.35f, damping * 1.15f, dt);
+  springTo(gCur.gazeY, gVel.gazeY, target.gazeY, stiffness * 1.35f, damping * 1.15f, dt);
+  springTo(gCur.browRaise, gVel.browRaise, target.browRaise, stiffness, damping, dt);
+  springTo(gCur.browAngle, gVel.browAngle, target.browAngle, stiffness, damping, dt);
+  springTo(gCur.squint, gVel.squint, target.squint, stiffness, damping, dt);
+  springTo(gCur.upperLid, gVel.upperLid, target.upperLid, stiffness, damping, dt);
+  springTo(gCur.pupil, gVel.pupil, target.pupil, stiffness, damping, dt);
+  springTo(gCur.mouthCurve, gVel.mouthCurve, target.mouthCurve, stiffness, damping, dt);
+  springTo(gCur.mouthOpen, gVel.mouthOpen, target.mouthOpen, stiffness, damping, dt);
+  springTo(gCur.mouthWidth, gVel.mouthWidth, target.mouthWidth, stiffness, damping, dt);
+  springTo(gCur.asym, gVel.asym, target.asym, stiffness, damping, dt);
+}
+
+}  // namespace
+
+namespace {
+float gSquintBlipVel = 0.0f;
+float gBrowBlipVel = 0.0f;
+uint32_t gSquintBlipUntil = 0;
+uint32_t gBrowBlipUntil = 0;
+}  // namespace
+
+// ------------------------------ public API --------------------------------
+uint8_t expressionCount() { return kPresetCount; }
+
+const char* expressionName(uint8_t index) {
+  if (index >= kPresetCount) return "unknown";
+  return kPresets[index].name;
+}
+
+const char* mouthName(Mouth mouth) {
+  const uint8_t i = (uint8_t)mouth;
+  if (i >= (uint8_t)Mouth::Count) return "neutral";
+  return kMouthNames[i];
+}
+
+const char* moodName(Mood mood) {
+  switch (mood) {
+    case Mood::Boot: return "BOOT";
+    case Mood::Idle: return "IDLE";
+    case Mood::Listening: return "LISTENING";
+    case Mood::Thinking: return "THINKING";
+    case Mood::Speaking: return "SPEAKING";
+    case Mood::Focus: return "FOCUS";
+    case Mood::Music: return "MUSIC";
+    case Mood::Offline: return "OFFLINE";
+    case Mood::Error: return "ERROR";
+  }
+  return "IDLE";
+}
+
+int findExpression(const char* name) {
+  if (!name || !*name) return -1;
+  for (uint8_t i = 0; i < kPresetCount; ++i) {
+    if (strcmp(name, kPresets[i].name) == 0) return (int)i;
+  }
+  return -1;
+}
+
+uint8_t currentExpression() { return gExpression; }
+uint8_t intensity() { return gIntensity; }
+
+void reset(uint32_t nowMs, uint32_t seed) {
+  gRng = seed ? seed : 0x9E3779B9u;
+  gExpression = 0;
+  gIntensity = 100;
+  gMood = Mood::Idle;
+  gSpeechLevel = 0;
+  gSpeechUntil = 0;
+  gManualGazeUntil = 0;
+  gManualGazeX = gManualGazeY = 0.0f;
+  gWinkLeft = gWinkRight = false;
+  gWinkUntil = 0;
+  gExpressionExpiresAt = 0;
+  gBlinkActive = false;
+  gBlinkAmount = 0.0f;
+  gBlinkSecond = false;
+  gSquash = 1.0f;
+  gSquashVel = 0.0f;
+  gBob = 0.0f;
+  gWanderX = gWanderVelX = gWanderTargetX = 0.0f;
+  gWanderY = gWanderVelY = gWanderTargetY = 0.0f;
+  gMicroX = gMicroY = 0.0f;
+  gSquintBlip = gSquintBlipVel = gSquintBlipTarget = 0.0f;
+  gBrowBlip = gBrowBlipVel = gBrowBlipTarget = 0.0f;
+  gSquintBlipUntil = 0;
+  gBrowBlipUntil = 0;
+  gBreathPhase = 0.0f;
+  gStyleChangedAt = nowMs;
+  gMouthStyle = Mouth::Neutral;
+
+  applyPreset();
+  gCur = gBase;
+  gTarget = gBase;
+  gVel = Params();
+  gVel = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+
+  gLastUpdate = nowMs;
+  gNextWanderAt = nowMs + 900u;
+  gNextMicroAt = nowMs + 500u;
+  gNextSquintAt = nowMs + (uint32_t)rndRange(6000.0f, 12000.0f);
+  gNextBrowAt = nowMs + (uint32_t)rndRange(9000.0f, 18000.0f);
+  gBlinkNext = nowMs + (uint32_t)rndRange(700.0f, 1800.0f);
+  gInitialised = true;
+}
+
+bool setExpression(uint8_t index) {
+  if (index >= kPresetCount) return false;
+  const bool changed = (index != gExpression);
+  gExpression = index;
+  gExpressionExpiresAt = 0;
+  gWinkLeft = gWinkRight = false;
+  applyPreset();
+
+  const uint8_t flags = kPresets[index].flags;
+  if (flags & FlagWinkLeft) gWinkLeft = true;
+  if (flags & FlagWinkRight) gWinkRight = true;
+  if (gWinkLeft || gWinkRight) {
+    gWinkUntil = gLastUpdate + 900u;
+    gExpressionExpiresAt = gWinkUntil;
+  }
+  if (changed) {
+    gSquashVel -= 0.9f;                       // small pop on every new expression
+    gNextWanderAt = gLastUpdate + (uint32_t)rndRange(900.0f, 2200.0f);
+  }
+  return true;
+}
+
+bool setExpressionByName(const char* name) {
+  const int index = findExpression(name);
+  if (index < 0) return false;
+  return setExpression((uint8_t)index);
+}
+
+void setIntensity(uint8_t value) {
+  gIntensity = (uint8_t)clampf((float)value, 0.0f, 100.0f);
+  applyPreset();
+}
+
+void setMood(Mood mood) {
+  gMood = mood;
+  scheduleNextBlink(gLastUpdate);
+}
+
+void setSpeechLevel(uint8_t level) {
+  gSpeechLevel = (uint8_t)clampf((float)level, 0.0f, 100.0f);
+  gSpeechUntil = gLastUpdate + 150u;
+}
+
+void setGaze(int8_t x, int8_t y) {
+  gManualGazeX = clampf((float)x / 8.0f, -1.0f, 1.0f);
+  gManualGazeY = clampf((float)y / 6.0f, -1.0f, 1.0f);
+  gManualGazeUntil = gLastUpdate + 2400u;
+}
+
+void blinkNow(bool doubleBlink) {
+  startBlink(gLastUpdate, 200);
+  gBlinkSecond = doubleBlink;
+  gBlinkNext = gLastUpdate + 4000u;
+}
+
+void wink(bool leftSide) {
+  if (leftSide) gWinkLeft = true; else gWinkRight = true;
+  gWinkUntil = gLastUpdate + 900u;
+}
+
+// ------------------------------- update -----------------------------------
+// Defined with the manual-override layer further down.
+void applyOverrides(Params& t, uint32_t nowMs);
+
+void update(uint32_t nowMs) {
+  if (!gInitialised) reset(nowMs, 0x9E3779B9u);
+
+  float dt = (float)(nowMs - gLastUpdate) * 0.001f;
+  if (dt > 0.09f) dt = 0.09f;
+  if (dt < 0.001f) dt = 0.001f;
+  gLastUpdate = nowMs;
+
+  if (gSpeechLevel != 0 && (int32_t)(nowMs - gSpeechUntil) >= 0) gSpeechLevel = 0;
+
+  if (gExpressionExpiresAt != 0 && (int32_t)(nowMs - gExpressionExpiresAt) >= 0) {
+    gExpressionExpiresAt = 0;
+    gWinkLeft = gWinkRight = false;
+    setExpressionByName(moodExpressionName(gMood));
+  }
+  if ((gWinkLeft || gWinkRight) && (int32_t)(nowMs - gWinkUntil) >= 0) {
+    gWinkLeft = gWinkRight = false;
+  }
+
+  // ---- blink scheduler: irregular by design, never a metronome ------------
+  if (!gBlinkActive && (int32_t)(nowMs - gBlinkNext) >= 0) {
+    uint32_t duration = 220u;
+    if (gTarget.lidOpen < 0.42f && rndChance(0.35f)) duration = 420u;   // sleepy slow blink
+    else if (rndChance(0.06f)) duration = 360u;
+    startBlink(nowMs, duration);
+    gBlinkSecond = rndChance(0.08f);
+  }
+  if (gBlinkActive) {
+    const uint32_t elapsed = nowMs - gBlinkStart;
+    if (elapsed >= gBlinkDuration) {
+      gBlinkActive = false;
+      gBlinkAmount = 0.0f;
+      if (gBlinkSecond) {
+        gBlinkSecond = false;
+        gBlinkNext = nowMs + (uint32_t)rndRange(130.0f, 240.0f);
+      } else {
+        scheduleNextBlink(nowMs);
+      }
+    } else {
+      gBlinkAmount = blinkCurve((float)elapsed / (float)gBlinkDuration);
+    }
+  }
+
+  // ---- gaze: idle wander plus micro-saccades ------------------------------
+  if ((int32_t)(nowMs - gNextWanderAt) >= 0) {
+    const bool lively = (gMood == Mood::Idle || gMood == Mood::Music || gMood == Mood::Listening);
+    if (lively) {
+      if (rndChance(0.16f)) {
+        gWanderTargetX = rndRange(-0.62f, 0.62f);
+        gWanderTargetY = rndRange(-0.32f, 0.36f);
+      } else {
+        gWanderTargetX = rndRange(-0.26f, 0.26f);
+        gWanderTargetY = rndRange(-0.18f, 0.20f);
+      }
+    } else {
+      gWanderTargetX = 0.0f;
+      gWanderTargetY = 0.0f;
+    }
+    gNextWanderAt = nowMs + (uint32_t)rndRange(1600.0f, 3900.0f);
+  }
+  if ((int32_t)(nowMs - gNextMicroAt) >= 0) {
+    gMicroX = rndRange(-0.045f, 0.045f);
+    gMicroY = rndRange(-0.03f, 0.03f);
+    gNextMicroAt = nowMs + (uint32_t)rndRange(650.0f, 1750.0f);
+  }
+
+  // ---- idle micro-expressions --------------------------------------------
+  if ((int32_t)(nowMs - gNextSquintAt) >= 0) {
+    gSquintBlipTarget = rndRange(0.12f, 0.3f);
+    gSquintBlipUntil = nowMs + 240u;
+    gNextSquintAt = nowMs + (uint32_t)rndRange(7000.0f, 16000.0f);
+  }
+  if (gSquintBlipUntil != 0 && (int32_t)(nowMs - gSquintBlipUntil) >= 0) {
+    gSquintBlipTarget = 0.0f;
+    gSquintBlipUntil = 0;
+  }
+  if ((int32_t)(nowMs - gNextBrowAt) >= 0) {
+    gBrowBlipTarget = rndRange(0.5f, 1.6f);
+    gBrowBlipUntil = nowMs + 300u;
+    gNextBrowAt = nowMs + (uint32_t)rndRange(9000.0f, 20000.0f);
+  }
+  if (gBrowBlipUntil != 0 && (int32_t)(nowMs - gBrowBlipUntil) >= 0) {
+    gBrowBlipTarget = 0.0f;
+    gBrowBlipUntil = 0;
+  }
+
+  gBreathPhase += dt;
+  const float breath = sinf(gBreathPhase * 6.28318530718f / 4.6f);
+  gBob = 0.55f * breath;
+
+  // ---- assemble this frame's target --------------------------------------
+  Params t = gBase;
+  const bool manual = (gManualGazeUntil != 0) && ((int32_t)(gManualGazeUntil - nowMs) > 0);
+  if (manual) {
+    t.gazeX = gManualGazeX;
+    t.gazeY = gManualGazeY;
+    gWanderTargetX = 0.0f;
+    gWanderTargetY = 0.0f;
+  } else {
+    t.gazeX = clampf(gBase.gazeX + gWanderX + gMicroX, -1.0f, 1.0f);
+    t.gazeY = clampf(gBase.gazeY + gWanderY + gMicroY, -1.0f, 1.0f);
+  }
+  t.squint = clampf(gBase.squint + gSquintBlip, 0.0f, 1.0f);
+  t.browRaise = clampf(gBase.browRaise + gBrowBlip, -4.5f, 4.5f);
+  if (gMood == Mood::Speaking && gSpeechLevel > 0) {
+    const float s = (float)gSpeechLevel / 100.0f;
+    t.mouthOpen = clampf(gBase.mouthOpen + s * 0.95f, 0.0f, 1.0f);
+    t.mouthCurve = clampf(gBase.mouthCurve + s * 0.15f, -1.0f, 1.0f);
+    t.eyeWidth = clampf(gBase.eyeWidth + s * 1.5f, 14.0f, 32.0f);
+  }
+  applyOverrides(t, nowMs);
+  gTarget = t;
+
+  // ---- integrate ----------------------------------------------------------
+  int steps = (int)ceilf(dt / 0.016f);
+  if (steps < 1) steps = 1;
+  if (steps > 6) steps = 6;
+  const float h = dt / (float)steps;
+  for (int i = 0; i < steps; ++i) {
+    springParams(t, h, 330.0f, 34.0f);
+    springTo(gWanderX, gWanderVelX, gWanderTargetX, 900.0f, 52.0f, h);
+    springTo(gWanderY, gWanderVelY, gWanderTargetY, 900.0f, 52.0f, h);
+    springTo(gSquintBlip, gSquintBlipVel, gSquintBlipTarget, 300.0f, 32.0f, h);
+    springTo(gBrowBlip, gBrowBlipVel, gBrowBlipTarget, 260.0f, 30.0f, h);
+    springTo(gSquash, gSquashVel, 1.0f, 250.0f, 24.0f, h);
+  }
+
+  gCur.lidOpen    = clampf(gCur.lidOpen, 0.0f, 1.0f);
+  gCur.gazeX      = clampf(gCur.gazeX, -1.05f, 1.05f);
+  gCur.gazeY      = clampf(gCur.gazeY, -1.05f, 1.05f);
+  gCur.squint     = clampf(gCur.squint, 0.0f, 1.0f);
+  gCur.upperLid   = clampf(gCur.upperLid, 0.0f, 1.0f);
+  gCur.browAngle  = clampf(gCur.browAngle, -1.1f, 1.1f);
+  gCur.pupil      = clampf(gCur.pupil, 0.55f, 1.55f);
+  gCur.mouthCurve = clampf(gCur.mouthCurve, -1.0f, 1.0f);
+  gCur.mouthOpen  = clampf(gCur.mouthOpen, 0.0f, 1.0f);
+  gCur.mouthWidth = clampf(gCur.mouthWidth, 8.0f, 27.0f);
+  gCur.eyeWidth   = clampf(gCur.eyeWidth, 13.0f, 33.0f);
+  gCur.asym       = clampf(gCur.asym, 0.0f, 1.0f);
+  gCur.lidOpen    = clampf(gCur.lidOpen * (1.0f - gBlinkAmount), 0.0f, 1.0f);
+
+  // ---- mouth style --------------------------------------------------------
+  Mouth style = kPresets[gExpression].mouth;
+  if (gMood == Mood::Speaking && gSpeechLevel > 55) style = Mouth::Open;
+  if (style != gMouthStyle && (uint32_t)(nowMs - gStyleChangedAt) >= 110u) {
+    gMouthStyle = style;
+    gStyleChangedAt = nowMs;
+  }
+}
+
+// ------------------------------- rendering --------------------------------
+namespace {
+
+constexpr float kPivotX = 64.0f;
+constexpr float kPivotY = 34.0f;
+constexpr float kEyeCy = 26.0f;
+constexpr float kEyeDx = 21.0f;
+constexpr float kMouthCy = 52.0f;
+constexpr float kEyeFullH = 24.0f;      // half height is 12 px at lidOpen = 1
+
+const uint8_t kBayer[16] = {0, 8, 2, 10,
+                            12, 4, 14, 6,
+                            3, 11, 1, 9,
+                            15, 7, 13, 5};
+
+// Squash/stretch + breathing applied about the face pivot.
+struct Xf {
+  float sx;
+  float sy;
+  float bob;
+  float x(float v) const { return kPivotX + (v - kPivotX) * sx; }
+  float y(float v) const { return kPivotY + (v - kPivotY) * sy + bob; }
+  float w(float v) const { return v * sx; }
+  float h(float v) const { return v * sy; }
+};
+
+void drawOneEye(const Xf& xf, bool leftSide, float openness, float halfW, float pupilScale,
+                float gx, float gy, float squint, float upperLid, float lidSlant,
+                bool closedHappy, bool heart) {
+  const float cxw = kPivotX + (leftSide ? -kEyeDx : kEyeDx);
+  const float cx = xf.x(cxw);
+  const float cy = xf.y(kEyeCy);
+  const float rx = xf.w(halfW);
+  const float full = xf.h(kEyeFullH * 0.5f);
+  const float upper = full * openness * (1.0f - 0.55f * upperLid);
+  const float lower = full * openness * (1.0f - 0.55f * squint);
+
+  if (closedHappy) {
+    // ^ ^ : the laughing / delighted eye. Drawn above the eye centre.
+    // A chevron reads as a happy ^ far better than a shallow arc at 128x64.
+    strokeCapsule(cx - rx * 0.95f, cy + xf.h(2.6f), cx, cy - xf.h(3.4f), 1.8f, false);
+    strokeCapsule(cx, cy - xf.h(3.4f), cx + rx * 0.95f, cy + xf.h(2.6f), 1.8f, false);
+    return;
+  }
+  if (openness <= 0.09f) {
+    // Relaxed closed lid: a soft downward arc, not a straight line.
+    strokeArc(cx, cy - xf.h(1.0f), rx * 0.92f, xf.h(2.6f), 0.30f, 2.84f, 1.85f, false);
+    return;
+  }
+  if (heart) {
+    fillHeart(cx, cy, rx * 0.80f, false);
+    return;
+  }
+
+  fillLens(cx, cy, rx, upper, lower, false);
+
+  // Slanted upper lid: the corner closer to the nose drops for angry /
+  // determined looks and rises for sad ones. This is what turns the same
+  // oval into a glare instead of a stare.
+  if (fabsf(lidSlant) > 1.3f && upper > xf.h(3.2f)) {
+    const float innerX = cx + (leftSide ? rx : -rx);
+    const float outerX = cx + (leftSide ? -rx : rx);
+    const float baseY = cy - upper * 0.58f;
+    const float limit = upper * 0.55f;
+    const float slant = clampf(lidSlant, -limit, limit);
+    const float innerY = baseY + slant;
+    const float outerY = baseY - slant * 0.35f;
+    // Erase everything above a gently bowed line: a real lid edge, not a
+    // straight cut. Seven points: five along the lid, two closing above.
+    float pts[14];
+    for (int i = 0; i < 5; ++i) {
+      const float t = (float)i / 4.0f;
+      pts[2 * i] = lerpf(outerX - 2.0f, innerX + 2.0f, t);
+      pts[2 * i + 1] = lerpf(outerY, innerY, t) - sinf(t * 3.14159265f) * upper * 0.16f;
+    }
+    pts[10] = innerX + 2.0f; pts[11] = innerY - 26.0f;
+    pts[12] = outerX - 2.0f; pts[13] = outerY - 26.0f;
+    fillPolygon(pts, 7, true);
+  }
+
+  // Pupil, clamped inside the visible opening so it never touches the lid.
+  const float maxPupil = (upper < lower ? upper : lower);
+  float pr = xf.h(4.0f) * pupilScale;
+  if (pr > maxPupil * 0.80f) pr = maxPupil * 0.80f;
+  if (pr > 1.15f) {
+    const float roomX = rx - pr - xf.w(1.6f);
+    const float roomY = maxPupil - pr - xf.h(1.0f);
+    const float px = cx + clampf(gx, -1.0f, 1.0f) * (roomX > 0.0f ? roomX : 0.0f);
+    const float py = cy + clampf(gy, -1.0f, 1.0f) * (roomY > 0.0f ? roomY : 0.0f);
+    fillCircle(px, py, pr, true);
+    fillCircle(px - pr * 0.30f, py - pr * 0.34f, (pr * 0.26f > 0.62f ? pr * 0.26f : 0.62f), false);
+  }
+}
+
+void drawBrow(const Xf& xf, bool leftSide, float halfW, float eyeUpper, float browRaise,
+              float browAngle) {
+  const float cxw = kPivotX + (leftSide ? -kEyeDx : kEyeDx);
+  const float cx = xf.x(cxw);
+  const float eyeTop = xf.y(kEyeCy) - eyeUpper;
+  float baseY = eyeTop - xf.h(5.2f) - xf.h(browRaise);
+  const float minY = eyeTop - xf.h(2.6f);
+  if (baseY > minY) baseY = minY;
+  const float halfBrow = xf.w(halfW * 0.80f);
+  const float tilt = browAngle * xf.h(3.4f);
+  const float innerX = cx + (leftSide ? halfBrow : -halfBrow);
+  const float outerX = cx + (leftSide ? -halfBrow : halfBrow);
+  const float innerY = baseY - tilt;
+  const float outerY = baseY + tilt * 0.42f;
+  // Two capsules of different weight give the brow a taper instead of a
+  // uniform 3 px line that dithers into a dashed look.
+  const float midX = (outerX + innerX) * 0.5f;
+  const float midY = (outerY + innerY) * 0.5f - xf.h(0.4f);
+  strokeCapsule(outerX, outerY, midX, midY, xf.h(1.6f), false);
+  strokeCapsule(midX, midY, innerX, innerY, xf.h(1.3f), false);
+}
+
+void drawMouth(const Xf& xf, Mouth style, float curve, float open, float widthPx) {
+  const float cx = xf.x(kPivotX);
+  const float cy = xf.y(kMouthCy);
+  const float halfW = xf.w(widthPx * 0.62f);   // 1.24x the preset number
+  const float c = fabsf(curve);
+  switch (style) {
+    case Mouth::Neutral:
+      strokeCapsule(cx - halfW * 0.62f, cy, cx + halfW * 0.62f, cy, xf.h(1.35f), false);
+      break;
+    case Mouth::Flat:
+      strokeCapsule(cx - halfW * 0.82f, cy, cx + halfW * 0.82f, cy, xf.h(1.20f), false);
+      break;
+    case Mouth::Smile: {
+      const float ry = xf.h(1.6f + 4.6f * c);
+      strokeArc(cx, cy - xf.h(1.0f), halfW, ry, 0.30f, 2.84f, xf.h(1.55f), false);
+      break;
+    }
+    case Mouth::SmallSmile: {
+      const float ry = xf.h(1.0f + 2.2f * c);
+      strokeArc(cx, cy - xf.h(0.4f), halfW * 0.70f, ry, 0.45f, 2.69f, xf.h(1.40f), false);
+      break;
+    }
+    case Mouth::Frown: {
+      const float ry = xf.h(1.4f + 3.8f * c);
+      strokeArc(cx, cy + ry, halfW * 0.86f, ry, 3.50f, 5.93f, xf.h(1.50f), false);
+      break;
+    }
+    case Mouth::Open: {
+      const float ry = xf.h(1.8f + 5.4f * open);
+      fillEllipse(cx, cy, halfW * 0.60f, ry, false);
+      break;
+    }
+    case Mouth::Grin: {
+      const float h = xf.h(3.4f + 3.6f * open);
+      fillRoundRect(cx - halfW, cy - h * 0.5f, halfW * 2.0f, h, xf.h(2.2f), false);
+      strokeCapsule(cx - halfW * 0.66f, cy - h * 0.16f, cx + halfW * 0.66f, cy - h * 0.16f,
+                    xf.h(0.85f), true);
+      break;
+    }
+    case Mouth::OShape: {
+      const float ry = xf.h(2.7f + 3.2f * open);
+      const float rx = halfW * 0.34f;
+      fillEllipse(cx, cy, rx, ry, false);
+      fillEllipse(cx, cy, rx - xf.w(1.5f), ry - xf.h(1.5f), true);
+      break;
+    }
+    case Mouth::Wave: {
+      const float rx = halfW * 0.46f;
+      strokeArc(cx - rx * 0.95f, cy + xf.h(1.3f), rx, xf.h(1.7f), 3.45f, 5.98f, xf.h(1.30f), false);
+      strokeArc(cx + rx * 0.95f, cy - xf.h(1.3f), rx, xf.h(1.7f), 0.35f, 2.79f, xf.h(1.30f), false);
+      break;
+    }
+    case Mouth::Smirk: {
+      strokeArc(cx + halfW * 0.12f, cy - xf.h(1.0f), halfW * 0.78f,
+                xf.h(1.4f + 3.4f * c), 0.22f, 2.05f, xf.h(1.55f), false);
+      break;
+    }
+    case Mouth::Count:
+    default:
+      break;
+  }
+}
+
+void composeFrame(uint8_t* out) {
+  memset(out, 0, kFrameBytes);
+  for (int y = 0; y < H; ++y) {
+    const int page = (y >> 3) * W;
+    const uint8_t bit = (uint8_t)(1u << (y & 7));
+    const int row = y * W;
+    const uint8_t* bayer = kBayer + (y & 3) * 4;
+    for (int x = 0; x < W; ++x) {
+      const uint16_t c = gCov[row + x];
+      bool on;
+      if (c >= 15) on = true;
+      else if (c <= 1) on = false;
+      else on = (int)c > (int)bayer[x & 3];
+      if (on) out[page + x] |= bit;
+    }
+  }
+}
+
+}  // namespace
+
+void render(uint32_t nowMs, uint8_t* out) {
+  if (!out) return;
+  if (!gInitialised) update(nowMs);
+  canvasClear();
+
+  const float breath = gBob / 0.55f;
+  const float squash = clampf(gSquash, 0.86f, 1.14f) * (1.0f + 0.010f * breath);
+  Xf xf;
+  xf.sy = squash;
+  xf.sx = 1.0f / sqrtf(squash);
+  xf.bob = gBob;
+
+  const Preset& p = kPresets[gExpression];
+  const bool strong = (gIntensity > 15);
+  const bool heart = strong && (p.flags & FlagHeartEyes);
+  const bool closedHappy = strong && (p.flags & FlagClosedHappy);
+
+  float openL = gCur.lidOpen;
+  float openR = gCur.lidOpen;
+  if (gCur.asym > 0.01f) {
+    openL *= (1.0f - 0.22f * gCur.asym);
+    openR *= (1.0f + 0.10f * gCur.asym);
+  }
+  if (gWinkLeft) openL = 0.0f;
+  if (gWinkRight) openR = 0.0f;
+
+  const float halfW = gCur.eyeWidth * 0.5f;
+  const float fullHalf = kEyeFullH * 0.5f;
+  const float upperL = fullHalf * openL * (1.0f - 0.55f * gCur.upperLid);
+  const float upperR = fullHalf * openR * (1.0f - 0.55f * gCur.upperLid);
+
+  const float slant = -gCur.browAngle * xf.h(3.2f);
+  drawOneEye(xf, true, openL, halfW, gCur.pupil, gCur.gazeX, gCur.gazeY, gCur.squint,
+             gCur.upperLid, slant, closedHappy, heart);
+  drawOneEye(xf, false, openR, halfW, gCur.pupil, gCur.gazeX, gCur.gazeY, gCur.squint,
+             gCur.upperLid, slant, closedHappy, heart);
+  drawBrow(xf, true, halfW, xf.h(upperL), gCur.browRaise, gCur.browAngle);
+  drawBrow(xf, false, halfW, xf.h(upperR), gCur.browRaise, gCur.browAngle);
+  drawMouth(xf, gMouthStyle, gCur.mouthCurve, gCur.mouthOpen, gCur.mouthWidth);
+
+  composeFrame(out);
+}
+
+Snapshot snapshot() {
+  Snapshot s;
+  s.name = expressionName(gExpression);
+  s.lidOpen = gCur.lidOpen;
+  s.lidLeft = gCur.lidOpen;
+  s.lidRight = gCur.lidOpen;
+  s.gazeX = gCur.gazeX;
+  s.gazeY = gCur.gazeY;
+  s.browRaise = gCur.browRaise;
+  s.browAngle = gCur.browAngle;
+  s.squint = gCur.squint;
+  s.upperLid = gCur.upperLid;
+  s.mouthCurve = gCur.mouthCurve;
+  s.mouthOpen = gCur.mouthOpen;
+  s.mouthWidth = gCur.mouthWidth;
+  s.squash = gSquash;
+  s.blinkAmount = gBlinkAmount;
+  s.mouthStyle = (uint8_t)gMouthStyle;
+  s.blinking = gBlinkActive;
+  s.winkingLeft = gWinkLeft;
+  s.winkingRight = gWinkRight;
+  return s;
+}
+
+// --------------------------- manual overrides -----------------------------
+// Serial commands can drive one or two parameters directly for a few
+// seconds (tuning on the bench, screenshots, host-side calibration).
+namespace {
+enum OverrideBits : uint8_t {
+  OvLid = 0x01,
+  OvEyeWidth = 0x02,
+  OvSquint = 0x04,
+  OvMouth = 0x08
+};
+uint8_t gOvFlags = 0;
+uint32_t gOvUntil = 0;
+float gOvLid = 1.0f;
+float gOvEyeW = 26.0f;
+float gOvSquint = 0.0f;
+float gOvMouthOpen = 0.0f;
+Mouth gOvMouthStyle = Mouth::Neutral;
+}  // namespace
+
+void applyOverrides(Params& t, uint32_t nowMs) {
+  if (gOvFlags == 0) return;
+  if ((int32_t)(nowMs - gOvUntil) >= 0) {
+    gOvFlags = 0;
+    return;
+  }
+  if (gOvFlags & OvLid) t.lidOpen = gOvLid;
+  if (gOvFlags & OvEyeWidth) t.eyeWidth = gOvEyeW;
+  if (gOvFlags & OvSquint) t.squint = gOvSquint;
+  if (gOvFlags & OvMouth) t.mouthOpen = gOvMouthOpen;
+}
+
+int mouthIndexFromName(const char* name) {
+  if (!name) return -1;
+  for (uint8_t i = 0; i < (uint8_t)Mouth::Count; ++i) {
+    if (strcmp(name, kMouthNames[i]) == 0) return (int)i;
+  }
+  return -1;
+}
+
+bool handleCommand(const char* command) {
+  if (!command || !*command) return false;
+
+  if (strncmp(command, "EYES ", 5) == 0) {
+    int open = -1, width = -1;
+    const int fields = sscanf(command + 5, "%d %d", &open, &width);
+    if (fields < 1) return false;
+    gOvFlags |= OvLid;
+    gOvLid = clampf((float)open / 100.0f, 0.0f, 1.0f);
+    if (fields >= 2 && width > 0) {
+      gOvFlags |= OvEyeWidth;
+      gOvEyeW = clampf((float)width, 14.0f, 32.0f);
+    }
+    gOvUntil = gLastUpdate + 2600u;
+    return true;
+  }
+  if (strncmp(command, "SQUINT ", 7) == 0) {
+    const int value = atoi(command + 7);
+    gOvFlags |= OvSquint;
+    gOvSquint = clampf((float)value / 100.0f, 0.0f, 1.0f);
+    gOvUntil = gLastUpdate + 2600u;
+    return true;
+  }
+  if (strncmp(command, "MOUTH ", 6) == 0) {
+    char name[24] = {0};
+    int open = -1;
+    const int fields = sscanf(command + 6, "%23s %d", name, &open);
+    const int idx = (fields >= 1) ? mouthIndexFromName(name) : -1;
+    if (idx < 0) return false;
+    gOvFlags |= OvMouth;
+    gOvMouthStyle = (Mouth)idx;
+    gOvMouthOpen = (fields >= 2) ? clampf((float)open / 100.0f, 0.0f, 1.0f) : 0.0f;
+    gMouthStyle = (Mouth)idx;
+    gOvUntil = gLastUpdate + 2600u;
+    return true;
+  }
+  if (strcmp(command, "BLINK") == 0) {
+    blinkNow(false);
+    return true;
+  }
+  if (strcmp(command, "BLINK2") == 0) {
+    blinkNow(true);
+    return true;
+  }
+  if (strncmp(command, "WINK ", 5) == 0) {
+    const char side = command[5];
+    if (side == 'L' || side == 'l') { wink(true); return true; }
+    if (side == 'R' || side == 'r') { wink(false); return true; }
+    return false;
+  }
+  return false;
+}
+
+}  // namespace faces
+}  // namespace ego

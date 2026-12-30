@@ -2,7 +2,9 @@
 
 This folder lets you run the v0.9.0 firmware in [Wokwi](https://wokwi.com) without a board. It simulates a classic ESP32 DevKit with the 128x64 SSD1306 OLED on the real pins from the firmware (I2C SDA = GPIO 21, SCL = GPIO 22, address 0x3C) and a pushbutton on GPIO 4 standing in for the touch sensor.
 
-The firmware builds with PlatformIO using `espressif32@6.9.0` (Arduino-ESP32 core 2.0.17) and U8g2 2.36.18. The build was checked on a desktop; the Wokwi project itself was not run by the author of this folder, so tell us if the diagram needs a fix.
+The firmware builds with PlatformIO using `espressif32@6.9.0` (Arduino-ESP32 core 2.0.17) and U8g2 2.36.18. That build was run for this folder and passes: 65% flash, 21% RAM. The Wokwi project itself has not been run by the author of this folder, so tell us if the diagram needs a fix.
+
+The sketch now needs two more files next to it: `src/ego_faces.h` and `src/ego_faces.cpp` (the face engine). PlatformIO picks them up automatically through `src_dir`. The sketch includes them with a fallback, so a copy placed next to the sketch also works.
 
 ## Option A: Wokwi in VS Code (recommended)
 
@@ -15,8 +17,11 @@ The firmware builds with PlatformIO using `espressif32@6.9.0` (Arduino-ESP32 cor
 
 1. Create a new ESP32 project on wokwi.com.
 2. Replace `sketch.ino` with the contents of `firmware/EGO_One_Alpha_v0_9_0/EGO_One_Alpha_v0_9_0.ino`.
-3. Replace `diagram.json` with the one in this folder, and `libraries.txt` with the one in this folder (it adds U8g2).
-4. Press Start.
+3. Add two files from `firmware/EGO_One_Alpha_v0_9_0/src/`: `ego_faces.h` and `ego_faces.cpp` (use the + button in the file explorer, keep the plain names, no folder).
+4. Replace `diagram.json` with the one in this folder, and `libraries.txt` with the one in this folder (it adds U8g2).
+5. Press Start.
+
+The browser editor compiles with Wokwi's own ESP32 core, which may be newer than the 2.0.17 this firmware targets. If the build complains about the I2S driver calls, use the VS Code route above, which pins the core.
 
 ## Wiring used (all from the firmware source)
 
@@ -31,8 +36,9 @@ The pull-down is needed because the firmware sets GPIO 4 as a plain `INPUT` and 
 
 ## What you can do in the simulator
 
-- See the face and its animation on the OLED (blinks, gaze, transitions).
-- Open the serial monitor (115200 baud) and type commands. `HELP` lists them. Useful ones: `FACE <name>`, `EMOTION <name> [0-100]`, `INTENSITY <0-100>`, `STATE <name>`, `GAZE <x> <y>`, `SCREEN <FACE/CLOCK/STATUS/MEDIA>`, `INFO`, `PING`.
+- See the face and its animation on the OLED: lids closing on a blink, saccades, breathing, and the anti-aliased edges the 1-bit rasterizer produces.
+- Open the serial monitor (115200 baud) and type commands. `HELP` lists them. Useful ones: `FACE <name>`, `FACELIST`, `FACEINFO`, `EMOTION <name> [0-100]`, `INTENSITY <0-100>`, `STATE <name>`, `GAZE <x> <y>`, `EYES <open 0-100> <width 16-32>`, `SQUINT <0-100>`, `MOUTH <style> <open 0-100>`, `BLINK`, `BLINK2`, `WINK L`, `SCREEN <FACE/CLOCK/STATUS/MEDIA>`, `INFO`, `PING`.
+- `FACEINFO` prints the live face parameters (lid, gaze, brows, mouth, blink), which is the quickest way to see that the animation layer is running.
 - Click the pushbutton to test tap handling (short tap changes screen, double tap, long press). A long press tries to start the microphone and prints a "microphone unavailable" message in the serial monitor, because Wi-Fi is not connected and no host is paired.
 
 ## What Wokwi cannot simulate here
