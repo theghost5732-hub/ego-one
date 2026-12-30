@@ -11,9 +11,11 @@ and no hardware needed.
 from __future__ import annotations
 
 import json
+import os
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 import urllib.request
@@ -272,6 +274,101 @@ class MqttChannelTest(unittest.TestCase):
         self.assertTrue(state["mqtt"]["connected"])
         self.assertEqual(state["mqtt"]["port"], self.broker.port)
         self.assertFalse(state["mqtt"]["tls"])
+
+
+class MqttTlsTest(unittest.TestCase):
+    """TLS path: the bridge verifies the broker certificate against the CA it is given."""
+
+    @classmethod
+    def setUpClass(cls):
+        import shutil
+        from fake_broker import FakeBroker
+        if not shutil.which("openssl"):
+            raise unittest.SkipTest("openssl not available")
+        cls.dir = tempfile.mkdtemp(prefix="ego-tls-")
+        key = os.path.join(cls.dir, "server.key")
+        cert = os.path.join(cls.dir, "server.crt")
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                        "-keyout", key, "-out", cert, "-days", "2",
+                        "-subj", "/CN=localhost",
+                        "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1"],
+                       check=True, capture_output=True)
+        cls.cert = cert
+        cls.broker = FakeBroker(certfile=cert, keyfile=key)
+
+        def start_bridge(extra):
+            port = free_tcp_port()
+            proc = subprocess.Popen([sys.executable, str(DASH / "server" / "ego_bridge.py"),
+                                     "--http-port", str(port), "--mqtt-host", "localhost",
+                                     "--mqtt-port", str(cls.broker.port)] + extra)
+            base = f"http://127.0.0.1:{port}"
+            for _ in range(80):
+                try:
+                    urllib.request.urlopen(base + "/api/mqtt/state", timeout=1).read()
+                    break
+                except Exception:
+                    time.sleep(0.1)
+            return proc, base
+
+        cls.bridge, cls.base = start_bridge(["--mqtt-ca", cert])
+        cls.connected = cls.broker.connected.wait(timeout=5)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.bridge.terminate()
+        try:
+            cls.bridge.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            cls.bridge.kill()
+        cls.broker.stop()
+        import shutil
+        shutil.rmtree(cls.dir, ignore_errors=True)
+
+    def get(self, path):
+        with urllib.request.urlopen(self.base + path, timeout=5) as r:
+            return json.loads(r.read().decode())
+
+    def test_01_tls_connection_is_established_and_verified(self):
+        self.assertTrue(self.connected, "bridge did not complete the TLS handshake")
+        state = self.get("/api/mqtt/state")
+        self.assertTrue(state["mqtt"]["connected"])
+        self.assertTrue(state["mqtt"]["tls"])
+        self.assertFalse(state["mqtt"]["insecure"])
+
+    def test_02_status_over_tls(self):
+        self.broker.push("ego/tlsdev/status", json.dumps({"fw": "1.4.0", "state": "IDLE"}))
+        for _ in range(30):
+            state = self.get("/api/mqtt/state")
+            if state.get("device") == "tlsdev":
+                break
+            time.sleep(0.1)
+        self.assertEqual(state.get("device"), "tlsdev")
+
+    def test_03_untrusted_certificate_is_refused(self):
+        # Same broker, no CA given: the handshake must fail instead of silently passing.
+        port = free_tcp_port()
+        proc = subprocess.Popen([sys.executable, str(DASH / "server" / "ego_bridge.py"),
+                                 "--http-port", str(port), "--mqtt-host", "localhost",
+                                 "--mqtt-port", str(self.broker.port)])
+        try:
+            base = f"http://127.0.0.1:{port}"
+            for _ in range(80):
+                try:
+                    urllib.request.urlopen(base + "/api/mqtt/state", timeout=1).read()
+                    break
+                except Exception:
+                    time.sleep(0.1)
+            time.sleep(1.2)
+            with urllib.request.urlopen(base + "/api/mqtt/state", timeout=5) as r:
+                state = json.loads(r.read().decode())
+            self.assertFalse(state["mqtt"]["connected"])
+            self.assertTrue(state["mqtt"]["last_error"], "expected a certificate error")
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
 
 
 class RobotRouterTest(unittest.TestCase):
