@@ -229,6 +229,10 @@ class Bridge:
         self.pong = {}
         self.info = {}
         self.info_at = 0.0
+        # Forward compatible: if a future firmware answers a STATUS command on UDP
+        # with JSON, it lands here and shows up in the dashboard unchanged.
+        self.status = {}
+        self.status_at = 0.0
         self.serial = None
         self.serial_status = "off"
         self.models = self.config.get("models", {"providers": [], "active": None})
@@ -325,12 +329,19 @@ class Bridge:
                 self.robot_ip = data["ip"]
             self.stats["pongs"] += 1
 
-    def ping(self, timeout=0.8):
+    def ping(self, timeout=0.8, probe_status=True):
         if not self.robot_ip:
             return None
         wire = self._frame("PING")
         started = time.time()
         self.udp.sendto(wire.encode("utf-8"), (self.robot_ip, self.udp_port))
+        if probe_status:
+            # Harmless on v0.9.0 (unknown commands are ignored over UDP) and it is
+            # how a future firmware's telemetry reaches the dashboard.
+            try:
+                self.udp.sendto(self._frame("STATUS").encode("utf-8"), (self.robot_ip, self.udp_port))
+            except OSError:
+                pass
         deadline = started + timeout
         while time.time() < deadline:
             try:
@@ -345,7 +356,24 @@ class Bridge:
                 self._parse_pong(text, rtt)
                 self.log.add("udp", f"← {text}  ({round(rtt*1000,1)} ms)", "rx")
                 return self.pong
+            if text.startswith("{") or text.startswith("STATUS "):
+                self._parse_status(text)
         return None
+
+    def _parse_status(self, text):
+        """A STATUS reply is optional in firmware v0.9.0; accept it if it appears."""
+        payload = text[7:].strip() if text.startswith("STATUS ") else text
+        try:
+            data = json.loads(payload)
+        except Exception:
+            return False
+        if not isinstance(data, dict):
+            return False
+        with self.lock:
+            self.status = {str(k): v for k, v in data.items()}
+            self.status_at = time.time()
+        self.log.add("udp", f"← STATUS {payload}", "rx")
+        return True
 
     def discover(self, seconds=2.0):
         """Broadcast PING; collect every device that answers."""
@@ -542,7 +570,8 @@ class Bridge:
                 },
                 "telemetry": {
                     "tier": "serial" if serial_live else ("udp" if online else "none"),
-                    "info": dict(self.info),
+                    "info": {**{k: str(v) for k, v in self.status.items()}, **self.info},
+                    "status_age_s": round(now - self.status_at, 1) if self.status_at else None,
                     "info_age_s": info_age,
                 },
                 "models": {

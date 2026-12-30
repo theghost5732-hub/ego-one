@@ -70,7 +70,12 @@
         <p class="hint" id="faceHint">المعاينة من نفس جداول الوش في الفيرموير — مش قراءة من الروبوت.</p>
         <div class="row gap">
           <button class="btn ghost" id="btnMediaFrame">ثبّت الفريم على الشاشة (MEDIA)</button>
-          <button class="btn ghost" id="btnBlink">رمشة</button>
+        </div>
+        <div class="chip-row gesture-row" id="gestureRow">
+          <button class="chip" data-cmd="BLINK">BLINK</button>
+          <button class="chip" data-cmd="BLINK2">BLINK2</button>
+          <button class="chip" data-cmd="WINK L">WINK L</button>
+          <button class="chip" data-cmd="WINK R">WINK R</button>
         </div>
       </div>
 
@@ -88,6 +93,25 @@
 
         <label class="field-label">نظرة <span class="mono dim">x −8..8 · y −6..6</span></label>
         <div class="gaze-pad" id="gazePad" role="grid" aria-label="لوحة النظرة"></div>
+
+        <label class="field-label">معايرة مباشرة <span class="mono dim">EYES / SQUINT / MOUTH</span></label>
+        <div class="calib">
+          <div class="calib-row">
+            <span class="calib-k">EYES</span>
+            <input type="range" id="eyesOpen" min="0" max="100" value="84" class="slider">
+            <span class="mono" id="eyesOpenVal">84</span>
+          </div>
+          <div class="calib-row">
+            <span class="calib-k">SQUINT</span>
+            <input type="range" id="squintLevel" min="0" max="100" value="0" class="slider">
+            <span class="mono" id="squintVal">0</span>
+          </div>
+          <div class="calib-row">
+            <span class="calib-k">MOUTH</span>
+            <select id="mouthStyle" class="input mono"></select>
+            <button class="btn ghost small" id="btnMouthSend" type="button">ابعت</button>
+          </div>
+        </div>
 
         <label class="field-label">الأمان (passive monitor)</label>
         <div class="chip-row" id="secRow">

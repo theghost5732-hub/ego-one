@@ -126,6 +126,16 @@ class MockRobot:
                 self.sock.sendto(reply.encode("utf-8"), addr)
 
     def _handle(self, line, addr):
+        if line == "STATUS":
+            # Not in firmware v0.9.0 yet: this is the proposed UDP telemetry shape
+            # the bridge already understands, so the feature can be tested early.
+            # Same shape as the firmware's STATUS reply (v1.1.0).
+            return json.dumps({
+                "fw": VERSION, "state": self.state, "face": self.face,
+                "heap": 148512, "uptime_s": 42, "wifi": True, "ip": self.host,
+                "mic": self.mic, "spk": self.spk, "battery": "unknown",
+                "persona": "calm", "timers": 0, "router": "idle",
+            })
         if line == "PING":
             return (f"PONG EGO_ONE {VERSION} {self.host} "
                     f"MIC={1 if self.mic else 0} SPK={1 if self.spk else 0} SEC={1 if self.sec else 0}")
@@ -184,6 +194,13 @@ class MockRobot:
             return None
         if line.startswith("SECURITY THRESHOLD "):
             self.sec_threshold = int(line.split()[2])
+            return None
+        if line in ("BLINK", "BLINK2"):
+            self._note("gesture " + line)
+            return None
+        if line.startswith("WINK "):
+            return None
+        if line.startswith("EYES ") or line.startswith("SQUINT ") or line.startswith("MOUTH "):
             return None
         if line == "AUDIO START":
             self.mic = True

@@ -401,6 +401,13 @@ main { position: relative; z-index: 1; padding: clamp(14px, 3vw, 28px) clamp(12p
 .gaze-cell:hover { background: rgba(201, 162, 77, 0.22); border-color: var(--line-strong); }
 .gaze-cell[data-x="0"][data-y="0"] { border-color: var(--line-strong); background: rgba(201, 162, 77, 0.10); }
 
+.gesture-row { margin-top: 10px; }
+.calib { display: grid; gap: 8px; }
+.calib-row { display: grid; grid-template-columns: 62px 1fr 34px; gap: 8px; align-items: center; }
+.calib-row select { grid-column: 2 / 3; }
+.calib-row button { grid-column: 3 / 4; }
+.calib-k { font-family: var(--font-mono); font-size: 9.5px; letter-spacing: 0.16em; color: var(--muted-2); }
+
 /* ------------------------------------------------------------- expressions */
 .search {
   appearance: none;

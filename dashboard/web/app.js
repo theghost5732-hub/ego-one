@@ -286,7 +286,8 @@
 
   function setPreviewFace(name, source, opts) {
     if (!faceView) return;
-    if (!faceView.engine.setExpression(name, intensity)) return;
+    if (intensity !== undefined) faceView.engine.setIntensity(intensity);
+    if (!faceView.engine.setExpressionByName(name)) return;
     previewName = name;
     $('#faceName').textContent = name;
     setSource(source || 'sent');
@@ -302,7 +303,7 @@
   function buildExpressionGrid() {
     var grid = $('#exprGrid');
     var frag = document.createDocumentFragment();
-    FW.expressions.forEach(function (p) {
+    FW.presets.forEach(function (p) {
       var b = el('button', 'expr');
       b.type = 'button';
       b.dataset.name = p.name;
@@ -318,9 +319,15 @@
       frag.appendChild(b);
     });
     grid.appendChild(frag);
-    $('#exprCount').textContent = FW.expressions.length;
+    $('#exprCount').textContent = FW.presets.length;
     markActiveExpression(previewName);
   }
+
+  // The firmware's EgoState names map onto the engine's Mood enum.
+  var STATE_TO_MOOD = {
+    BOOTING: 'Boot', IDLE: 'Idle', LISTENING: 'Listening', THINKING: 'Thinking',
+    SPEAKING: 'Speaking', FOCUS: 'Focus', MUSIC: 'Music', OFFLINE: 'Offline', ERROR_STATE: 'Error'
+  };
 
   function buildStateChips() {
     var row = $('#stateRow');
@@ -330,7 +337,7 @@
       b.type = 'button';
       b.dataset.state = s;
       b.addEventListener('click', function () {
-        var face = FW.stateExpressions[s];
+        var face = FW.moodExpressions[STATE_TO_MOOD[s]];
         if (face) setPreviewFace(face, 'sent');
         send('STATE ' + s);
       });
@@ -383,21 +390,24 @@
     pill.dataset.state = online ? 'on' : (Ctl.robot && Ctl.robot.ip ? 'wait' : 'off');
     $('.conn-text', pill).textContent = online ? 'متصل' : ((Ctl.robot && Ctl.robot.ip) ? 'مش بيرد' : 'مش متصل');
 
-    var ver = pong.version || info.firmware;
+    var ver = info.fw || pong.version || info.firmware;
     $('#fwChip').textContent = ver ? 'v' + ver : 'v—';
 
     $('#tIp').textContent = val(pong.ip || (Ctl.robot && Ctl.robot.ip) || info.ip);
     $('#tRtt').textContent = Ctl.robot && Ctl.robot.rtt_ms !== null && Ctl.robot.rtt_ms !== undefined
       ? Ctl.robot.rtt_ms + ' ms' : '—';
     $('#tState').textContent = val(info.state);
-    $('#tFace').textContent = val(info.expression);
-    setBool('#tMic', pong.mic !== null && pong.mic !== undefined ? pong.mic : (info.mic === 'STREAMING'));
-    setBool('#tSpk', pong.spk !== null && pong.spk !== undefined ? pong.spk : (info.speaker === 'PLAYING'));
+    $('#tFace').textContent = val(info.face || info.expression);
+    setBool('#tMic', pong.mic !== null && pong.mic !== undefined ? pong.mic
+      : (typeof info.mic === 'boolean' ? info.mic : info.mic === 'STREAMING'));
+    setBool('#tSpk', pong.spk !== null && pong.spk !== undefined ? pong.spk
+      : (typeof info.spk === 'boolean' ? info.spk : info.speaker === 'PLAYING'));
     setBool('#tSec', pong.sec !== null && pong.sec !== undefined ? pong.sec : (info.security_monitor === 'ON'));
     $('#tTier').textContent = Ctl.tier === 'serial' ? 'سيريال كامل' : (Ctl.tier === 'udp' ? 'UDP فقط' : '—');
 
-    if (info.expression && info.expression !== previewName) {
-      setPreviewFace(info.expression, 'device', { silent: true });
+    var deviceFace = info.face || info.expression;
+    if (deviceFace && deviceFace !== previewName) {
+      setPreviewFace(deviceFace, 'device', { silent: true });
     }
     $('#footBridge').textContent = Ctl.mode === 'native'
       ? 'app مباشر · UDP ' + FW.udpPort
@@ -440,7 +450,12 @@
 
     // OTA: the firmware has no OTA path; say so plainly and show any real INFO keys.
     var otaBadge = $('#otaBadge');
-    if (!FW.capabilities.ota) {
+    var otaKeys = Object.keys(info).filter(function (k) { return /^ota/i.test(k); });
+    if (!FW.capabilities.ota && otaKeys.length) {
+      otaBadge.textContent = 'بيبعت بيانات';
+      otaBadge.dataset.src = 'device';
+      $('#otaHint').textContent = 'الروبوت بيبلّغ عن مفاتيح OTA في التيليمتري، شوف القيم تحت.';
+    } else if (!FW.capabilities.ota) {
       otaBadge.textContent = 'غير مدعوم';
       otaBadge.dataset.src = 'local';
       $('#otaHint').textContent = 'الفيرموير v' + FW.firmwareVersion + ' مافيهوش ArduinoOTA ولا Update — التحديث بيتم عن طريق USB. اللوحة دي بتتحول تلقائياً لو الفيرموير بلّغ عن دعم OTA في INFO.';
@@ -448,13 +463,22 @@
       otaBadge.textContent = 'مدعوم';
       otaBadge.dataset.src = 'device';
     }
-    renderKv('#otaKv', [
-      ['الإصدار على الجهاز', val(Ctl.pong && Ctl.pong.version, '—')],
-      ['dirty/بنل', info.ota_pending ? 'فيه تحديث' : '—']
-    ]);
+    var otaRows = [['الإصدار على الجهاز', val(Ctl.pong && Ctl.pong.version, '—')]];
+    otaKeys.forEach(function (k) { otaRows.push([k, String(info[k])]); });
+    renderKv('#otaKv', otaRows);
 
-    // Battery: nothing in the firmware measures it.
-    if (!FW.capabilities.batteryTelemetry) {
+    // Battery: shown only when a real value arrives (serial INFO or a STATUS reply).
+    var battKeys = Object.keys(info).filter(function (k) { return /^batt/i.test(k); });
+    if (battKeys.length) {
+      renderKv('#batteryKv', battKeys.map(function (k) {
+        var v = info[k];
+        if (String(v).toLowerCase() === 'unknown') return [k, 'غير معروف (مفيش سينس بين متوصل)', true];
+        if (/mv$/.test(k)) v = (parseInt(v, 10) / 1000).toFixed(2) + ' V';
+        else if (/percent|^battery$/i.test(k) && /^\d+$/.test(String(v))) v = v + ' %';
+        return [k, String(v)];
+      }));
+      $('#batteryHint').textContent = 'قيمة جاية من الروبوت نفسه (' + (Ctl.tier === 'serial' ? 'INFO على السيريال' : 'رد STATUS على UDP') + ').';
+    } else if (!FW.capabilities.batteryTelemetry) {
       renderKv('#batteryKv', [
         ['قياس', 'مش موجود', true],
         ['ADC', '—', true]
@@ -475,6 +499,10 @@
 
     var rows = [];
     var known = {
+      fw: 'الفيرموير', engine: 'محرك الوش', face_engine: 'محرك الوش',
+      face: 'الوجه', uptime_s: 'وقت التشغيل (ث)', heap: 'heap حر (بايت)',
+      persona: 'الشخصية', timers: 'مؤقتات', router: 'الراوتر',
+      battery: 'البطارية',
       firmware: 'الفيرموير', state: 'الحالة', screen: 'الشاشة', expression: 'التعبير',
       intensity: 'الشدة', expression_count: 'عدد التعبيرات', wifi: 'واي فاي', ip: 'IP',
       udp_port: 'منفذ UDP', speaker_port: 'منفذ السماعة', mic: 'المايك', speaker: 'السماعة',
@@ -658,16 +686,55 @@
       sendIntensity(intensity);
     });
 
-    $('#btnBlink').addEventListener('click', function () {
-      faceView.engine.blinkActive = true;
-      faceView.engine.blinkStartedAt = faceView.engine.now;
-      toast('رمشة محلية', null, 'المعاينة بس — الفيرموير بيرمش لوحده على الجهاز');
+    // Gestures are real firmware commands now (BLINK / BLINK2 / WINK L|R).
+    $$('#gestureRow .chip').forEach(function (chip) {
+      chip.addEventListener('click', function () {
+        var cmd = chip.dataset.cmd;
+        if (cmd === 'BLINK' || cmd === 'BLINK2') faceView.engine.blinkNow(cmd === 'BLINK2');
+        if (cmd === 'WINK L') faceView.engine.wink(true);
+        if (cmd === 'WINK R') faceView.engine.wink(false);
+        send(cmd);
+      });
+    });
+
+    // Direct calibration: EYES / SQUINT / MOUTH, mirrored in the preview.
+    var eyes = $('#eyesOpen'), squint = $('#squintLevel');
+    var sendEyes = debounce(function () {
+      faceView.engine.eyes(parseInt(eyes.value, 10));
+      send('EYES ' + eyes.value);
+    }, 200);
+    var sendSquint = debounce(function () {
+      faceView.engine.squint(parseInt(squint.value, 10));
+      send('SQUINT ' + squint.value);
+    }, 200);
+    eyes.addEventListener('input', function () {
+      $('#eyesOpenVal').textContent = eyes.value;
+      eyes.style.setProperty('--fill', eyes.value + '%');
+      sendEyes();
+    });
+    squint.addEventListener('input', function () {
+      $('#squintVal').textContent = squint.value;
+      squint.style.setProperty('--fill', squint.value + '%');
+      sendSquint();
+    });
+    eyes.style.setProperty('--fill', eyes.value + '%');
+    squint.style.setProperty('--fill', squint.value + '%');
+
+    var mouthSelect = $('#mouthStyle');
+    FW.mouths.forEach(function (name, index) {
+      var opt = document.createElement('option');
+      opt.value = index;
+      opt.textContent = name;
+      mouthSelect.appendChild(opt);
+    });
+    $('#btnMouthSend').addEventListener('click', function () {
+      var index = parseInt(mouthSelect.value, 10);
+      faceView.engine.mouth(index, 0);
+      send('MOUTH ' + FW.mouths[index]);
     });
 
     $('#btnMediaFrame').addEventListener('click', function () {
-      var fb = new EGOFace.Fb();
-      faceView.engine.render(fb);
-      var xbm = EGOFace.toXbm(fb);
+      var xbm = faceView.engine.render(faceView.clock);
       Ctl.media(0, xbm).then(function () {
         toast('الفريم اتبعت', 'ok', '1025 بايت على منفذ ' + FW.udpPort + ' · الشاشة بقت MEDIA');
       }).catch(function (err) {
@@ -826,7 +893,8 @@
   // -------------------------------------------------------------------- boot
   function boot() {
     faceView = new EGOFace.View($('#oled'));
-    faceView.engine.setExpression('calm', intensity);
+    faceView.engine.setIntensity(intensity);
+    faceView.engine.setExpressionByName('calm');
     faceView.start();
     setSource('local');
 
