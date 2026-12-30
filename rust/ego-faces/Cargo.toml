@@ -1,0 +1,15 @@
+[package]
+name = "ego-faces"
+description = "EGO One face engine v1.0.0 in Rust: 4x4 supersampled anti-aliasing, springs, eyelids, saccades"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "ego-faces"
+path = "src/main.rs"
+
+[dependencies]
+ego-face = { path = "../ego-face" }
