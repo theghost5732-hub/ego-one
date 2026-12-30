@@ -20,6 +20,16 @@ Firmware for EGO One, a small ESP32 companion robot with an expressive OLED face
 
 Not implemented yet: external I2S amplifier backend, camera, motors, Spotify, desktop action skills.
 
+
+## Security, router and host bridge (v1.1.0)
+
+- `SECURITY.md` is the threat model: who the adversary is, what is protected, and what is **not** (NVS is not encrypted without a flash-encryption build, serial is a trusted channel, the LAN link is not TLS).
+- Pairing: the device generates a 32-hex-character token from the hardware RNG on first boot, stores it in NVS, and accepts control commands only from the paired host with `AUTH <token> <command>`. Comparisons are constant-time; failed attempts lock the session with exponential backoff.
+- Command parsing goes through `ego_core.cpp`: bounded lines (192 bytes), at most 8 arguments, strict integer parsing, no `strcpy`/`strcat`/`sprintf`/`gets`, no `sscanf` on network input.
+- New commands: `ROUTER ...` (model router), `TIMER`, `NOTIFY`, `PERSONA`, `MOOD`, `SLEEP`, `WAKE`, `BATTERY`, `TOKEN ROTATE`, `STATUS` (one-line JSON telemetry), `SELFTEST`, `TEST` (on-device tests).
+- `docs/router.md` documents the router protocol, the host bridge, and how to add a provider without touching the firmware.
+- Tests: `tests/test_core.cpp` (native, with ASan/UBSan) and `tests/test_firmware_regression.py`. CI workflow in `.github/workflows/build.yml` builds for ESP32 core 2.0.17 and runs both suites.
+
 ## Hardware
 
 | Part | Pin (ESP32) |
