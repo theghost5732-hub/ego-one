@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>ego-bridge mock chat</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 44rem; margin: 2rem auto; }
+    #messages { border: 1px solid #ccc; padding: .5rem; min-height: 12rem; }
+    .message { margin: .4rem 0; white-space: pre-wrap; }
+    .message.user { color: #444; }
+    .message.assistant { color: #064; }
+    #prompt-textarea { border: 1px solid #888; padding: .4rem; min-height: 2rem; }
+    #send-button { margin-top: .4rem; }
+  </style>
+</head>
+<body>
+  <h1>Mock chat site</h1>
+  <p>Stands in for chatgpt.com in the bridge's end-to-end test: same shape of
+  composer, send button and assistant message, none of the network.</p>
+  <div id="messages"></div>
+  <div id="prompt-textarea" contenteditable="true" role="textbox" aria-label="Message"></div>
+  <button id="send-button" type="button">Send</button>
+
+  <script>
+    const messages = document.getElementById("messages");
+    const input = document.getElementById("prompt-textarea");
+    const send = document.getElementById("send-button");
+
+    function append(role, text) {
+      const el = document.createElement("div");
+      el.className = "message " + role;
+      el.textContent = text;
+      messages.appendChild(el);
+      return el;
+    }
+
+    function reply(prompt) {
+      // Stream a few words with a gap, so the bridge's "answer stopped changing"
+      // logic is genuinely exercised rather than reading a finished node.
+      const el = append("assistant", "");
+      const words = ("echo: " + prompt).split(" ");
+      let i = 0;
+      const timer = setInterval(() => {
+        el.textContent = words.slice(0, ++i).join(" ");
+        if (i >= words.length) clearInterval(timer);
+      }, 60);
+    }
+
+    function submit() {
+      const text = (input.innerText || "").trim();
+      if (!text) return;
+      append("user", text);
+      input.innerHTML = "";
+      setTimeout(() => reply(text), 250);
+    }
+
+    send.addEventListener("click", submit);
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submit(); }
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,15 @@
+[package]
+name = "ego-face"
+description = "EGO One face engine in Rust: 128x64 1-bit renderer, 50 expressions, animation, PNG/ASCII output"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "ego-face"
+path = "src/main.rs"
+
+[dependencies]
+ego-proto = { path = "../ego-proto" }

@@ -1,0 +1,5 @@
+rust/target/
+c/build/
+__pycache__/
+*.pyc
+micropython/frames/
