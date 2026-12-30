@@ -24,7 +24,7 @@ int main() {
   char json[512];
   ego::JsonWriter writer(json, sizeof(json));
   writer.beginObject();
-  writer.key("fw"); writer.string("1.1.0");
+  writer.key("fw"); writer.string("1.4.0");
   writer.key("state"); writer.string("LISTENING");
   writer.key("face"); writer.string("very_confused");
   writer.key("heap"); writer.number(123456);

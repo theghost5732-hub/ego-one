@@ -1,6 +1,15 @@
 /*
-  EGO ONE — Alpha Firmware v0.9.0
+  EGO ONE firmware v1.4.0
   Single-file modular firmware, specialist workstreams integrated.
+
+  v1.4.0 (this version):
+    - ego_core: bounded command parser, SHA-256/HMAC, JSON writer, provider
+      router, timers, mood engine, gesture classifier, session lockout
+    - pairing token from esp_random in NVS; AUTH on every network command
+    - signed OTA (RSA-2048) with 90 s probation rollback
+    - MQTT and WebSocket over TLS with exponential backoff
+    - mDNS (ego-one.local), heartbeat fields, token-gated Wi-Fi provisioning
+    - real clock over NTP in Cairo time (EET-2, no DST), unsynced indicator
 
   v0.9.0 face update:
     - All 50 expression presets retuned with a wider parameter spread so they
@@ -136,7 +145,7 @@ static constexpr uint8_t PIN_I2C_SCL = 22;
 static constexpr uint8_t PIN_TOUCH   = 4;
 static constexpr uint16_t UDP_PORT   = 4210;
 static constexpr uint16_t SPEAKER_UDP_PORT = 4211;
-static constexpr char FIRMWARE_VERSION[] = "1.1.0";
+static constexpr char FIRMWARE_VERSION[] = "1.4.0";
 static constexpr size_t MEDIA_FRAME_BYTES = 1024; // 128x64 monochrome XBM
 // Audio capture is opt-in at runtime: AUDIO START / AUDIO STOP.
 static constexpr i2s_port_t MIC_I2S_PORT = I2S_NUM_1;
@@ -688,7 +697,7 @@ void renderClock() {
 
 void renderStatus() {
   u8g2.setFont(u8g2_font_6x12_tf);
-  u8g2.drawStr(3, 12, "EGO ONE / ALPHA");
+  u8g2.drawStr(3, 12, "EGO ONE / v1.4.0");
   u8g2.drawHLine(3, 16, 122);
   u8g2.drawStr(3, 31, "STATE:");
   u8g2.drawStr(48, 31, stateName(currentState));
@@ -2879,7 +2888,7 @@ void setup() {
 
   Serial.println();
   Serial.println("================================");
-  Serial.println(" EGO ONE FIRMWARE v1.1.0 ");
+  Serial.println(" EGO ONE FIRMWARE v1.4.0 ");
   Serial.println("================================");
   Serial.print("Expressions: "); Serial.println(EXPRESSION_COUNT);
   Serial.println("Send HELP for serial commands.");

@@ -22,8 +22,8 @@ CORE_H = (SKETCH_DIR / 'ego_core.h').read_text(encoding='utf-8')
 
 class Version(unittest.TestCase):
     def test_version_1_0_0(self):
-        self.assertIn('FIRMWARE_VERSION[] = "1.1.0"', CODE)
-        self.assertIn('EGO ONE FIRMWARE v1.1.0', CODE)
+        self.assertIn('FIRMWARE_VERSION[] = "1.4.0"', CODE)
+        self.assertIn('EGO ONE FIRMWARE v1.4.0', CODE)
 
     def test_core_module_included(self):
         self.assertIn('#include "ego_core.h"', CODE)
