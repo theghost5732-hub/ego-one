@@ -1943,7 +1943,10 @@ static void egoDispatch(const ego::Command& cmd) {
   }
   if (strcmp(name, "STATUS") == 0) {
     // One-line JSON for the dashboard: heap, uptime, wifi, expression, battery.
-    char json[256];
+    // Field names are part of the dashboard contract, so the buffer grows
+    // instead of the names shrinking. Worst case measured by
+    // tests/test_status_json.cpp; 384 was razor-thin (383 bytes + NUL).
+    char json[512];
     ego::JsonWriter writer(json, sizeof(json));
     writer.beginObject();
     writer.key("fw"); writer.string(FIRMWARE_VERSION);
@@ -2760,7 +2763,10 @@ void updateNetwork(uint32_t now) {
       wifiWasConnected = true;
       Serial.print("[WIFI] connected ip="); Serial.println(WiFi.localIP());
       egoMdnsStart();
-      if (!timeSynced) egoNtpStart();
+      // SNTP keeps the RTC roughly right while offline, but a long outage (or a
+      // clock that was never set) needs a fresh sync on every reconnect. The
+      // face keeps showing the last known time until the new one lands.
+      egoNtpStart();
     }
     if (!udpStarted) {
       if (udp.begin(UDP_PORT)) {
