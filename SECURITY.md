@@ -44,9 +44,12 @@ that host. It has no camera, no motors and no internet account of its own.
   window and shows a six-digit code on the display; only `PAIR CONFIRM <code>`
   pairs, three wrong codes close the window, and the 128-bit token is generated
   on the device from `esp_random()`. Nothing about the token is accepted from a
-  network message. (`ego_pairing.cpp`; `tests/test_firmware_regression.py`:
-  `test_pairing_token_never_compiled_in`, `test_udp_commands_require_pairing`.
-  The flow itself has not run on a board: see "What is not verified".)
+  network message. (`tests/test_pairing.cpp`: 108 checks - the window, the
+  expiry, the three-attempt limit, the 30 s gap, 10 windows per boot, and a
+  token that only ever comes from the device's own RNG; plus
+  `tests/test_firmware_regression.py`: `test_pairing_token_never_compiled_in`,
+  `test_udp_commands_require_pairing`. The flow has not run on a board: see
+  "What is not verified".)
 - **One credential, one comparison.** UDP, MQTT and WebSocket all authorize
   through `ego::auth::LanAuth`, which compares fixed-size bytes with
   `ego::constantTimeEqual`. (`tests/sec_tests.cpp` SEC-T: a difference at any
@@ -91,7 +94,9 @@ that host. It has no camera, no motors and no internet account of its own.
   the device id into one RSA-2048 signature, the device refuses a version below
   the running firmware and a manifest meant for another robot, and a failed
   check calls `Update.abort()` before anything bootable is written.
-  (`tests/test_ota.cpp`, 93 checks; `tests/sec_tests.cpp` SEC-O: downgrade,
+  (`tests/test_ota.cpp`, 93 checks; `tests/test_ota_tool.py` S43 signs a real
+  image with `tools/ota/sign.py` and checks the result against the device's own
+  rule; `tests/sec_tests.cpp` SEC-O: downgrade,
   wrong device, forged version after signing, a signature from a foreign key, a
   tampered image and 12 hostile manifests, all refused.)
 - **The OTA transfer terminates.** The download stops at the size the manifest

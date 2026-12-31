@@ -67,6 +67,11 @@ Removed:
   tree of v1.5.1 is preserved on the `archive/polyglot` branch; `docs/polyglot.md`
   now says so at the top.
 
+Tests added in this release: `tests/test_pairing.cpp` (108 checks: the pairing
+window, expiry, attempt limit, rate limit and that the token only ever comes
+from the device RNG) and `tests/test_ota_tool.py` (5 tests: `tools/ota/sign.py`
+produces a manifest that verifies under the device's own rule).
+
 Tooling:
 
 - **CI runs every native test and every Python test**, not just `test_core`:

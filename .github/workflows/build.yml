@@ -18,6 +18,8 @@ jobs:
           FW=firmware/EGO_One_Alpha_v0_9_0
           g++ $FLAGS -o /tmp/test_core tests/test_core.cpp $FW/ego_core.cpp
           g++ $FLAGS -o /tmp/test_auth tests/test_auth.cpp $FW/ego_auth.cpp $FW/ego_core.cpp
+          g++ $FLAGS -o /tmp/test_pairing tests/test_pairing.cpp $FW/ego_pairing.cpp \
+              $FW/ego_auth.cpp $FW/ego_core.cpp
           g++ $FLAGS -o /tmp/sec_tests tests/sec_tests.cpp $FW/ego_auth.cpp $FW/ego_core.cpp $FW/ego_ota.cpp
           g++ $FLAGS -o /tmp/attack_hardening tests/attack_hardening.cpp \
               $FW/ego_auth.cpp $FW/ego_core.cpp $FW/ego_stream.cpp
@@ -29,8 +31,8 @@ jobs:
       - name: Run every native test
         run: |
           set -e
-          for test in test_core test_auth sec_tests attack_hardening test_stream \
-                      test_ota test_mqtt test_ws test_status; do
+          for test in test_core test_auth test_pairing sec_tests attack_hardening \
+                      test_stream test_ota test_mqtt test_ws test_status; do
             echo "=== $test"
             /tmp/$test
           done
