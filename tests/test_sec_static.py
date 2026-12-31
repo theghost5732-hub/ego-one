@@ -136,8 +136,9 @@ class S38SecurityDocIsTrue(unittest.TestCase):
                                 SECURITY)
         self.assertGreater(len(candidates), 10, 'SECURITY.md cites almost no tests')
         # Files that exist only on the owner's machine by design.
-        runtime_paths = {"secrets.h", "config/secrets.json", "config/api-token",
-                         "bridge.json", "secrets.h.example"}
+        runtime_paths = {"secrets.h", "secrets.h.example", "secrets.json",
+                         "config/secrets.json", "config/api-token", "api-token",
+                         "bridge.json", "config/bridge.json"}
         missing = []
         for name in candidates:
             if name in runtime_paths or name.startswith("config/"):
