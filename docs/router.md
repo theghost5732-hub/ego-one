@@ -78,11 +78,22 @@ is any OpenAI-compatible endpoint and `api_key_env` names the environment
 variable holding the key, so no key is ever written into the repository or the
 config file. `probe_provider` reports whether the endpoint answers.
 
-## 3. The no-API-key path: designed, not built
+## 3. The no-API-key path: built (host side)
 
 The intended default (the M19 Console idea) drives the **websites** the owner is
-already signed into instead of paying per API call. **This part does not exist in
-the repository yet.** What exists is the API-key path above.
+already signed into instead of paying per API call. Since v1.5.2 that path
+exists: `dashboard/server/browser_provider.py`, wired into `/api/chat` as a
+provider with `"kind": "browser"`. It drives a Chrome the owner started with
+`--remote-debugging-port=9222` over the DevTools protocol.
+
+```json
+{"id": "web", "kind": "browser", "profile": "generic", "debug_port": 9222, "model": "-"}
+```
+
+`profile` names an entry in `PROFILES` (one selector table per site); a new site
+is one line there. The provider needs `websocket-client` (`pip install
+websocket-client`); without it the bridge reports the provider unavailable
+instead of breaking.
 
 What the browser provider has to do, in the order the bridge needs it:
 
@@ -93,12 +104,20 @@ What the browser provider has to do, in the order the bridge needs it:
 5. **Stream to the robot.** Emit `ROUTER DELTA <chunk>` as text arrives if the page allows it, otherwise chunk the finished answer; close with `ROUTER DONE`, or `ROUTER ERROR <reason>` then `ROUTER FAILOVER`.
 6. **Health.** Mark the provider unavailable (`ROUTER ADD <id> <model> 0 0`) when a selector or the session breaks, so the router moves on instead of hanging.
 
-Known gaps to close before it can be called done:
+What is verified, and what is not:
 
-- no browser automation code at all (no Playwright/Selenium driver in the repo);
-- no per-site selector table;
-- no login/session handling;
-- the firmware side is ready (`ROUTER ...` commands are implemented and tested), so this is host-only work.
+- **Verified:** the whole flow runs against a real headless Chrome in
+  `dashboard/tests/test_browser_provider.py` - a local page with a composer, a
+  send button, a stop button and a streaming answer stands in for a web chat,
+  and the provider types the prompt, submits, detects completion, extracts the
+  text and streams it in chunks. A missing selector fails fast with the reason,
+  and no browser on the port is reported as such.
+- **Not verified:** any real site. There is one generic profile; a real site
+  needs its own selectors, added after the owner logs in once. Streaming the
+  answer to the robot as it arrives (`ROUTER DELTA`) is still the chat path's
+  job, not the provider's: the provider returns the finished text.
+- **The Chrome profile is a credential.** It is a logged-in session; keep its
+  directory outside the repository and treat it like a password.
 
 ## 4. Adding a provider (host only)
 

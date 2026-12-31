@@ -107,6 +107,12 @@ def load_api_token(explicit=None):
         pass
     return token, True
 try:
+    from browser_provider import BrowserProvider, PROFILES as BROWSER_PROFILES, BrowserUnavailable
+except ImportError:                                     # run from another cwd
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from browser_provider import BrowserProvider, PROFILES as BROWSER_PROFILES, BrowserUnavailable
+
+try:
     from mqtt_client import MqttClient
 except ImportError:                                     # run from another cwd
     import sys as _sys
@@ -862,6 +868,12 @@ class Bridge:
         return None
 
     def probe_provider(self, provider):
+        if (provider.get("kind") or "").lower() == "browser":
+            from browser_provider import available
+            port = int(provider.get("debug_port") or 9222)
+            ok = available(port)
+            return {"ok": ok, "transport": "browser", "debug_port": port,
+                    "error": None if ok else f"no browser on 127.0.0.1:{port}"}
         base = (provider.get("base_url") or "").rstrip("/")
         if not base:
             return {"ok": False, "error": "no base_url configured"}
@@ -896,10 +908,49 @@ class Bridge:
             headers["Authorization"] = "Bearer " + os.environ[env]
         return headers
 
+    def _chat_through_browser(self, provider, message):
+        """The no-API-key path: drive the website the owner is signed into.
+
+        docs/router.md section 3 is the specification; browser_provider.py is
+        the implementation. A browser provider names a profile from PROFILES and
+        the DevTools port of a Chrome the owner started, so no key and no login
+        lives in this repository.
+        """
+        profile_name = provider.get("profile") or "generic"
+        profile = BROWSER_PROFILES.get(profile_name)
+        if profile is None:
+            raise ValueError(f"unknown browser profile: {profile_name}")
+        port = int(provider.get("debug_port") or 9222)
+        started = time.time()
+        try:
+            reply = BrowserProvider(profile, port=port).ask(message)
+        except BrowserUnavailable as exc:
+            self.log.add("model", f"browser provider unavailable: {exc}", "error")
+            raise ValueError(f"browser provider unavailable: {exc}") from exc
+        elapsed = round((time.time() - started) * 1000)
+        if not reply.strip():
+            raise ValueError("the browser provider returned an empty answer")
+        face = None
+        marker = "[face:"
+        if marker in reply:
+            start = reply.rindex(marker)
+            end = reply.find("]", start)
+            if end > start:
+                face = reply[start + len(marker):end].strip()
+                reply = (reply[:start] + reply[end + 1:]).strip()
+        self.chat_history.append({"role": "user", "content": message})
+        self.chat_history.append({"role": "assistant", "content": reply})
+        self.log.add("model", f"{provider.get('label') or provider.get('id')} (browser) "
+                              f"replied in {elapsed} ms", "info")
+        return {"reply": reply, "face": face, "provider": provider.get("id"), "ms": elapsed,
+                "transport": "browser"}
+
     def chat(self, message):
         provider = self._provider()
         if not provider:
             raise ValueError("no model provider configured; add one in the dashboard")
+        if (provider.get("kind") or "").lower() == "browser":
+            return self._chat_through_browser(provider, message)
         base = (provider.get("base_url") or "").rstrip("/")
         if not base:
             raise ValueError("active provider has no base_url")

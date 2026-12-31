@@ -251,6 +251,31 @@ class BridgeSecurityTest(unittest.TestCase):
         self.assertEqual(status, 409)
         self.assertIn(b"serial", body)
 
+    # ------------------------------------------------------------------ B14
+    def test_b14_browser_provider_without_a_browser_fails_cleanly(self):
+        # The no-API-key path names a DevTools port. When no Chrome is there the
+        # bridge must say so, not hang and not pretend it answered.
+        models = {"active": "web", "providers": [
+            {"id": "web", "kind": "browser", "profile": "generic", "debug_port": 9}]}
+        status, _ = self.request("POST", "/api/models", {"models": models})
+        self.assertEqual(status, 200)
+        started = time.time()
+        status, body = self.request("POST", "/api/chat", {"message": "hello"})
+        self.assertEqual(status, 400)
+        self.assertIn(b"browser provider unavailable", body)
+        self.assertLess(time.time() - started, 20)
+
+    def test_b14b_browser_provider_probe_reports_the_port(self):
+        models = {"active": "web", "providers": [
+            {"id": "web", "kind": "browser", "profile": "generic", "debug_port": 9}]}
+        self.request("POST", "/api/models", {"models": models})
+        status, body = self.request("POST", "/api/models/probe", {"id": "web"})
+        self.assertEqual(status, 200)
+        payload = json.loads(body)
+        self.assertFalse(payload["probe"]["ok"])
+        self.assertEqual(payload["probe"]["transport"], "browser")
+        self.assertIn("9", str(payload["probe"]["debug_port"]))
+
     # ------------------------------------------------------------------ B13
     def test_b13_unknown_api_and_traversal(self):
         status, _ = self.request("GET", "/api/does-not-exist")

@@ -85,6 +85,7 @@ changed and the dashboard is stale, and the test suite runs it.
 | to robot | `SECURITY ON\|OFF\|STATUS\|RESET`, `SECURITY THRESHOLD <1-100>` | |
 | to robot | 1025-byte packet: type byte (0 player / 1 lyrics) + 1024-byte XBM | MEDIA frame |
 | serial only | `INFO`, `HELP`, `WIFI <ssid>\|<password>`, `WIFI CLEAR` | over UDP these are "ERR unknown command" |
+| providers | OpenAI-compatible `base_url` + `api_key_env`, or `"kind": "browser"` to drive a logged-in Chrome over the DevTools port | the bridge builds the request or drives the page; no key in the repository |
 | pairing | `AUDIOHOST <ip> <port>`, then `AUTH2 <nonce> <hmac> <command>` | the bridge builds the `AUTH2` MAC when you set a token |
 | to robot | `STATUS` (proposed, not in v0.9.0) | the bridge asks every poll; if a firmware answers with JSON it is merged into telemetry and shown in the dashboard with no code change |
 

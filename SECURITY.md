@@ -190,6 +190,10 @@ that host. It has no camera, no motors and no internet account of its own.
 - **Denial of service is not fully preventable.** A LAN attacker can flood the
   device and slow the face down; packet work per pass is bounded and the lockout
   is per address, but a flood still costs Wi-Fi airtime.
+- **A browser provider's Chrome profile is a credential.** The no-API-key path
+  drives a logged-in Chrome; its `--user-data-dir` holds live session cookies
+  for the sites the owner is signed into. Keep it outside the repository, and
+  treat a copy of it like a password.
 - **The host bridge drives real credentials.** Its security is the security of
   the machine it runs on: keep it on `127.0.0.1` unless you mean to expose it,
   and keep the token out of screenshots and chat.

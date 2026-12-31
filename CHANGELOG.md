@@ -85,6 +85,14 @@ The Android controller is rebuilt from this source (`android/dist/`), so the APK
 that ships with the branch speaks AUTH2. It is still debug-signed and has not
 been run against a robot.
 
+The **no-API-key path is built**: `dashboard/server/browser_provider.py` drives a
+Chrome the owner started with `--remote-debugging-port` over the DevTools
+protocol (open the page, type the prompt, submit, wait for the site to stop
+generating, read the answer, stream it in chunks), and `/api/chat` accepts a
+provider with `"kind": "browser"`. It is tested against a real headless Chrome;
+no real site has been driven yet, and the Chrome profile is a credential that
+stays outside the repository.
+
 Tooling:
 
 - **CI runs every native test and every Python test**, not just `test_core`:
