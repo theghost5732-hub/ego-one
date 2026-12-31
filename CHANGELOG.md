@@ -72,6 +72,10 @@ window, expiry, attempt limit, rate limit and that the token only ever comes
 from the device RNG) and `tests/test_ota_tool.py` (5 tests: `tools/ota/sign.py`
 produces a manifest that verifies under the device's own rule).
 
+The Android controller is rebuilt from this source (`android/dist/`), so the APK
+that ships with the branch speaks AUTH2. It is still debug-signed and has not
+been run against a robot.
+
 Tooling:
 
 - **CI runs every native test and every Python test**, not just `test_core`:

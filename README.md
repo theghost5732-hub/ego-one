@@ -11,11 +11,11 @@ the screen or drive the speaker. Read `docs/migration-1.5.1-to-1.5.2.md` and
 repository passes, and the source-level regression tests pass. The author is
 testing it on real hardware now, so expect rough edges.
 
-> **التطبيق محتاج بناء APK قبل الاستخدام، التعديل لم يُختبر.** The Android app's
-> frame changed again in v1.5.2 (AUTH2). That edit has **not been compiled or
-> tested**: there is no Android SDK on the machine where it was made. Build an
-> APK (`android/build_apk.sh`) and run one command against a real robot before
-> treating the app as working. The APK in `android/dist/` predates 1.5.2.
+> **v1.5.2: the Android APK is rebuilt, not yet run on a phone.** The app now
+> sends `AUTH2 a1 <nonce> <hmac> <command>` and keeps the pairing token off the
+> wire. `android/dist/` was built from this source and the dex carries the new
+> frame, but nobody has installed it and commanded a robot: do that once before
+> treating the app as working.
 
 ## What it does (v0.9.0)
 

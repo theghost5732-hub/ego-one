@@ -178,8 +178,8 @@ that host. It has no camera, no motors and no internet account of its own.
   This is an **open item**: a release build needs a release keystore, which
   belongs to the account owner and is not in this repository. Until then, treat
   the APK as a development artifact and install it only on your own phone. The
-  APK in `android/dist/` was built before v1.5.2 and still speaks the old
-  envelope, so it cannot command a 1.5.2 robot: rebuild it (`android/build_apk.sh`).
+  APK in `android/dist/` is rebuilt for v1.5.2 and speaks AUTH2, but it has not
+  been run against a robot.
 - **The MQTT broker sees the command traffic.** TLS ends at the broker. Since
   v1.5.2 the payload carries a nonce and a MAC rather than the token, so the
   broker cannot impersonate the host or the robot with what it sees; it can
@@ -211,9 +211,9 @@ code did not have.
 - **OTA and pairing.** The signed-OTA logic, the TLS root CA path and the
   pairing flow are covered by host-side tests only. No board has run an OTA or a
   pairing in this release.
-- **The Android app.** The AUTH2 change in `NativeBridge.java` has **not been
-  compiled**: there is no Android SDK where it was written. Build an APK and run
-  one command against a real robot before treating the app as working.
+- **The Android app on a device.** The AUTH2 change compiles (the APK in
+  `android/dist/` was built from it and the dex carries the new frame), but no
+  phone has installed it and commanded a robot yet.
 - **MQTT and WebSocket over TLS.** Covered by host tests and the fake broker;
   not exercised against a hosted broker with a real certificate chain on the
   device.

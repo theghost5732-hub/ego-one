@@ -1,13 +1,16 @@
 # EGO One controller (Android)
 
-> **التطبيق محتاج بناء APK قبل الاستخدام، التعديل لم يُختبر.**
+> **v1.5.2: built, not yet run against a robot.**
 >
-> The Android app's frame changed in v1.5.2: it now sends
-> `AUTH2 <nonce> <hmac> <command>` and no longer puts the pairing token on the
-> wire. That edit has **not been compiled or tested**: there is no Android SDK on
-> the machine where it was made. Build an APK (`android/build_apk.sh`) and run
-> one command against a real robot before treating the app as working. The APK
-> committed under `android/dist/` predates this change.
+> The app now sends `AUTH2 a1 <nonce> <hmac> <command>` and never puts the
+> pairing token on the wire. The APK in `dist/` was rebuilt from this source
+> (JDK 17, build-tools 34.0.0, platform android-35) and the compiled
+> `classes.dex` contains the AUTH2 frame with the app's client id. What has
+> **not** happened: nobody has installed it and commanded a robot. Do that once
+> before treating it as working.
+>
+> The APK is still signed with the Android debug key (`build_apk.sh`), so its
+> signature proves nothing; see "What is NOT protected" in `../SECURITY.md`.
 
 The dashboard from `../dashboard/web`, bundled in a WebView, with a native UDP bridge
 so the phone can talk to the robot on its own, with no PC in the middle.
