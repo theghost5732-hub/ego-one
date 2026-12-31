@@ -87,9 +87,19 @@ public class NativeBridge {
         return out.toString();
     }
 
+    /** Last nonce this app sent. The device refuses anything not strictly above
+     *  the highest one it has accepted, and it keeps that floor across a reboot. */
+    private long nonce = 0;
+
+    private synchronized long nextNonce() {
+        long now = System.currentTimeMillis() / 1000L;
+        nonce = Math.max(now, nonce + 1);
+        return nonce;
+    }
+
     private String frame(String token, String command) {
         if (token != null && !token.isEmpty()) {
-            return "AUTH " + token + " " + command;
+            return "AUTH " + token + " " + nextNonce() + " " + command;
         }
         return command;
     }

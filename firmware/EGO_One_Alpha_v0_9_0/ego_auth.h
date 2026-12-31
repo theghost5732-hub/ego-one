@@ -76,6 +76,15 @@ class LanAuth {
   uint32_t failures() const { return failures_; }
   uint32_t lastNonce() const { return lastNonce_; }
   bool haveNonce() const { return haveNonce_; }
+
+  // The last accepted nonce is worth keeping across a reboot: without a floor,
+  // a frame captured before the restart is replayable after it. The sketch
+  // saves nonceFloor() to NVS (throttled) and calls setNonceFloor() at boot.
+  void setNonceFloor(uint32_t nonce);
+  uint32_t nonceFloor() const { return lastNonce_; }
+
+  // Clears the lockout and the failure count. Deliberately keeps the nonce
+  // floor: a reconnect must not reopen the replay window.
   void reset();
 
   const Policy& policy() const { return policy_; }

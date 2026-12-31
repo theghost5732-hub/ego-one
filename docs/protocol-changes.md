@@ -95,3 +95,40 @@ the owner's API key to it.
 lives in `dashboard/config/secrets.json` with mode 0600. Existing installs are
 migrated on first start: the old `token` field is read once and rewritten into
 the secrets file.
+
+## 8. Every AUTH frame needs a nonce (all clients)
+
+`AUTH <token> <nonce> <command>` is the only accepted form. A two-field
+`AUTH <token> <command>` is now `MALFORMED` and counts as a failure, so a client
+that was not updated will lock itself out after five frames.
+
+* **Dashboard bridge** (`ego_bridge.py`): the nonce starts at the wall clock in
+  seconds, rises by one per frame, and is written to `config/secrets.json` every
+  64 frames, so a restart (or a clock that jumps backwards) cannot rewind it into
+  the robot's floor.
+* **Android app** (`NativeBridge.java`): `max(epoch seconds, last + 1)`.
+* Any other client: send a nonce that only ever goes up, and on a `REPLAY`
+  answer retry once with a higher value.
+
+Two clients share one counter space. If both send in the same second, the second
+frame is refused as a replay and the client retries with a higher nonce. A
+per-client nonce space (`AUTH <token> <client> <nonce> <command>`) is the clean
+fix if a third client ever appears.
+
+## 9. The device keeps its replay floor across a reboot
+
+The highest accepted nonce is stored in NVS (`ego-auth`/`nonce`) every 30 s or
+every 64 accepted commands and restored at boot. `PAIRFORGET` clears it with the
+token.
+
+Consequence for a client: after the robot reboots, the first frame must carry a
+nonce above the last one the robot accepted before the reboot, not merely above
+what the client last sent. Epoch-second seeding does this for free; a client that
+counts from zero will be refused until it catches up.
+
+## 10. The bridge pins Origin to its own port
+
+`Origin` must name `127.0.0.1`/`localhost`/the bind address **and the bridge's
+own port**. `http://127.0.0.1:3000` (another local dev server) is refused with
+403. POST bodies over 256 KB are refused with 413 before they are read, and a
+body read times out after 10 s.

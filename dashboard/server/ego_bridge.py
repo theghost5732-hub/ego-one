@@ -56,6 +56,11 @@ TOKEN_FILE = ROOT / "config" / "api-token"       # 0600, the dashboard access to
 # Hosts a model provider may point at without the owner adding one explicitly.
 # Anything else needs --provider-host, so a request cannot choose its own
 # destination and walk off with the API key.
+# A request body larger than this is refused before it is read, so a
+# Content-Length lie cannot park a handler thread on a socket read.
+MAX_BODY_BYTES = 256 * 1024
+BODY_READ_TIMEOUT_S = 10
+
 DEFAULT_PROVIDER_HOSTS = {
     "api.openai.com",
     "api.anthropic.com",
@@ -273,6 +278,17 @@ class Bridge:
         self.lock = threading.RLock()
         self.config = self._load_config()
         self.secrets = self._load_secrets()
+        # Every authorized frame carries a nonce that only ever goes up, so a
+        # captured frame cannot be replayed. It starts at the wall clock (so it
+        # rises across restarts and robot reboots) and never goes below the
+        # last value written to the secrets file, so a clock that jumps back
+        # cannot rewind it into the robot's replay floor.
+        try:
+            stored_nonce = int(self.secrets.get("nonce") or 0)
+        except (TypeError, ValueError):
+            stored_nonce = 0
+        self.nonce = max(int(time.time()), stored_nonce + 1)
+        self.nonce_saved = self.nonce
         self.robot_ip = args.robot or self.config.get("robot_ip") or ""
         self.udp_port = args.udp_port
         self.speaker_port = args.speaker_udp_port
@@ -306,10 +322,6 @@ class Bridge:
 
         # Every /api request needs this token; it lives in a 0600 file.
         self.api_token, self.token_generated = load_api_token(getattr(args, "api_token", None))
-        # Every authorized frame carries a nonce that only ever goes up, so a
-        # captured frame cannot be replayed. Starting from the wall clock means
-        # it keeps rising across bridge restarts and robot reboots.
-        self.nonce = int(time.time())
         extra_hosts = {str(h).strip().lower() for h in (getattr(args, "provider_host", None) or [])}
         self.allowed_provider_hosts = set(DEFAULT_PROVIDER_HOSTS) | extra_hosts
         # The Host header and Origin must name this machine, which stops DNS
@@ -345,7 +357,10 @@ class Bridge:
 
     def save_secrets(self):
         SECRETS.parent.mkdir(parents=True, exist_ok=True)
-        SECRETS.write_text(json.dumps({"robot_token": self.token}, indent=2), encoding="utf-8")
+        data = dict(self.secrets or {})
+        data["robot_token"] = self.token
+        data["nonce"] = int(self.nonce)
+        SECRETS.write_text(json.dumps(data, indent=2), encoding="utf-8")
         try:
             os.chmod(SECRETS, 0o600)
         except Exception:
@@ -382,6 +397,11 @@ class Bridge:
     def _frame(self, command):
         if self.token:
             self.nonce += 1
+            # Keep the replay floor on disk, but not once per frame: every 64
+            # frames is enough to survive a restart and costs one small write.
+            if self.nonce - self.nonce_saved >= 64:
+                self.save_secrets()
+                self.nonce_saved = self.nonce
             return f"AUTH {self.token} {self.nonce} {command}"
         return command
 
@@ -802,6 +822,10 @@ class Bridge:
 # ------------------------------------------------------------------------ http
 
 
+class BodyTooLarge(Exception):
+    """A declared body too big to be read at all."""
+
+
 class Handler(BaseHTTPRequestHandler):
     bridge: Bridge = None
     server_version = "EGO-Bridge/1.0"
@@ -831,8 +855,17 @@ class Handler(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         if not origin:
             return True          # not a browser request: curl, tests, scripts
-        host = (urllib.parse.urlparse(origin).hostname or "").lower()
-        return host in getattr(self.bridge, "allowed_hosts", {"127.0.0.1", "localhost"})
+        parsed = urllib.parse.urlparse(origin)
+        host = (parsed.hostname or "").lower()
+        if host not in getattr(self.bridge, "allowed_hosts", {"127.0.0.1", "localhost"}):
+            return False
+        # The port must be this server's own port: another local web app on a
+        # different port is a different origin and must not drive the bridge.
+        try:
+            port = parsed.port
+        except ValueError:
+            return False
+        return port in (None, self.server.server_address[1])
 
     def _token_ok(self):
         supplied = ""
@@ -870,9 +903,19 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def _body(self):
-        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            raise ValueError("bad Content-Length")
         if not length:
             return {}
+        if length > MAX_BODY_BYTES:
+            raise BodyTooLarge(f"body larger than {MAX_BODY_BYTES} bytes")
+        # A client that promises a body and then stalls must not hold the thread.
+        try:
+            self.connection.settimeout(BODY_READ_TIMEOUT_S)
+        except OSError:
+            pass
         raw = self.rfile.read(length)
         try:
             return json.loads(raw.decode("utf-8"))
@@ -1078,6 +1121,8 @@ class Handler(BaseHTTPRequestHandler):
                 b.send_command(command)
                 return self._json({"ok": True, "sent": command})
             return self._error("unknown endpoint", 404)
+        except BodyTooLarge as exc:
+            return self._error(exc, 413)
         except ValueError as exc:
             return self._error(exc, 400)
         except urllib.error.URLError as exc:

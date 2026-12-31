@@ -36,9 +36,16 @@ that host. It has no camera, no motors and no internet account of its own.
   through `ego::auth::LanAuth`, which compares a fixed 32-character token with
   `ego::constantTimeEqual`. (`sec_tests.cpp` SEC-A, SEC-T.)
 - **No replays.** Every command carries a nonce that must be strictly greater
-  than the last accepted one since boot: `AUTH <token> <nonce> <command>`.
-  A captured frame is refused. (`sec_tests.cpp` SEC-A: 0 of 1000 replays
-  accepted; the v1.4.0 logic accepted 1000 of 1000.)
+  than the last accepted one: `AUTH <token> <nonce> <command>`. A captured frame
+  is refused. (`sec_tests.cpp` SEC-A: 0 of 1000 replays accepted; the v1.4.0
+  logic accepted 1000 of 1000.)
+- **The replay floor survives a reboot.** The device writes the highest accepted
+  nonce to NVS every 30 s, or every 64 accepted commands, and restores it in
+  `setup()`, so a frame captured before a power cut cannot be replayed after it.
+  The gap between two writes is the residual window: at most 64 frames or 30 s
+  of accepted traffic are replayable once, immediately after a reboot.
+  (`attack_hardening.cpp` H4 blocked, H4b measures the bound; before the fix H4
+  broke through.)
 - **Failed authentication locks the channel.** Five failures start a lockout
   that doubles from 2 s to a 30 s cap. (`sec_tests.cpp` SEC-A.)
 - **Unpaired means nearly mute.** A device with no token answers `PING` and
@@ -90,6 +97,14 @@ that host. It has no camera, no motors and no internet account of its own.
   network. TLS on the device needs a certificate provisioning story that does
   not exist yet; until then, run the host on the same machine or put the robot
   on a network you trust, and treat room audio as exposed.
+- **The dashboard bridge trusts the token, not the network.** It requires a
+  32-byte API token on every `/api` call (header, or `?token=` for the event
+  stream), checks `Host` and `Origin` against `127.0.0.1`/`localhost` **on its
+  own port**, requires `application/json` on POST, and refuses a declared body
+  over 256 KB before reading it. Another local web app on a different port is a
+  different origin and is refused. (`test_bridge_attack.py` H10–H20: 12 of 12
+  blocked.) A local process that can read the token file can still use the API;
+  the token is a door key, not a sandbox.
 - **The MQTT broker sees the device token.** TLS ends at the broker, and the
   command payload carries `AUTH <token> ...`. Use a broker you control, or move
   to per-device certificates before pointing the robot at a hosted broker.

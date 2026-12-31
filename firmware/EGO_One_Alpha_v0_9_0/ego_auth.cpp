@@ -73,10 +73,17 @@ void LanAuth::clearToken() {
 }
 
 void LanAuth::reset() {
-  haveNonce_ = false;
-  lastNonce_ = 0;
+  // The nonce floor stays: dropping it on a reconnect would let a captured
+  // frame through again. clearToken() is the only path that resets it.
   failures_ = 0;
   lockUntil_ = 0;
+}
+
+void LanAuth::setNonceFloor(uint32_t nonce) {
+  if (!haveNonce_ || nonce > lastNonce_) {
+    haveNonce_ = true;
+    lastNonce_ = nonce;
+  }
 }
 
 bool LanAuth::locked(uint32_t nowMs) const {

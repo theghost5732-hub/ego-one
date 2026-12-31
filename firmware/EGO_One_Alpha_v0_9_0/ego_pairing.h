@@ -27,8 +27,10 @@
 namespace ego {
 namespace pairing {
 
-constexpr uint32_t kWindowMs = 60000;   // how long the code is valid
-constexpr uint8_t kMaxAttempts = 3;     // wrong codes per window
+constexpr uint32_t kWindowMs = 60000;         // how long the code is valid
+constexpr uint8_t kMaxAttempts = 3;           // wrong codes per window
+constexpr uint32_t kMinWindowGapMs = 30000;   // one window per 30 s per device
+constexpr uint8_t kMaxWindowsPerHour = 10;    // then pairing waits for a reboot
 constexpr size_t kCodeLength = 6;
 constexpr size_t kTokenLength = 32;     // 32 hex chars = 128 bits
 constexpr size_t kTokenCapacity = kTokenLength + 1;
@@ -60,9 +62,13 @@ class Manager {
   bool paired() const { return state_ == State::PAIRED; }
   const char* token() const { return token_; }
 
-  // Opens a pairing window and picks a six-digit code. Returns false when a
-  // device is already paired (rotate the token first, on purpose).
+  // Opens a pairing window and picks a six-digit code. Returns false when the
+  // device is already paired, when the last window was less than
+  // kMinWindowGapMs ago, or when kMaxWindowsPerHour windows were opened since
+  // boot. The gap is what turns a six-digit code from a one-hour search into a
+  // months-long one.
   bool begin(uint32_t nowMs, RandomFn rng);
+  uint32_t cooldownMs(uint32_t nowMs) const;
 
   // Checks the code and, on success, generates the token with `rng`.
   // `tokenOut` receives the 32 hex characters plus a NUL.
@@ -80,6 +86,8 @@ class Manager {
   char code_[kCodeLength + 1];
   char token_[kTokenCapacity];
   uint32_t expiresAt_;
+  uint32_t lastWindowAt_;
+  uint8_t windowsOpened_;
   uint8_t attempts_;
 };
 

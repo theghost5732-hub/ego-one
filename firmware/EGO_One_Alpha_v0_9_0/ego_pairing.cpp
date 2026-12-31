@@ -38,7 +38,8 @@ const char* resultName(Result result) {
   return "unknown";
 }
 
-Manager::Manager() : state_(State::UNPAIRED), expiresAt_(0), attempts_(0) {
+Manager::Manager()
+    : state_(State::UNPAIRED), expiresAt_(0), lastWindowAt_(0), windowsOpened_(0), attempts_(0) {
   code_[0] = '\0';
   token_[0] = '\0';
 }
@@ -52,8 +53,20 @@ bool Manager::restore(const char* token) {
   return true;
 }
 
+uint32_t Manager::cooldownMs(uint32_t nowMs) const {
+  if (windowsOpened_ >= kMaxWindowsPerHour) return 0xffffffffu;   // until reboot
+  if (windowsOpened_ == 0) return 0;
+  const int32_t since = (int32_t)(nowMs - lastWindowAt_);
+  if (since >= (int32_t)kMinWindowGapMs) return 0;
+  return (uint32_t)(kMinWindowGapMs - (uint32_t)since);
+}
+
 bool Manager::begin(uint32_t nowMs, RandomFn rng) {
   if (state_ == State::PAIRED) return false;
+  if (windowsOpened_ >= kMaxWindowsPerHour) return false;
+  if (windowsOpened_ > 0 && (int32_t)(nowMs - lastWindowAt_) < (int32_t)kMinWindowGapMs) {
+    return false;
+  }
   const uint32_t value = rng ? rng() : 0u;
   // 100000..999999: always six digits, no leading zero to lose on a display.
   const uint32_t code = 100000u + (value % 900000u);
@@ -65,6 +78,8 @@ bool Manager::begin(uint32_t nowMs, RandomFn rng) {
   code_[5] = (char)('0' + code % 10u);
   code_[6] = '\0';
   expiresAt_ = nowMs + kWindowMs;
+  lastWindowAt_ = nowMs;
+  ++windowsOpened_;
   attempts_ = 0;
   state_ = State::AWAITING_CONFIRM;
   return true;
@@ -128,6 +143,8 @@ void Manager::forget() {
   code_[0] = '\0';
   token_[0] = '\0';
   attempts_ = 0;
+  windowsOpened_ = 0;
+  lastWindowAt_ = 0;
 }
 
 }  // namespace pairing

@@ -245,6 +245,15 @@ uint32_t audioPacketsDropped = 0;
 // "AUTH <token 32 hex> <nonce> <command>" with a nonce that never repeats.
 ego::auth::LanAuth lanAuth;
 ego::pairing::Manager pairing;
+// The last accepted nonce is saved at most every 30 s, so a captured frame
+// cannot be replayed after a reboot (see docs/protocol-changes.md).
+static uint32_t lastNonceSaveAt = 0;
+static uint32_t lastNonceSaved = 0;
+// At most this many accepted commands may sit between two NVS writes of the
+// nonce floor. One NVS write per 64 commands keeps flash wear negligible
+// (100k erase cycles) while capping the post-reboot replay window.
+static const uint32_t kNonceSaveStride = 64;
+static void egoPersistNonceFloor(uint32_t now);
 uint32_t unpairedCommandsDropped = 0;
 bool speakerI2sReady = false;
 bool speakerStreamActive = false;
@@ -313,10 +322,6 @@ static int8_t securityWindowLastRssi = -127;
 static inline int egoMaxInt(int a, int b) { return (a > b) ? a : b; }
 static inline size_t egoMinSize(size_t a, size_t b) { return (a < b) ? a : b; }
 static inline uint16_t egoMinU16(uint16_t a, uint16_t b) { return (a < b) ? a : b; }
-static float smoothApproach(float current, float target, float factor) {
-  return current + (target - current) * factor;
-}
-
 static const char* stateName(EgoState state) {
   switch (state) {
     case EgoState::BOOTING: return "BOOTING";
@@ -393,6 +398,20 @@ static void egoRenderNotifyOverlay();
 static void egoJoinArgs(const ego::Command& cmd, size_t from, char* out, size_t cap);
 static bool egoOtaVerify(const uint8_t digest[32], const uint8_t* signature, size_t signatureLength, void* context);
 static void egoOtaRun(const char* url);
+static void egoPersistNonceFloor(uint32_t now) {
+  const uint32_t floor = lanAuth.nonceFloor();
+  if (floor == lastNonceSaved) return;
+  // Two triggers: 30 s of wall time, or kNonceSaveStride accepted commands.
+  // The stride is what bounds the replay window across a reboot: without it a
+  // frame captured seconds before the power cut could be replayed after it.
+  const bool strideDue = (uint32_t)(floor - lastNonceSaved) >= kNonceSaveStride;
+  if (!strideDue && lastNonceSaveAt != 0 && (uint32_t)(now - lastNonceSaveAt) < 30000u) return;
+  preferences.begin("ego-auth", false);
+  preferences.putUInt("nonce", floor);
+  preferences.end();
+  lastNonceSaveAt = now;
+  lastNonceSaved = floor;
+}
 static void egoOtaStatus();
 static void egoOtaConfirm();
 static void egoOtaBootCheck(uint32_t now);
@@ -1045,6 +1064,7 @@ void processUdpCommand(const char* command, const IPAddress& sender) {
   const char* inner = nullptr;
   const ego::auth::Result result = lanAuth.authorizeLine(command, millis(), &inner);
   if (result == ego::auth::Result::OK) {
+    egoPersistNonceFloor(millis());
     processHostCommand(inner);
     return;
   }
@@ -1058,6 +1078,11 @@ void processSerialCommand(const char* command) {
     // needing a code from its own display; it must never be reachable over the
     // network, which is why it lives here and not in processHostCommand.
     lanAuth.clearToken();
+    lanAuth.setNonceFloor(0);
+    lastNonceSaved = 0;
+    preferences.begin("ego-auth", false);
+    preferences.remove("nonce");
+    preferences.end();
     pairing.forget();
     pairToken[0] = '\0';
     preferences.begin("ego-auth", false);
@@ -2420,6 +2445,7 @@ static void egoMqttHandleIncoming() {
       const char* inner = nullptr;
       const ego::auth::Result result = lanAuth.authorizeLine(publish.payload, millis(), &inner);
       if (result == ego::auth::Result::OK) {
+        egoPersistNonceFloor(millis());
         processHostCommand(inner);
       } else {
         unpairedCommandsDropped++;
@@ -2577,6 +2603,7 @@ static void egoWsHandleIncoming() {
     const char* inner = nullptr;
     const ego::auth::Result result = lanAuth.authorizeLine(frame.payload, millis(), &inner);
     if (result == ego::auth::Result::OK) {
+      egoPersistNonceFloor(millis());
       processHostCommand(inner);
     } else {
       unpairedCommandsDropped++;
@@ -2942,6 +2969,8 @@ void setup() {
     strncpy(pairToken, storedToken.c_str(), sizeof(pairToken) - 1);
     pairToken[32] = '\0';
     pairing.restore(pairToken);
+    lanAuth.setNonceFloor(preferences.getUInt("nonce", 0));
+    lastNonceSaved = lanAuth.nonceFloor();
     Serial.println("[AUTH] paired token restored from NVS");
   } else {
     pairToken[0] = '\0';
