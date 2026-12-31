@@ -67,7 +67,7 @@ changed and the dashboard is stale, and the test suite runs it.
   vLLM, OpenAI...). If the model ends its reply with `[face:happy]`, the bridge strips the
   tag and sends `EMOTION happy 92` to the robot.
 * **Logs** - the real protocol stream: outgoing commands, `PONG` replies, raw serial lines.
-* **Link** - robot IP, pairing token, LAN discovery by broadcast `PING`, serial port,
+* **Link** - robot IP, pairing token, LAN discovery by mDNS (`_ego._tcp`) and broadcast `PING`, serial port,
   Wi-Fi credentials (serial-only), signed OTA, battery, firmware capability report.
 * **Robot** - SLEEP / WAKE, NOTIFY, TIMER ADD|LIST|CLEAR, PERSONA, MOOD SET, MQTT ON|OFF
   and TOKEN ROTATE (serial-only, with the warning that it evicts every paired host).
@@ -160,7 +160,7 @@ dashboard/
   has no way to read back what the OLED shows, so the dashboard says which it is.
 * A command over UDP gets no acknowledgement in v0.9.0. "أُرسل · غير مؤكد" is the
   honest state until the serial `INFO` line confirms the expression.
-* Discovery uses a broadcast `PING`; a network that blocks broadcast, or a robot that
+* Discovery asks mDNS for `_ego._tcp.local` and also broadcasts a `PING`; a network that blocks multicast and broadcast, or a robot that
   is already paired to another host, will not answer.
 
 ## What this dashboard does, and what still needs the real board

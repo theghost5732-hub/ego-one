@@ -52,6 +52,11 @@ Fixed:
   handshake is attempted while the microphone or speaker is running. A TLS
   `connect()` still blocks for up to 2 s: a fully non-blocking client needs a
   different TLS stack.
+- **The bridge ignored mDNS.** The robot advertises `_ego._tcp.local` (with an
+  `id` TXT record and no version), but `discover()` only broadcast a `PING`, so
+  a name never appeared and multicast-only networks found nothing. Discovery now
+  asks mDNS first and merges the PING sweep, with a small DNS codec and no new
+  dependency.
 - **The WebSocket client verified its host with the MQTT broker's root CA.**
   The dashboard host and the broker are different servers. `EGO_WS_ROOT_CA` is
   now its own setting and falls back to `EGO_MQTT_ROOT_CA` when you leave it

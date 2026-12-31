@@ -123,6 +123,150 @@ STREAM_TAG_BYTES = 8
 MEDIA_PAYLOAD_BYTES = 1024
 
 
+# ------------------------------------------------------------------- mDNS
+# The firmware advertises itself as `_ego._tcp.local` with an `id` TXT record
+# (egoMdnsStart() in the sketch). Until v1.5.2 the bridge ignored that and only
+# broadcast a PING, which does not cross a subnet and gives no name. This is a
+# small DNS codec over the standard mDNS group: no dependency, and the parser is
+# tested on its own in dashboard/tests/test_bridge_mdns.py.
+MDNS_GROUP = "224.0.0.251"
+MDNS_PORT = 5353
+MDNS_SERVICE = "_ego._tcp.local"
+
+
+def build_mdns_query(name=MDNS_SERVICE, txid=0):
+    """One PTR question for `name`, with the unicast-response bit set."""
+    labels = name.rstrip(".").split(".")
+    question = b"".join(bytes([len(label)]) + label.encode("utf-8") for label in labels) + b"\x00"
+    # type PTR (12), class IN (1) with the QU bit, so a responder answers us
+    # directly instead of multicasting to the whole group.
+    question += (12).to_bytes(2, "big") + (0x8001).to_bytes(2, "big")
+    header = txid.to_bytes(2, "big") + (0x0000).to_bytes(2, "big")  # flags: standard query
+    header += (1).to_bytes(2, "big") + (0).to_bytes(2, "big")       # 1 question
+    header += (0).to_bytes(2, "big") + (0).to_bytes(2, "big")       # no answers
+    return header + question
+
+
+def _read_name(data, offset):
+    """Decode a DNS name, following compression pointers. Returns (name, next)."""
+    labels = []
+    jumps = 0
+    next_offset = None
+    while offset < len(data):
+        length = data[offset]
+        if length == 0:
+            offset += 1
+            break
+        if length & 0xC0 == 0xC0:
+            if offset + 1 >= len(data):
+                raise ValueError("truncated pointer")
+            pointer = ((length & 0x3F) << 8) | data[offset + 1]
+            if next_offset is None:
+                next_offset = offset + 2
+            jumps += 1
+            if jumps > 8:
+                raise ValueError("compression loop")
+            offset = pointer
+            continue
+        offset += 1
+        if offset + length > len(data):
+            raise ValueError("truncated label")
+        labels.append(data[offset:offset + length].decode("utf-8", "replace"))
+        offset += length
+    return ".".join(labels), (next_offset if next_offset is not None else offset)
+
+
+def parse_mdns_response(data):
+    """Every {name, ip, port} the packet describes. Never raises on bad input."""
+    hosts = []
+    try:
+        if len(data) < 12:
+            return hosts
+        qdcount = int.from_bytes(data[4:6], "big")
+        ancount = int.from_bytes(data[6:8], "big")
+        offset = 12
+        for _ in range(qdcount):
+            _, offset = _read_name(data, offset)
+            offset += 4
+        records = []
+        for _ in range(ancount):
+            name, offset = _read_name(data, offset)
+            if offset + 10 > len(data):
+                break
+            rtype = int.from_bytes(data[offset:offset + 2], "big")
+            offset += 8                       # type, class, ttl
+            length = int.from_bytes(data[offset:offset + 2], "big")
+            offset += 2
+            rdata_offset = offset
+            offset += length
+            if offset > len(data):
+                break
+            records.append((name, rtype, rdata_offset, length))
+        # A/AAAA give the address; SRV gives the port and the target host.
+        addresses = {}
+        ports = {}
+        for name, rtype, start, length in records:
+            if rtype == 1 and length == 4:
+                addresses[name.lower()] = ".".join(str(b) for b in data[start:start + 4])
+            elif rtype == 28 and length == 16:
+                import ipaddress
+                addresses[name.lower()] = str(ipaddress.IPv6Address(data[start:start + 16]))
+            elif rtype == 33 and length >= 6:
+                port = int.from_bytes(data[start + 4:start + 6], "big")
+                target, _ = _read_name(data, start + 6)
+                ports[target.lower()] = port
+        for name in ports:
+            if name in addresses:
+                hosts.append({"name": name, "ip": addresses[name], "port": ports[name]})
+        # An A record with no SRV still names a device.
+        for name, ip in addresses.items():
+            if not any(h["name"] == name for h in hosts):
+                hosts.append({"name": name, "ip": ip, "port": None})
+    except (ValueError, IndexError, UnicodeDecodeError):
+        return hosts
+    return hosts
+
+
+def mdns_socket():
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
+        sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 1)
+    except OSError:
+        pass
+    return sock
+
+
+def mdns_discover(timeout=1.5, socket_factory=mdns_socket, group=MDNS_GROUP, port=MDNS_PORT):
+    """Ask the mDNS group for `_ego._tcp` and collect what answers."""
+    sock = socket_factory()
+    found = []
+    try:
+        sock.sendto(build_mdns_query(), (group, port))
+        deadline = time.time() + max(0.1, timeout)
+        while True:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                break
+            sock.settimeout(remaining)
+            try:
+                data, _ = sock.recvfrom(4096)
+            except socket.timeout:
+                break
+            except OSError:
+                break
+            for host in parse_mdns_response(data):
+                if not any(h["ip"] == host["ip"] for h in found):
+                    found.append(host)
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+    return found
+
+
 def stream_key(robot_token, boot_id):
     """HMAC-SHA256(key=the 32 token characters, message=boot id big endian)."""
     if not robot_token:
@@ -606,9 +750,28 @@ class Bridge:
         self.log.add("udp", f"← STATUS {payload}", "rx")
         return True
 
-    def discover(self, seconds=2.0):
-        """Broadcast PING; collect every device that answers."""
+    def discover(self, seconds=2.0, mdns=True):
+        """Find robots by mDNS and by broadcast PING, and merge the answers.
+
+        mDNS gives a name (`ego-one.local`) and works across a routed network
+        where broadcast does not; the PING sweep still catches a robot whose
+        mDNS failed to start or a network that drops multicast.
+        """
         found = {}
+        if mdns:
+            try:
+                for host in mdns_discover(timeout=min(1.5, seconds / 2.0)):
+                    found[host["ip"]] = {
+                        "ip": host["ip"],
+                        "version": None,
+                        "name": host.get("name"),
+                        "port": host.get("port"),
+                        "source": "mdns",
+                        "raw": None,
+                    }
+                    self.log.add("mdns", f"← {host.get('name')} at {host['ip']}", "rx")
+            except OSError as exc:
+                self.log.add("mdns", f"mDNS query failed: {exc}", "error")
         self.udp.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         try:
             self.udp.sendto(b"PING", ("255.255.255.255", self.udp_port))
@@ -625,9 +788,13 @@ class Bridge:
             text = data.decode("utf-8", "replace").strip()
             if text.startswith("PONG"):
                 parts = text.split()
+                existing = found.get(addr[0], {})
                 found[addr[0]] = {
                     "ip": addr[0],
                     "version": parts[2] if len(parts) > 2 else None,
+                    "name": existing.get("name"),
+                    "port": existing.get("port"),
+                    "source": "mdns+ping" if existing else "ping",
                     "raw": text,
                 }
                 self.log.add("udp", f"← {text} from {addr[0]}", "rx")
