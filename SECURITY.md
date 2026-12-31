@@ -96,6 +96,11 @@ that host. It has no camera, no motors and no internet account of its own.
   signed, and a stalled connection is cut off after 180 s; a short image is
   refused. Before v1.5.2 the loop ran until the server closed the connection, so
   a keep-alive server froze the face. (`tests/test_sec_static.py` S41.)
+- **Each TLS client verifies its own server.** The MQTT broker, the WebSocket
+  dashboard host and the OTA host each have their own root CA setting
+  (`EGO_MQTT_ROOT_CA`, `EGO_WS_ROOT_CA`, `EGO_OTA_ROOT_CA`); the WebSocket client
+  used to be handed the broker's CA, which proves the wrong server.
+  (`tests/test_sec_static.py` S36 and S42.)
 - **OTA verifies the server certificate.** The download uses a
   `WiFiClientSecure` built with `EGO_OTA_ROOT_CA` from `secrets.h`; with no CA
   configured, OTA refuses to start, and plain `http://` is refused outright.

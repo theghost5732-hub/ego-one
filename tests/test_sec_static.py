@@ -166,6 +166,18 @@ class S38SecurityDocIsTrue(unittest.TestCase):
         self.assertIn('SECURITY.md', SECURITY) if False else None
 
 
+class S42WebSocketUsesItsOwnCa(unittest.TestCase):
+    """The 1.5.2 defect: the WebSocket client verified the dashboard host with
+    the MQTT broker's root CA, which is a different server."""
+
+    def test_ws_client_uses_the_ws_ca(self):
+        self.assertIn('wsClient.setCACert(EGO_WS_ROOT_CA);', CODE)
+        self.assertNotIn('wsClient.setCACert(EGO_MQTT_ROOT_CA);', CODE)
+        self.assertIn('#define EGO_WS_ROOT_CA EGO_MQTT_ROOT_CA', CODE)
+        example = module('secrets.h.example')
+        self.assertIn('EGO_WS_ROOT_CA', example)
+
+
 class S39AudioHostRegression(unittest.TestCase):
     """The 1.5.2 defect: AUDIOHOST parsed the address and never stored it."""
 

@@ -132,6 +132,12 @@ static const char EGO_MQTT_ROOT_CA[] = "";
 #ifndef EGO_WS_ENABLED
 #define EGO_WS_ENABLED 0
 #endif
+// v1.5.2: the WebSocket client used to verify the host with the *MQTT broker's*
+// root CA, which is a different server. It now has its own CA and falls back to
+// the MQTT one only when you leave it undefined, which is the old behaviour.
+#ifndef EGO_WS_ROOT_CA
+#define EGO_WS_ROOT_CA EGO_MQTT_ROOT_CA
+#endif
 #if !EGO_WS_ENABLED
 #define EGO_WS_HOST ""
 #define EGO_WS_PORT 0
@@ -2690,7 +2696,7 @@ static void egoWsSend(const char* text) {
 static bool egoWsConnect() {
   if (!wsEnabled || WiFi.status() != WL_CONNECTED) return false;
   if (strlen(EGO_WS_HOST) == 0 || EGO_WS_PORT == 0) return false;
-  wsClient.setCACert(EGO_MQTT_ROOT_CA);
+  wsClient.setCACert(EGO_WS_ROOT_CA);
   wsClient.setTimeout(6);
   if (!wsClient.connect(EGO_WS_HOST, EGO_WS_PORT)) {
     Serial.println("[WS] TLS connect failed");

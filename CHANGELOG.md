@@ -43,6 +43,10 @@ Fixed:
 - **The OTA download loop could hang `loop()` forever.** It ran until the server
   closed the connection. It now stops at the size the manifest signed, refuses a
   short image, and gives up after 180 s.
+- **The WebSocket client verified its host with the MQTT broker's root CA.**
+  The dashboard host and the broker are different servers. `EGO_WS_ROOT_CA` is
+  now its own setting and falls back to `EGO_MQTT_ROOT_CA` when you leave it
+  undefined, so existing `secrets.h` files keep working.
 - **`test_stream.cpp` did not compile without `<ctime>`.** Added.
 - **`.gitignore` had committed merge-conflict markers.** Cleaned; the polyglot
   build directories are gone with the ports.
