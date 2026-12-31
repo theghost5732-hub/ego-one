@@ -72,6 +72,10 @@ Removed:
   tree of v1.5.1 is preserved on the `archive/polyglot` branch; `docs/polyglot.md`
   now says so at the top.
 
+`tools/ota/sign.py` now refuses to sign with a key whose public half is not the
+`EGO_OTA_PUBLIC_KEY` in the sketch, which turns a silent OTA failure (image
+downloads, signature fails, robot keeps the old firmware) into a build error.
+
 Tests added in this release: `tests/test_pairing.cpp` (108 checks: the pairing
 window, expiry, attempt limit, rate limit and that the token only ever comes
 from the device RNG) and `tests/test_ota_tool.py` (5 tests: `tools/ota/sign.py`

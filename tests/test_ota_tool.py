@@ -43,11 +43,16 @@ class SignManifestTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def sign(self, version='1.6.0', device='ego-test'):
-        result = subprocess.run(
-            [sys.executable, str(SIGN), '--image', str(self.image),
-             '--version', version, '--device', device, '--key', str(self.key)],
-            capture_output=True, text=True)
+    def sign(self, version='1.6.0', device='ego-test', sketch=None, extra=()):
+        # --allow-foreign-key: these tests check the manifest format with a key
+        # made at test time, not the key binding (that is its own test).
+        args = [sys.executable, str(SIGN), '--image', str(self.image),
+                '--version', version, '--device', device, '--key', str(self.key),
+                '--allow-foreign-key']
+        if sketch is not None:
+            args += ['--sketch', str(sketch)]
+        args += list(extra)
+        result = subprocess.run(args, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         manifest = Path(str(self.image) + '.manifest')
         self.assertTrue(manifest.exists(), 'sign.py did not write <image>.manifest')
@@ -112,6 +117,62 @@ class SignManifestTest(unittest.TestCase):
         text = self.sign(version='1.6.0', device='*')
         self.assertEqual(self.fields(text)['device'], '*')
         self.assertTrue(self.verify(text, '1.6.0', '*'))
+
+    def write_sketch(self, public_pem, path=None):
+        """A minimal sketch with the same key string shape as the real one."""
+        lines = ''.join(f'    "{line}\\n"\n' for line in public_pem.strip().splitlines())
+        sketch = path or (self.dir / 'sketch.ino')
+        sketch.write_text(
+            'static const char EGO_OTA_PUBLIC_KEY[] =\n' + lines + ';\n',
+            encoding='utf-8')
+        return sketch
+
+    def test_signing_key_must_match_the_sketch(self):
+        # The failure this guards against is silent: the robot downloads the
+        # image, the signature check fails, and it keeps its old firmware.
+        sketch = self.write_sketch(self.pub.read_text(encoding='utf-8'))
+        # A matching key signs normally.
+        result = subprocess.run(
+            [sys.executable, str(SIGN), '--image', str(self.image),
+             '--version', '1.6.0', '--key', str(self.key), '--sketch', str(sketch)],
+            capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        # A different key is refused, and no manifest is written.
+        other = self.dir / 'other.pem'
+        subprocess.run(['openssl', 'genrsa', '-out', str(other), '2048'],
+                       check=True, capture_output=True)
+        manifest = Path(str(self.image) + '.manifest')
+        if manifest.exists():
+            manifest.unlink()
+        result = subprocess.run(
+            [sys.executable, str(SIGN), '--image', str(self.image),
+             '--version', '1.6.0', '--key', str(other), '--sketch', str(sketch)],
+            capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('does NOT match', result.stderr)
+        self.assertFalse(manifest.exists(), 'a manifest was written with a foreign key')
+
+    def test_missing_key_in_sketch_is_refused(self):
+        sketch = self.dir / 'empty.ino'
+        sketch.write_text('// no key here\n', encoding='utf-8')
+        result = subprocess.run(
+            [sys.executable, str(SIGN), '--image', str(self.image),
+             '--version', '1.6.0', '--key', str(self.key), '--sketch', str(sketch)],
+            capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('EGO_OTA_PUBLIC_KEY', result.stderr)
+
+    def test_the_repository_sketch_has_a_parseable_key(self):
+        # If the key block in the sketch stops parsing, every release would be
+        # refused; catch that here instead of at signing time.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('sign_ota', SIGN)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        pem = module.sketch_public_key()
+        self.assertIsNotNone(pem, 'EGO_OTA_PUBLIC_KEY in the sketch did not parse')
+        self.assertIn('BEGIN PUBLIC KEY', pem)
+        self.assertIn('END PUBLIC KEY', pem)
 
     def test_empty_image_is_refused(self):
         self.image.write_bytes(b'')
