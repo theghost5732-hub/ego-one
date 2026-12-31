@@ -28,6 +28,8 @@ def main() -> int:
     parser.add_argument('--version', required=True)
     parser.add_argument('--key', required=True, type=pathlib.Path)
     parser.add_argument('--out', type=pathlib.Path)
+    parser.add_argument('--device', default='*',
+                        help="device id this image is for ('*' for any device)")
     args = parser.parse_args()
 
     image = args.image.read_bytes()
@@ -39,10 +41,20 @@ def main() -> int:
         return 2
 
     digest = hashlib.sha256(image).hexdigest()
-    with tempfile.NamedTemporaryFile(suffix='.sig') as signature:
+    # Version 2 signs the bound digest: sha256(sha256(image) || version || device),
+    # so the version and the device id cannot be rewritten in transit.
+    bound = hashlib.sha256(
+        hashlib.sha256(image).digest()
+        + args.version.encode('utf-8')
+        + args.device.encode('utf-8')
+    ).digest()
+    with tempfile.NamedTemporaryFile(suffix='.bound') as bound_file, \
+            tempfile.NamedTemporaryFile(suffix='.sig') as signature:
+        bound_file.write(bound)
+        bound_file.flush()
         subprocess.run(
             ['openssl', 'dgst', '-sha256', '-sign', str(args.key), '-out', signature.name,
-             str(args.image)],
+             bound_file.name],
             check=True,
         )
         signature_bytes = pathlib.Path(signature.name).read_bytes()
@@ -52,9 +64,10 @@ def main() -> int:
 
     out = args.out or args.image.with_suffix(args.image.suffix + '.manifest')
     out.write_text(
-        'EGO-OTA 1\n'
+        'EGO-OTA 2\n'
         f'version={args.version}\n'
         f'size={len(image)}\n'
+        f'device={args.device}\n'
         f'sha256={digest}\n'
         f'sig={signature_bytes.hex()}\n',
         encoding='utf-8',

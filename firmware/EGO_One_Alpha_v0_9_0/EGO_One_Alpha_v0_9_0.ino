@@ -95,6 +95,8 @@
 #include <freertos/FreeRTOS.h>
 #include "ego_core.h"
 #include "ego_ota.h"
+#include "ego_auth.h"
+#include "ego_pairing.h"
 #include <HTTPClient.h>
 #include <Update.h>
 #include <esp_ota_ops.h>
@@ -144,7 +146,7 @@ static constexpr uint8_t PIN_I2C_SCL = 22;
 static constexpr uint8_t PIN_TOUCH   = 4;
 static constexpr uint16_t UDP_PORT   = 4210;
 static constexpr uint16_t SPEAKER_UDP_PORT = 4211;
-static constexpr char FIRMWARE_VERSION[] = "1.4.0";
+static constexpr char FIRMWARE_VERSION[] = "1.5.0";
 static constexpr size_t MEDIA_FRAME_BYTES = 1024; // 128x64 monochrome XBM
 // Audio capture is opt-in at runtime: AUDIO START / AUDIO STOP.
 static constexpr i2s_port_t MIC_I2S_PORT = I2S_NUM_1;
@@ -237,9 +239,12 @@ bool audioI2sReady = false;
 uint16_t audioSequence = 0;
 uint32_t audioPacketsSent = 0;
 uint32_t audioPacketsDropped = 0;
-// Host pairing: first AUDIOHOST claim binds the host IP (and optional token).
-// Once bound, UDP commands/media from any other source are rejected.
-char audioHostToken[24] = {0};
+// Pairing and command authorization. Both live in portable modules so the code
+// that runs here is the code the PC tests exercise (tests/test_auth.cpp).
+// Pairing now needs a code shown on this display, and every command needs
+// "AUTH <token 32 hex> <nonce> <command>" with a nonce that never repeats.
+ego::auth::LanAuth lanAuth;
+ego::pairing::Manager pairing;
 uint32_t unpairedCommandsDropped = 0;
 bool speakerI2sReady = false;
 bool speakerStreamActive = false;
@@ -545,6 +550,19 @@ void setExpressionIntensity(uint8_t intensity) {
 void updateFaceAnimation(uint32_t now) { ego::faces::update(now); }
 
 void renderFace(uint32_t now) {
+  // While a pairing window is open the display shows the code, because that
+  // code is the only thing that turns a stranger's request into a pairing.
+  if (pairing.state() == ego::pairing::State::AWAITING_CONFIRM) {
+    char line[24];
+    u8g2.setFont(u8g2_font_6x12_tf);
+    u8g2.drawStr(6, 12, "PAIR EGO ONE");
+    u8g2.setFont(u8g2_font_logisoso24_tf);
+    u8g2.drawStr(18, 44, pairing.code());
+    u8g2.setFont(u8g2_font_5x8_tf);
+    snprintf(line, sizeof(line), "%us left", (unsigned)pairing.secondsLeft(now));
+    u8g2.drawStr(6, 62, line);
+    return;
+  }
   ego::faces::render(now, faceFrame);
   u8g2.drawXBMP(0, 0, ego::faces::kWidth, ego::faces::kHeight, faceFrame);
 }
@@ -646,7 +664,7 @@ void renderClock() {
 
 void renderStatus() {
   u8g2.setFont(u8g2_font_6x12_tf);
-  u8g2.drawStr(3, 12, "EGO ONE / v1.4.0");
+  u8g2.drawStr(3, 12, "EGO ONE / v1.5.0");
   u8g2.drawHLine(3, 16, 122);
   u8g2.drawStr(3, 31, "STATE:");
   u8g2.drawStr(48, 31, stateName(currentState));
@@ -718,13 +736,22 @@ void processHostCommand(const char* command) {
     if (idx >= 0) setExpression((uint8_t)idx);
     else Serial.println("ERR unknown expression");
   } else if (strncmp(command, "EMOTION ", 8) == 0) {
-    char name[40] = {0};
-    int intensity = 100;
-    int count = sscanf(command + 8, "%39s %d", name, &intensity);
-    int idx = (count >= 1) ? findExpression(name) : -1;
+    // Parsed with the bounded parser, not sscanf: this path is reachable from
+    // UDP, MQTT and WebSocket.
+    ego::Command parsed;
+    char copy[64];
+    snprintf(copy, sizeof(copy), "%s", command);
+    int idx = -1;
+    long intensity = 100;
+    if (ego::parseCommand(copy, strlen(copy), parsed) && parsed.argCount >= 1) {
+      idx = findExpression(parsed.args[0]);
+      if (parsed.argCount >= 2) {
+        if (!ego::parseInt(parsed.args[1], 0, 100, intensity)) intensity = 100;
+      }
+    }
     if (idx < 0) Serial.println("ERR unknown emotion");
     else {
-      ego::faces::setIntensity((uint8_t)constrain((count >= 2) ? intensity : 100, 0, 100));
+      ego::faces::setIntensity((uint8_t)intensity);
       setExpression((uint8_t)idx);
     }
   } else if (strncmp(command, "INTENSITY ", 10) == 0) {
@@ -751,31 +778,70 @@ void processHostCommand(const char* command) {
     else if (strcmp(name, "OFFLINE") == 0) setState(EgoState::OFFLINE);
     else if (strcmp(name, "ERROR") == 0) setState(EgoState::ERROR_STATE);
     else Serial.println("ERR unknown state");
+  } else if (strncmp(command, "PAIR ", 5) == 0) {
+    // Pairing: a code on this display, then the token is generated here.
+    // Nothing about the token comes from the caller.
+    const char* sub = command + 5;
+    if (strcmp(sub, "START") == 0) {
+      if (lanAuth.paired()) {
+        Serial.println("ERR already paired; send PAIR FORGET over serial to reset");
+      } else if (pairing.begin(millis(), esp_random)) {
+        Serial.printf("[PAIR] code %s valid for %u s\n", pairing.code(),
+                      (unsigned)(ego::pairing::kWindowMs / 1000));
+      } else {
+        Serial.println("ERR pairing could not start");
+      }
+    } else if (strncmp(sub, "CONFIRM ", 8) == 0) {
+      char token[ego::pairing::kTokenCapacity];
+      const ego::pairing::Result result =
+          pairing.confirm(sub + 8, millis(), esp_random, token, sizeof(token));
+      if (result == ego::pairing::Result::OK) {
+        strncpy(pairToken, token, sizeof(pairToken) - 1);
+        pairToken[32] = '\0';
+        lanAuth.setToken(pairToken);
+        preferences.begin("ego-auth", false);
+        preferences.putString("token", pairToken);
+        preferences.end();
+        Serial.println("OK paired");
+      } else {
+        Serial.printf("ERR pair %s\n", ego::pairing::resultName(result));
+      }
+    } else if (strcmp(sub, "STATUS") == 0) {
+      Serial.printf("OK paired=%d state=%s left=%u\n", lanAuth.paired() ? 1 : 0,
+                    ego::pairing::stateName(pairing.state()),
+                    (unsigned)pairing.secondsLeft(millis()));
+    } else {
+      Serial.println("ERR use PAIR START | PAIR CONFIRM <code> | PAIR STATUS");
+    }
   } else if (strncmp(command, "AUDIOHOST ", 10) == 0) {
-    char ipText[16] = {0};
-    int port = UDP_PORT;
-    char token[24] = {0};
-    int fields = sscanf(command + 10, "%15s %d %23s", ipText, &port, token);
-    if (fields < 2 || port < 1 || port > 65535 || !audioHostIp.fromString(ipText)) {
-      Serial.println("ERR use AUDIOHOST <IPv4> <port> [token]");
+    // Audio destination only. It no longer carries or sets a credential: the
+    // pairing token is generated on the device and never accepted from a
+    // message. Reaching this branch already required AUTH over the network.
+    ego::Command parsed;
+    char copy[64];
+    snprintf(copy, sizeof(copy), "%s", command);
+    if (!ego::parseCommand(copy, strlen(copy), parsed) || parsed.argCount < 2) {
+      Serial.println("ERR use AUDIOHOST <IPv4> <port>");
     } else if (speakerStreamActive) {
       Serial.println("ERR cannot re-pair during speaker playback");
-    } else if (audioHostToken[0] != '\0' && strcmp(token, audioHostToken) != 0) {
-      // A bound host must prove its token to re-pair or refresh the binding.
-      Serial.println("ERR token mismatch");
     } else {
-      audioHostPort = (uint16_t)port;
-      strncpy(audioHostToken, token, sizeof(audioHostToken) - 1);
-      audioHostToken[sizeof(audioHostToken) - 1] = '\0';
-      Serial.print("OK audio host="); Serial.print(audioHostIp);
-      Serial.print(":"); Serial.print(audioHostPort);
-      Serial.println(audioHostToken[0] != '\0' ? " (token set)" : " (no token)");
+      unsigned long port = 0;
+      IPAddress requested;
+      if (!ego::parseUInt(parsed.args[1], 65535, port) || port < 1 ||
+          !requested.fromString(parsed.args[0])) {
+        Serial.println("ERR use AUDIOHOST <IPv4> <port>");
+      } else {
+        audioHostPort = (uint16_t)port;
+        Serial.print("OK audio host=");
+        Serial.print(requested);
+        Serial.print(":");
+        Serial.println(audioHostPort);
+      }
     }
   } else if (strcmp(command, "AUDIOHOST RELEASE") == 0) {
     // Serial always allowed; over UDP this must arrive with the AUTH prefix.
     audioHostIp = IPAddress();
     audioHostPort = UDP_PORT;
-    audioHostToken[0] = '\0';
     Serial.println("OK audio host released");
   } else if (strcmp(command, "AUDIO START") == 0) {
     if (securityMonitorEnabled) stopSecurityMonitor("microphone capture starting");
@@ -924,7 +990,8 @@ void processHostCommand(const char* command) {
   Serial.println("ROUTER LIST|ADD <id> <model> <key 0/1> <avail 0/1>|SELECT <id> [model]|ASK <text>|DELTA <text>|DONE|ERROR [msg]|FAILOVER|STATUS");
   Serial.println("TIMER ADD <seconds> [label]|LIST|CLEAR | NOTIFY <text> | PERSONA calm|playful|focused | MOOD SET <n>|IMPULSE <n> [ms]");
   Serial.println("SLEEP | WAKE | BATTERY | TOKEN [ROTATE] | STATUS | SELFTEST | TEST");
-  Serial.println("OTA UPDATE <https url> | OTA STATUS | OTA CONFIRM");
+  Serial.println("PAIR START | PAIR CONFIRM <code> | PAIR STATUS (code shows on the display)");
+  Serial.println("OTA UPDATE <https url> | OTA STATUS | OTA CONFIRM (needs EGO_OTA_ROOT_CA)");
   Serial.println("MQTT [ON|OFF] (status JSON; TLS only, credentials in secrets.h)");
   Serial.println("WS [ON|OFF] (WebSocket over TLS, same AUTH rule)");
   Serial.println("MDNS | PROVISION START|STOP|STATUS (AP setup window, needs the pairing token)");
@@ -960,39 +1027,46 @@ void processHostCommand(const char* command) {
 // inline; PING stays open so any sender can discover the device.
 // Serial commands are physical access and always allowed.
 void processUdpCommand(const char* command, const IPAddress& sender) {
+  (void)sender;
   if (!command || !*command) return;
-  if (audioHostIp != IPAddress() && sender != audioHostIp) {
-    if (strcmp(command, "PING") == 0) processHostCommand(command);
-    else {
-      unpairedCommandsDropped++;
-      Serial.println("[NET] command from unpaired sender ignored");
-    }
+
+  // PING is the only thing an unpaired stranger may ask for: it answers PONG
+  // and nothing else.
+  if (strcmp(command, "PING") == 0) { processHostCommand(command); return; }
+
+  if (!lanAuth.paired()) {
+    // Before the device has a token, pairing is the only command allowed.
+    if (strncmp(command, "PAIR ", 5) == 0) { processHostCommand(command); return; }
+    unpairedCommandsDropped++;
+    Serial.println("[NET] refused: device is not paired");
     return;
   }
-  if (audioHostToken[0] != '\0') {
-    if (strncmp(command, "AUTH ", 5) == 0) {
-      const char* token = command + 5;
-      const char* space = strchr(token, ' ');
-      size_t tokenLen = space ? (size_t)(space - token) : 0;
-      if (!space || tokenLen != strlen(audioHostToken) ||
-          strncmp(token, audioHostToken, tokenLen) != 0) {
-        unpairedCommandsDropped++;
-        Serial.println("[NET] command with bad token ignored");
-        return;
-      }
-      processHostCommand(space + 1);
-    } else if (strncmp(command, "AUDIOHOST ", 10) == 0 || strcmp(command, "PING") == 0) {
-      processHostCommand(command);
-    } else {
-      unpairedCommandsDropped++;
-      Serial.println("[NET] command missing AUTH prefix ignored");
-    }
+
+  const char* inner = nullptr;
+  const ego::auth::Result result = lanAuth.authorizeLine(command, millis(), &inner);
+  if (result == ego::auth::Result::OK) {
+    processHostCommand(inner);
     return;
   }
-  processHostCommand(command);
+  unpairedCommandsDropped++;
+  Serial.printf("[NET] command refused (%s)\n", ego::auth::resultName(result));
 }
 
 void processSerialCommand(const char* command) {
+  if (strncmp(command, "PAIRFORGET", 10) == 0) {
+    // Serial only. This throws the credential away and the device goes back to
+    // needing a code from its own display; it must never be reachable over the
+    // network, which is why it lives here and not in processHostCommand.
+    lanAuth.clearToken();
+    pairing.forget();
+    pairToken[0] = '\0';
+    preferences.begin("ego-auth", false);
+    preferences.remove("token");
+    preferences.end();
+    hostSession.authenticated = false;
+    Serial.println("OK pairing forgotten; send PAIR START to pair again");
+    return;
+  }
   if (strncmp(command, "WIFI ", 5) == 0) {
     const char* config = command + 5;
     if (strcmp(config, "CLEAR") == 0) {
@@ -1948,24 +2022,11 @@ static void egoDispatch(const ego::Command& cmd) {
   }
   if (strcmp(name, "TOKEN") == 0) {
     // Physical serial access only. The token is never printed over the network.
-    if (cmd.argCount > 0 && strcmp(cmd.args[0], "ROTATE") == 0) {
-      for (uint8_t i = 0; i < 16; ++i) {
-        char hexPair[3];
-        snprintf(hexPair, sizeof(hexPair), "%02x", (unsigned)(esp_random() & 0xff));
-        pairToken[i * 2] = hexPair[0];
-        pairToken[i * 2 + 1] = hexPair[1];
-      }
-      pairToken[32] = '\0';
-      preferences.begin("ego-auth", false);
-      preferences.putString("token", pairToken);
-      preferences.end();
-      hostSession.authenticated = false;
-      Serial.println("[TOKEN] rotated; re-pair the host with the new token");
-    }
     Serial.print("[TOKEN] ");
     Serial.println(pairToken[0] ? pairToken : "unset");
     return;
   }
+
   Serial.println("ERR unhandled extended command");
 }
 
@@ -2011,12 +2072,45 @@ static bool egoOtaVerify(const uint8_t digest[32], const uint8_t* signature,
   return rc == 0;
 }
 
+// The OTA download must verify the server certificate. HTTPClient::begin(url)
+// with no client builds a WiFiClientSecure and calls setInsecure() on this core
+// (2.0.17), which is why the client is created here with the CA from secrets.h
+// and passed in explicitly. No CA, no OTA.
+static bool egoOtaTlsReady() {
+#ifdef EGO_OTA_ROOT_CA
+  if (EGO_OTA_ROOT_CA[0] == '\0') {
+    Serial.println("ERR OTA needs EGO_OTA_ROOT_CA in secrets.h");
+    return false;
+  }
+  return true;
+#else
+  Serial.println("ERR OTA needs EGO_OTA_ROOT_CA in secrets.h");
+  return false;
+#endif
+}
+
+// Device id used to bind an OTA manifest to this robot.
+static const char* egoDeviceId() {
+  static char id[24] = {0};
+  if (id[0] == '\0') {
+    uint8_t mac[6] = {0};
+    WiFi.macAddress(mac);
+    snprintf(id, sizeof(id), "ego-%02x%02x%02x", mac[3], mac[4], mac[5]);
+  }
+  return id;
+}
+
 static bool egoOtaFetchManifest(const char* url, ego::ota::Manifest& out) {
+  if (!egoOtaTlsReady()) return false;
   char manifestUrl[192];
   snprintf(manifestUrl, sizeof(manifestUrl), "%s.manifest", url);
+  WiFiClientSecure otaClient;
+#ifdef EGO_OTA_ROOT_CA
+  otaClient.setCACert(EGO_OTA_ROOT_CA);
+#endif
   HTTPClient http;
   http.setTimeout(8000);
-  if (!http.begin(manifestUrl)) {
+  if (!http.begin(otaClient, manifestUrl)) {
     Serial.println("[OTA] cannot open manifest url");
     return false;
   }
@@ -2057,9 +2151,14 @@ static void egoOtaRun(const char* url) {
   ego::ota::Manifest manifest;
   if (!egoOtaFetchManifest(url, manifest)) { otaLastState = ego::ota::State::IDLE; return; }
 
+  if (!egoOtaTlsReady()) { otaLastState = ego::ota::State::IDLE; return; }
+  WiFiClientSecure otaClient;
+#ifdef EGO_OTA_ROOT_CA
+  otaClient.setCACert(EGO_OTA_ROOT_CA);
+#endif
   HTTPClient http;
   http.setTimeout(15000);
-  if (!http.begin(url)) { Serial.println("[OTA] cannot open image url"); return; }
+  if (!http.begin(otaClient, url)) { Serial.println("[OTA] cannot open image url"); return; }
   const int code = http.GET();
   if (code != 200) { Serial.printf("[OTA] image http %d\n", code); http.end(); return; }
   const int declared = http.getSize();
@@ -2074,7 +2173,7 @@ static void egoOtaRun(const char* url) {
     return;
   }
 
-  otaJob.begin(manifest);
+  otaJob.begin(manifest, FIRMWARE_VERSION, egoDeviceId());
   otaLastState = ego::ota::State::RECEIVING;
   WiFiClient* stream = http.getStreamPtr();
   uint8_t buffer[1024];
@@ -2192,8 +2291,9 @@ static void egoOtaRollbackTick(uint32_t now) {
 
 // ---------------------------- MQTT over TLS -------------------------------
 // The broker connection is TLS with the CA from secrets.h; plain TCP is never
-// used. Commands arriving on ego/<id>/cmd must still carry "AUTH <token> ",
-// because the broker only proves the publisher's broker identity, not ours.
+// used. Commands arriving on ego/<id>/cmd must still carry
+// "AUTH <token> <nonce> <command>", because the broker only proves the
+// publisher's broker identity, not ours, and it sees the payload in clear.
 static void egoMqttInitTopics() {
   uint8_t mac[6] = {0};
   WiFi.macAddress(mac);
@@ -2315,19 +2415,15 @@ static void egoMqttHandleIncoming() {
     }
     mqttPacketsIn++;
     if (type == ego::mqtt::PacketType::PUBLISH) {
-      // Broker-authenticated is not device-authenticated: require AUTH <token>.
-      if (strncmp(publish.payload, "AUTH ", 5) == 0) {
-        char expected[40];
-        snprintf(expected, sizeof(expected), "AUTH %s ", pairToken);
-        if (strncmp(publish.payload, expected, strlen(expected)) == 0) {
-          processHostCommand(publish.payload + strlen(expected));
-        } else {
-          unpairedCommandsDropped++;
-          Serial.println("[MQTT] command with bad token ignored");
-        }
+      // The broker terminates TLS, so a broker identity is not a device
+      // identity: every command still needs AUTH <token> <nonce>.
+      const char* inner = nullptr;
+      const ego::auth::Result result = lanAuth.authorizeLine(publish.payload, millis(), &inner);
+      if (result == ego::auth::Result::OK) {
+        processHostCommand(inner);
       } else {
         unpairedCommandsDropped++;
-        Serial.println("[MQTT] command without AUTH ignored");
+        Serial.printf("[MQTT] command refused (%s)\n", ego::auth::resultName(result));
       }
     }
     memmove(buffer, buffer + consumed, used - consumed);
@@ -2477,18 +2573,15 @@ static void egoWsHandleIncoming() {
   if (frame.opcode == ego::ws::Opcode::CLOSE) { egoWsDisconnect("peer close"); return; }
   if (frame.opcode != ego::ws::Opcode::TEXT) return;
 
-  if (strncmp(frame.payload, "AUTH ", 5) == 0) {
-    char expected[40];
-    snprintf(expected, sizeof(expected), "AUTH %s ", pairToken);
-    if (strncmp(frame.payload, expected, strlen(expected)) == 0) {
-      processHostCommand(frame.payload + strlen(expected));
+  {
+    const char* inner = nullptr;
+    const ego::auth::Result result = lanAuth.authorizeLine(frame.payload, millis(), &inner);
+    if (result == ego::auth::Result::OK) {
+      processHostCommand(inner);
     } else {
       unpairedCommandsDropped++;
-      Serial.println("[WS] command with bad token ignored");
+      Serial.printf("[WS] command refused (%s)\n", ego::auth::resultName(result));
     }
-  } else {
-    unpairedCommandsDropped++;
-    Serial.println("[WS] command without AUTH ignored");
   }
 }
 
@@ -2540,8 +2633,20 @@ static bool egoProvisionStart() {
   snprintf(provisioningSsid, sizeof(provisioningSsid), "EGO-One-%02X%02X", mac[4], mac[5]);
   stopMicrophone();
   stopSpeaker();
+  if (!lanAuth.paired()) {
+    Serial.println("[PROV] pair the device first (PAIR START)");
+    return false;
+  }
+  // The AP used to be open and the form posted the pairing token over plain
+  // HTTP. It is now WPA2 with a one-window password shown on the console and
+  // the display, and the token is still required inside the form.
+  static char provisioningPassword[9] = {0};
+  for (uint8_t i = 0; i < 4; ++i) {
+    snprintf(provisioningPassword + i * 2, 3, "%02x", (unsigned)(esp_random() & 0xff));
+  }
+  provisioningPassword[8] = '\0';
   WiFi.mode(WIFI_AP);
-  if (!WiFi.softAP(provisioningSsid)) {
+  if (!WiFi.softAP(provisioningSsid, provisioningPassword)) {
     Serial.println("[PROV] softAP failed");
     return false;
   }
@@ -2550,8 +2655,8 @@ static bool egoProvisionStart() {
   provisioningActive = true;
   provisioningStartedAt = millis();
   provisioningUntil = provisioningStartedAt + 300000UL;  // five minutes
-  Serial.printf("[PROV] AP %s open at %s, window 5 min\n", provisioningSsid,
-                WiFi.softAPIP().toString().c_str());
+  Serial.printf("[PROV] AP %s password %s at %s, window 5 min\n", provisioningSsid,
+                provisioningPassword, WiFi.softAPIP().toString().c_str());
   Serial.println("[PROV] open http://192.168.4.1/ and paste the pairing token");
   return true;
 }
@@ -2822,25 +2927,25 @@ void setup() {
 
   Serial.println();
   Serial.println("================================");
-  Serial.println(" EGO ONE FIRMWARE v1.4.0 ");
+  Serial.printf(" EGO ONE FIRMWARE v%s \n", FIRMWARE_VERSION);
   Serial.println("================================");
   Serial.print("Expressions: "); Serial.println(EXPRESSION_COUNT);
   Serial.println("Send HELP for serial commands.");
   Serial.println("Passive Wi-Fi security monitor is OFF by default; use SECURITY ON.");
 
-  // Pairing token: generated once from the hardware RNG, stored in NVS.
+  // Pairing token: restored from NVS. A device with no token is unpaired, and
+  // an unpaired device answers nothing but PING and PAIR (see processUdpCommand).
   preferences.begin("ego-auth", true);
   String storedToken = preferences.getString("token", "");
   preferences.end();
-  if (storedToken.length() == 32) {
+  if (storedToken.length() == 32 && lanAuth.setToken(storedToken.c_str())) {
     strncpy(pairToken, storedToken.c_str(), sizeof(pairToken) - 1);
-  } else {
-    for (uint8_t i = 0; i < 16; ++i) snprintf(pairToken + i * 2, 3, "%02x", (unsigned)(esp_random() & 0xff));
     pairToken[32] = '\0';
-    preferences.begin("ego-auth", false);
-    preferences.putString("token", pairToken);
-    preferences.end();
-    Serial.println("[AUTH] pairing token generated (send TOKEN over serial to read it)");
+    pairing.restore(pairToken);
+    Serial.println("[AUTH] paired token restored from NVS");
+  } else {
+    pairToken[0] = '\0';
+    Serial.println("[AUTH] not paired: send PAIR START, then PAIR CONFIRM <code from the display>");
   }
   egoOtaBootCheck(millis());
   egoMqttInitTopics();

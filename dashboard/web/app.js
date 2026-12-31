@@ -6,6 +6,51 @@
  * There is no demo data in this file. When a value is unknown it renders as "—"
  * with a note saying why, and when the robot is unreachable the UI says "مش متصل".
  */
+// --- bridge access token -----------------------------------------------------
+// The bridge refuses every /api request without its token. It lives in
+// dashboard/config/api-token on the machine running the bridge; paste it once
+// here and it is kept in sessionStorage for this tab only. The wrapper adds it
+// to every same-origin /api call so the rest of this file does not care.
+(function () {
+  var KEY = 'ego-bridge-token';
+  var nativeFetch = window.fetch ? window.fetch.bind(window) : null;
+  window.egoToken = function () { return sessionStorage.getItem(KEY) || ''; };
+  window.egoSetToken = function (value) { sessionStorage.setItem(KEY, value || ''); };
+  function gate() {
+    var box = document.getElementById('tokenGate');
+    if (!box) return;
+    box.hidden = false;
+    var input = document.getElementById('tokenGateInput');
+    if (input) { input.focus(); }
+  }
+  window.egoGate = gate;
+  if (nativeFetch) {
+    window.fetch = function (input, init) {
+      var url = typeof input === 'string' ? input : (input && input.url) || '';
+      init = init || {};
+      if (url.indexOf('/api/') === 0) {
+        var headers = new Headers(init.headers || {});
+        var token = window.egoToken();
+        if (token) { headers.set('Authorization', 'Bearer ' + token); }
+        init.headers = headers;
+        init.credentials = 'same-origin';
+      }
+      var promise = nativeFetch(input, init);
+      if (url.indexOf('/api/') === 0) {
+        return promise.then(function (response) {
+          if (response.status === 401) { gate(); }
+          return response;
+        });
+      }
+      return promise;
+    };
+  }
+  window.egoEventsUrl = function () {
+    var token = window.egoToken();
+    return '/api/events' + (token ? '?token=' + encodeURIComponent(token) : '');
+  };
+})();
+
 (function () {
   'use strict';
 
@@ -242,7 +287,7 @@
       });
       this.loadLogs();
       try {
-        var es = new EventSource('/api/events');
+        var es = new EventSource(window.egoEventsUrl());
         es.onmessage = function (ev) {
           var payload = JSON.parse(ev.data);
           if (payload.kind === 'state') { self.applyState(payload.state); }

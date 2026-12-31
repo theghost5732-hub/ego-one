@@ -383,6 +383,30 @@
 
 <div class="toasts" id="toasts"></div>
 
+<div id="tokenGate" hidden style="position:fixed;inset:0;background:rgba(8,11,16,.92);z-index:9999;display:flex;align-items:center;justify-content:center;padding:24px">
+  <form id="tokenGateForm" style="background:#121821;border:1px solid #2a3442;border-radius:12px;padding:24px;max-width:420px;width:100%;font-family:inherit">
+    <h2 style="margin:0 0 8px;font-size:18px">توكن الجسر مطلوب</h2>
+    <p style="margin:0 0 14px;font-size:13px;color:#9aa7b8">الجسر بقى محمي. التوكن موجود في الملف <span class="mono">dashboard/config/api-token</span> على الجهاز اللي شغّل الجسر. الصقه هنا، وهيفضل في التاب ده بس.</p>
+    <input id="tokenGateInput" class="input mono" autocomplete="off" spellcheck="false" style="width:100%;margin-bottom:12px" placeholder="api token">
+    <button class="btn" type="submit" style="width:100%">دخول</button>
+  </form>
+</div>
+
+<script>
+  (function () {
+    var form = document.getElementById('tokenGateForm');
+    if (!form) return;
+    form.addEventListener('submit', function (event) {
+      event.preventDefault();
+      var value = (document.getElementById('tokenGateInput').value || '').trim();
+      if (!value) return;
+      window.egoSetToken(value);
+      window.location.reload();
+    });
+  })();
+</script>
+
+
 <script src="gen/firmware.js"></script>
 <script src="face.js"></script>
 <script src="app.js"></script>

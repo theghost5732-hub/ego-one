@@ -9,8 +9,8 @@ FACE_H = (FACE_DIR / 'ego_faces.h').read_text(encoding='utf-8')
 
 class FirmwareRegression(unittest.TestCase):
     def test_version(self):
-        self.assertIn('FIRMWARE_VERSION[] = "1.4.0"', CODE)
-        self.assertIn('EGO ONE FIRMWARE v1.4.0', CODE)
+        self.assertIn('FIRMWARE_VERSION[] = "1.5.0"', CODE)
+        self.assertIn('EGO ONE FIRMWARE v%s', CODE)
     def test_classic_esp32_i2s_ports_separate(self):
         self.assertIn('MIC_I2S_PORT = I2S_NUM_1', CODE)
         self.assertIn('SPEAKER_I2S_PORT = I2S_NUM_0', CODE)
@@ -130,9 +130,14 @@ class FirmwareV083Fixes(unittest.TestCase):
         body = CODE.split('void handleSpeakerPackets(uint32_t now) {',1)[1].split('\n}\n',1)[0]
         self.assertIn('speakerUdp.remoteIP() != audioHostIp', body)
     def test_udp_commands_require_pairing(self):
+        # v1.5.0: authorization moved into ego::auth::LanAuth (one module for
+        # UDP, MQTT and WS), pairing needs a code from the display, and the
+        # per-channel audioHostToken credential is gone.
         self.assertIn('void processUdpCommand(', CODE)
-        self.assertIn('AUTH ', CODE)
-        self.assertIn('audioHostToken', CODE)
+        self.assertIn('lanAuth.authorizeLine(', CODE)
+        self.assertIn('if (!lanAuth.paired())', CODE)
+        self.assertIn('pairing.confirm(', CODE)
+        self.assertNotIn('audioHostToken', CODE)
     def test_audiohost_release_exists(self):
         self.assertIn('AUDIOHOST RELEASE', CODE)
     def test_wifi_loss_stops_microphone(self):

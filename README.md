@@ -21,6 +21,13 @@ Firmware for EGO One, a small ESP32 companion robot with an expressive OLED face
 Not implemented yet: external I2S amplifier backend, camera, motors, Spotify, desktop action skills.
 
 
+## Security hardening (v1.5.0)
+
+The security review of 2026-12-31 changed the protocol: commands now carry a
+nonce, pairing needs a code from the display, OTA manifests are version 2 and
+bound to the device, and the host bridge requires its own token. `SECURITY.md`
+is the threat model and `docs/protocol-changes.md` is the migration list.
+
 ## Security, router and host bridge (v1.1.0)
 
 - `SECURITY.md` is the threat model: who the adversary is, what is protected, and what is **not** (NVS is not encrypted without a flash-encryption build, serial is a trusted channel, the LAN link is not TLS).

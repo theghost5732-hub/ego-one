@@ -35,31 +35,44 @@ static std::string hexOf(const uint8_t* data, size_t length) {
   return out;
 }
 
-static bool fileExists(const char* path) {
-  FILE* file = fopen(path, "rb");
-  if (!file) return false;
-  fclose(file);
-  return true;
-}
-
 // Verifier used by the tests: the same contract the device's mbedtls call
 // satisfies, implemented with openssl so the flow is checked end to end.
+// Verifies RSA-2048 PKCS#1 v1.5 over the bound digest that Job::finish()
+// computes: sha256( sha256(image) || version || device ).
 static bool opensslVerify(const uint8_t digest[32], const uint8_t* signature,
                           size_t signatureLength, void* context) {
-  (void)digest;
-  const std::string* imagePath = (const std::string*)context;
-  if (imagePath == nullptr || signatureLength != 256) return false;
+  (void)context;
+  if (digest == nullptr || signatureLength != 256) return false;
   FILE* sigFile = fopen("/tmp/ego_test_sig.bin", "wb");
   if (!sigFile) return false;
   fwrite(signature, 1, signatureLength, sigFile);
   fclose(sigFile);
-  char command[512];
-  snprintf(command, sizeof(command),
-           "openssl dgst -sha256 -verify /tmp/ego_test_pub.pem -signature "
-           "/tmp/ego_test_sig.bin %s > /tmp/ego_test_verify.log 2>&1",
-           imagePath->c_str());
-  const int status = system(command);
-  return status == 0;
+  FILE* digestFile = fopen("/tmp/ego_test_digest.bin", "wb");
+  if (!digestFile) return false;
+  fwrite(digest, 1, 32, digestFile);
+  fclose(digestFile);
+  return system("openssl dgst -sha256 -verify /tmp/ego_test_pub.pem -signature "
+                "/tmp/ego_test_sig.bin /tmp/ego_test_digest.bin > /tmp/ego_test_verify.log 2>&1") == 0;
+}
+
+// Writes sha256( sha256(image) || version || device ) to `path` so openssl can
+// sign exactly what the device will check.
+static void writeBoundDigest(const std::string& image, const char* version, const char* device,
+                             const char* path) {
+  uint8_t imageDigest[32];
+  ego::sha256(image.data(), image.size(), imageDigest);
+  ego::Sha256 bound;
+  bound.begin();
+  bound.update(imageDigest, sizeof(imageDigest));
+  bound.update(version, strlen(version));
+  bound.update(device, strlen(device));
+  uint8_t out[32];
+  bound.finish(out);
+  FILE* file = fopen(path, "wb");
+  if (file) {
+    fwrite(out, 1, sizeof(out), file);
+    fclose(file);
+  }
 }
 
 static bool opensslAvailable() {
@@ -67,14 +80,15 @@ static bool opensslAvailable() {
 }
 
 static void makeManifest(const std::string& image, const uint8_t* signature,
-                         char* out, size_t capacity, const char* version = "1.2.0") {
+                         char* out, size_t capacity, const char* version = "1.2.0",
+                         const char* device = "ego-test") {
   uint8_t digest[32];
   ego::sha256(image.data(), image.size(), digest);
   const std::string hex = hexOf(digest, 32);
   const std::string sigHex = hexOf(signature, 256);
   snprintf(out, capacity,
-           "EGO-OTA 1\nversion=%s\nsize=%u\nsha256=%s\nsig=%s\n", version,
-           (unsigned)image.size(), hex.c_str(), sigHex.c_str());
+           "EGO-OTA 2\nversion=%s\nsize=%u\ndevice=%s\nsha256=%s\nsig=%s\n", version,
+           (unsigned)image.size(), device, hex.c_str(), sigHex.c_str());
 }
 
 static void testManifestParsing() {
@@ -94,14 +108,18 @@ static void testManifestParsing() {
   const char* bad[] = {
       "",
       "EGO-OTA 2\nversion=1\nsize=1\n",
-      "EGO-OTA 1\nversion=1.2.0\nsize=0\nsha256=00\nsig=00\n",
-      "EGO-OTA 1\nversion=1.2.0\nsize=5\nsha256=zz\nsig=00\n",
-      "EGO-OTA 1\nversion=1.2.0\nsize=5\nsha256=00\n",
-      "EGO-OTA 1\nversion=1.2.0\nsize=5\nsize=6\nsha256=00\nsig=00\n",
-      "EGO-OTA 1\nversion=\nsize=5\n",
-      "EGO-OTA 1\nversion=1.2.0\nsize=5\nunknown=1\n",
-      "EGO-OTA 1\nversion=this-version-is-far-too-long\nsize=5\n",
+      "EGO-OTA 1\nversion=1.2.0\nsize=0\ndevice=*\nsha256=00\nsig=00\n",
+      "EGO-OTA 2\nversion=1.2.0\nsize=5\ndevice=*\nsha256=zz\nsig=00\n",
+      "EGO-OTA 2\nversion=1.2.0\nsize=5\ndevice=*\nsha256=00\n",
+      "EGO-OTA 2\nversion=1.2.0\nsize=5\nsize=6\ndevice=*\nsha256=00\nsig=00\n",
+      "EGO-OTA 2\nversion=\nsize=5\ndevice=*\n",
+      "EGO-OTA 2\nversion=1.2.0\nsize=5\ndevice=*\nunknown=1\n",
+      "EGO-OTA 2\nversion=this-version-is-far-too-long\nsize=5\ndevice=*\n",
+      "EGO-OTA 2\nversion=1.2.0\nsize=5\ndevice=*\ndevice=*\nsha256=00\nsig=00\n",
+      "EGO-OTA 2\nversion=1.2.0\nsize=5\ndevice=bad device\nsha256=00\nsig=00\n",
+      "EGO-OTA 2\nversion=1.2.0\nsize=5\nsha256=00\nsig=00\n",
   };
+  int refusedCount = 0;
   for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
     ego::ota::Manifest candidate;
     char localError[64];
@@ -109,7 +127,9 @@ static void testManifestParsing() {
                                                   localError, sizeof(localError));
     CHECK(!accepted);
     CHECK(localError[0] != '\0');
+    if (!accepted) ++refusedCount;
   }
+  CHECK(refusedCount == (int)(sizeof(bad) / sizeof(bad[0])));
 
   // Oversized manifest is refused before parsing.
   std::string huge(ego::ota::kMaxManifestBytes + 1, 'x');
@@ -117,8 +137,8 @@ static void testManifestParsing() {
   CHECK(!ego::ota::parseManifest(huge.c_str(), huge.size(), candidate, error, sizeof(error)));
 
   // Image size above the flash ceiling is refused.
-  char tooBig[200];
-  snprintf(tooBig, sizeof(tooBig), "EGO-OTA 1\nversion=1.0.0\nsize=99999999\nsha256=%s\nsig=%s\n",
+  char tooBig[900];
+  snprintf(tooBig, sizeof(tooBig), "EGO-OTA 2\nversion=1.0.0\nsize=99999999\ndevice=*\nsha256=%s\nsig=%s\n",
            "0000000000000000000000000000000000000000000000000000000000000000",
            "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000");
   CHECK(!ego::ota::parseManifest(tooBig, strlen(tooBig), candidate, error, sizeof(error)));
@@ -137,7 +157,7 @@ static void testHashAndSizeChecks() {
 
   // Correct stream but a verifier that always says no: signature_invalid.
   ego::ota::Job job;
-  job.begin(parsed);
+  job.begin(parsed, "1.2.0", "ego-test");
   CHECK(job.feed((const uint8_t*)image.data(), image.size()));
   ego::ota::State state = job.finish(nullptr, nullptr);
   CHECK(state == ego::ota::State::SIGNATURE_INVALID);
@@ -146,7 +166,7 @@ static void testHashAndSizeChecks() {
   // A verifier that always says yes: READY (proves the hash matched).
   auto alwaysYes = [](const uint8_t*, const uint8_t*, size_t, void*) { return true; };
   ego::ota::Job accepted;
-  accepted.begin(parsed);
+  accepted.begin(parsed, "1.2.0", "ego-test");
   CHECK(accepted.feed((const uint8_t*)image.data(), image.size()));
   CHECK(accepted.finish(alwaysYes, nullptr) == ego::ota::State::READY);
   CHECK(accepted.received() == image.size());
@@ -155,19 +175,19 @@ static void testHashAndSizeChecks() {
   std::string tampered = image;
   tampered[3] = (char)(tampered[3] ^ 0x01);
   ego::ota::Job bad;
-  bad.begin(parsed);
+  bad.begin(parsed, "1.2.0", "ego-test");
   CHECK(bad.feed((const uint8_t*)tampered.data(), tampered.size()));
   CHECK(bad.finish(alwaysYes, nullptr) == ego::ota::State::HASH_MISMATCH);
 
   // Truncated image -> size mismatch.
   ego::ota::Job truncated;
-  truncated.begin(parsed);
+  truncated.begin(parsed, "1.2.0", "ego-test");
   CHECK(truncated.feed((const uint8_t*)image.data(), image.size() - 1));
   CHECK(truncated.finish(alwaysYes, nullptr) == ego::ota::State::SIZE_MISMATCH);
 
   // Oversized stream is refused mid-flight and cannot be rescued.
   ego::ota::Job oversize;
-  oversize.begin(parsed);
+  oversize.begin(parsed, "1.2.0", "ego-test");
   CHECK(oversize.feed((const uint8_t*)image.data(), image.size()));
   CHECK(!oversize.feed((const uint8_t*)"x", 1));
   CHECK(oversize.state() == ego::ota::State::SIZE_MISMATCH);
@@ -196,7 +216,9 @@ static void testSignatureWithOpenssl() {
   }
   CHECK(system("openssl genrsa -out /tmp/ego_test_key.pem 2048 > /dev/null 2>&1") == 0);
   CHECK(system("openssl rsa -in /tmp/ego_test_key.pem -pubout -out /tmp/ego_test_pub.pem > /dev/null 2>&1") == 0);
-  CHECK(system(("openssl dgst -sha256 -sign /tmp/ego_test_key.pem -out /tmp/ego_test_sig_good.bin " + imagePath + " > /dev/null 2>&1").c_str()) == 0);
+  writeBoundDigest(image, "1.3.0", "ego-test", "/tmp/ego_test_bound.bin");
+  CHECK(system("openssl dgst -sha256 -sign /tmp/ego_test_key.pem -out /tmp/ego_test_sig_good.bin "
+               "/tmp/ego_test_bound.bin > /dev/null 2>&1") == 0);
 
   uint8_t signature[256];
   FILE* sig = fopen("/tmp/ego_test_sig_good.bin", "rb");
@@ -216,7 +238,7 @@ static void testSignatureWithOpenssl() {
 
   // Real signature, real image -> READY.
   ego::ota::Job good;
-  good.begin(parsed);
+  good.begin(parsed, "1.2.0", "ego-test");
   CHECK(good.feed((const uint8_t*)image.data(), image.size()));
   std::string path = imagePath;
   CHECK(good.finish(opensslVerify, &path) == ego::ota::State::READY);
@@ -225,23 +247,25 @@ static void testSignatureWithOpenssl() {
   ego::ota::Manifest tamperedManifest = parsed;
   tamperedManifest.signature[17] ^= 0x40;
   ego::ota::Job badSig;
-  badSig.begin(tamperedManifest);
+  badSig.begin(tamperedManifest, "1.2.0", "ego-test");
   CHECK(badSig.feed((const uint8_t*)image.data(), image.size()));
   CHECK(badSig.finish(opensslVerify, &path) == ego::ota::State::SIGNATURE_INVALID);
 
   // Signature from a different key -> SIGNATURE_INVALID.
   CHECK(system("openssl genrsa -out /tmp/ego_test_other.pem 2048 > /dev/null 2>&1") == 0);
-  CHECK(system(("openssl dgst -sha256 -sign /tmp/ego_test_other.pem -out /tmp/ego_test_sig_other.bin " + imagePath + " > /dev/null 2>&1").c_str()) == 0);
+  CHECK(system("openssl dgst -sha256 -sign /tmp/ego_test_other.pem -out /tmp/ego_test_sig_other.bin "
+               "/tmp/ego_test_bound.bin > /dev/null 2>&1") == 0);
   uint8_t otherSignature[256];
   FILE* other = fopen("/tmp/ego_test_sig_other.bin", "rb");
   if (other) {
-    fread(otherSignature, 1, sizeof(otherSignature), other);
+    const size_t otherRead = fread(otherSignature, 1, sizeof(otherSignature), other);
     fclose(other);
+    CHECK(otherRead == sizeof(otherSignature));
   }
   ego::ota::Manifest foreign = parsed;
   memcpy(foreign.signature, otherSignature, sizeof(otherSignature));
   ego::ota::Job foreignJob;
-  foreignJob.begin(foreign);
+  foreignJob.begin(foreign, "1.2.0", "ego-test");
   CHECK(foreignJob.feed((const uint8_t*)image.data(), image.size()));
   CHECK(foreignJob.finish(opensslVerify, &path) == ego::ota::State::SIGNATURE_INVALID);
 
@@ -249,9 +273,66 @@ static void testSignatureWithOpenssl() {
   std::string changed = image;
   changed[100] = (char)(changed[100] ^ 0xff);
   ego::ota::Job changedJob;
-  changedJob.begin(parsed);
+  changedJob.begin(parsed, "1.2.0", "ego-test");
   CHECK(changedJob.feed((const uint8_t*)changed.data(), changed.size()));
   CHECK(changedJob.finish(opensslVerify, &path) == ego::ota::State::HASH_MISMATCH);
+}
+
+static void testVersionFloorAndDeviceBinding() {
+  // The manifest is signed over image hash + version + device, so a version
+  // that the device must refuse is refused before any signature work.
+  std::string image(512, 'i');
+  uint8_t signature[256];
+  memset(signature, 0x5a, sizeof(signature));
+  char manifest[1400];
+  makeManifest(image, signature, manifest, sizeof(manifest), "1.2.0", "ego-test");
+
+  ego::ota::Manifest parsed;
+  char error[64];
+  CHECK(ego::ota::parseManifest(manifest, strlen(manifest), parsed, error, sizeof(error)));
+  CHECK(strcmp(parsed.device, "ego-test") == 0);
+
+  auto alwaysYes = [](const uint8_t*, const uint8_t*, size_t, void*) { return true; };
+
+  // Older than the running firmware -> VERSION_TOO_OLD, even with a good hash.
+  {
+    ego::ota::Job job;
+    job.begin(parsed, "1.4.0", "ego-test");
+    CHECK(job.feed((const uint8_t*)image.data(), image.size()));
+    CHECK(job.finish(alwaysYes, nullptr) == ego::ota::State::VERSION_TOO_OLD);
+  }
+  // Same version is allowed (a re-flash of the running build).
+  {
+    ego::ota::Job job;
+    job.begin(parsed, "1.2.0", "ego-test");
+    CHECK(job.feed((const uint8_t*)image.data(), image.size()));
+    CHECK(job.finish(alwaysYes, nullptr) == ego::ota::State::READY);
+  }
+  // A manifest for another robot is refused.
+  {
+    ego::ota::Job job;
+    job.begin(parsed, "1.0.0", "ego-other");
+    CHECK(job.feed((const uint8_t*)image.data(), image.size()));
+    CHECK(job.finish(alwaysYes, nullptr) == ego::ota::State::DEVICE_MISMATCH);
+  }
+  // "*" is the explicit "any device" escape hatch.
+  {
+    char anyManifest[1400];
+    makeManifest(image, signature, anyManifest, sizeof(anyManifest), "9.9.9", "*");
+    ego::ota::Manifest anyParsed;
+    CHECK(ego::ota::parseManifest(anyManifest, strlen(anyManifest), anyParsed, error,
+                                  sizeof(error)));
+    ego::ota::Job job;
+    job.begin(anyParsed, "1.0.0", "ego-whatever");
+    CHECK(job.feed((const uint8_t*)image.data(), image.size()));
+    CHECK(job.finish(alwaysYes, nullptr) == ego::ota::State::READY);
+  }
+  // Version strings compare numerically, not lexicographically.
+  CHECK(ego::ota::compareVersions("1.10.0", "1.9.9") > 0);
+  CHECK(ego::ota::compareVersions("1.4.0", "1.4.0") == 0);
+  CHECK(ego::ota::compareVersions("0.9.9", "1.0.0") < 0);
+  CHECK(ego::ota::versionBelow("1.3.9", "1.4.0"));
+  CHECK(!ego::ota::versionBelow("1.4.0", "1.4.0"));
 }
 
 static void testRollback() {
@@ -284,6 +365,7 @@ int main() {
   testManifestParsing();
   testHashAndSizeChecks();
   testSignatureWithOpenssl();
+  testVersionFloorAndDeviceBinding();
   testRollback();
   printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

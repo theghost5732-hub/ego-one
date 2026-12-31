@@ -29,15 +29,18 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hmac
 import json
 import os
 import queue
+import secrets
 import socket
 import struct
 import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections import deque
 from datetime import datetime
@@ -47,6 +50,49 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]          # dashboard/
 WEB = ROOT / "web"
 CONFIG = ROOT / "config" / "bridge.json"
+SECRETS = ROOT / "config" / "secrets.json"       # 0600, never served, never logged
+TOKEN_FILE = ROOT / "config" / "api-token"       # 0600, the dashboard access token
+
+# Hosts a model provider may point at without the owner adding one explicitly.
+# Anything else needs --provider-host, so a request cannot choose its own
+# destination and walk off with the API key.
+DEFAULT_PROVIDER_HOSTS = {
+    "api.openai.com",
+    "api.anthropic.com",
+    "generativelanguage.googleapis.com",
+    "openrouter.ai",
+    "api.groq.com",
+    "api.mistral.ai",
+    "api.deepseek.com",
+    "api.together.xyz",
+    "api.x.ai",
+    "api.fireworks.ai",
+    "api.perplexity.ai",
+}
+
+
+def load_api_token(explicit=None):
+    """Return (token, generated). Explicit wins, then the token file, else new."""
+    if explicit:
+        token = str(explicit).strip()
+        if len(token) < 24:
+            raise SystemExit("--api-token must be at least 24 characters")
+        return token, False
+    try:
+        if TOKEN_FILE.exists():
+            token = TOKEN_FILE.read_text(encoding="utf-8").strip()
+            if len(token) >= 24:
+                return token, False
+    except Exception:
+        pass
+    token = secrets.token_hex(32)
+    TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+    TOKEN_FILE.write_text(token + "\n", encoding="utf-8")
+    try:
+        os.chmod(TOKEN_FILE, 0o600)
+    except Exception:
+        pass
+    return token, True
 try:
     from mqtt_client import MqttClient
 except ImportError:                                     # run from another cwd
@@ -226,10 +272,15 @@ class Bridge:
         self.log = Log()
         self.lock = threading.RLock()
         self.config = self._load_config()
+        self.secrets = self._load_secrets()
         self.robot_ip = args.robot or self.config.get("robot_ip") or ""
         self.udp_port = args.udp_port
         self.speaker_port = args.speaker_udp_port
-        self.token = args.token if args.token is not None else self.config.get("token", "")
+        self.token = (args.token if args.token is not None
+                      else (self.secrets.get("robot_token") or self.config.get("token", "")))
+        if self.token and not self.secrets.get("robot_token"):
+            # Migrate a v1.4.0 config: the token used to sit in bridge.json.
+            self.save_secrets()
         self.connected = False
         self.last_pong = 0.0
         self.rtt_ms = None
@@ -253,6 +304,21 @@ class Bridge:
         self.commands_sent = 0
         self.stats = {"sent": 0, "errors": 0, "pongs": 0}
 
+        # Every /api request needs this token; it lives in a 0600 file.
+        self.api_token, self.token_generated = load_api_token(getattr(args, "api_token", None))
+        # Every authorized frame carries a nonce that only ever goes up, so a
+        # captured frame cannot be replayed. Starting from the wall clock means
+        # it keeps rising across bridge restarts and robot reboots.
+        self.nonce = int(time.time())
+        extra_hosts = {str(h).strip().lower() for h in (getattr(args, "provider_host", None) or [])}
+        self.allowed_provider_hosts = set(DEFAULT_PROVIDER_HOSTS) | extra_hosts
+        # The Host header and Origin must name this machine, which stops DNS
+        # rebinding and cross-site form posts from reaching the API.
+        self.allowed_hosts = {"127.0.0.1", "localhost", "::1", "[::1]"}
+        bind = (getattr(args, "bind", "") or "").strip().lower()
+        if bind and bind not in ("0.0.0.0", ""):
+            self.allowed_hosts.add(bind)
+
         self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.udp.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         self.udp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -269,20 +335,54 @@ class Bridge:
                 self.log.add("bridge", f"config unreadable ({exc}); using defaults", "error")
         return {}
 
+    def _load_secrets(self):
+        try:
+            if SECRETS.exists():
+                return json.loads(SECRETS.read_text(encoding="utf-8"))
+        except Exception as exc:
+            self.log.add("bridge", f"secrets file unreadable ({exc})", "error")
+        return {}
+
+    def save_secrets(self):
+        SECRETS.parent.mkdir(parents=True, exist_ok=True)
+        SECRETS.write_text(json.dumps({"robot_token": self.token}, indent=2), encoding="utf-8")
+        try:
+            os.chmod(SECRETS, 0o600)
+        except Exception:
+            pass
+
     def save_config(self):
         data = {
             "robot_ip": self.robot_ip,
             "udp_port": self.udp_port,
-            "token": self.token,
             "models": self.models,
         }
         CONFIG.parent.mkdir(parents=True, exist_ok=True)
         CONFIG.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        self.save_secrets()
+
+    def check_provider_url(self, url):
+        """Empty string when the URL is allowed, else the reason it is not."""
+        parsed = urllib.parse.urlparse((url or "").strip())
+        host = (parsed.hostname or "").lower()
+        if not host:
+            return "provider base_url has no host"
+        if parsed.scheme == "https":
+            pass
+        elif parsed.scheme == "http" and host in ("127.0.0.1", "localhost", "::1"):
+            pass
+        else:
+            return f"provider base_url must be https (plain http only for loopback): {url}"
+        if host not in self.allowed_provider_hosts:
+            return (f"provider host not allowed: {host}. Start the bridge with "
+                    f"--provider-host {host} if you trust it")
+        return ""
 
     # --------------------------------------------------------------------- udp
     def _frame(self, command):
         if self.token:
-            return f"AUTH {self.token} {command}"
+            self.nonce += 1
+            return f"AUTH {self.token} {self.nonce} {command}"
         return command
 
     def send_command(self, command, record=True, transport="udp"):
@@ -481,6 +581,9 @@ class Bridge:
         base = (provider.get("base_url") or "").rstrip("/")
         if not base:
             return {"ok": False, "error": "no base_url configured"}
+        problem = self.check_provider_url(base)
+        if problem:
+            return {"ok": False, "error": problem}
         url = base + (provider.get("models_path") or "/models")
         req = urllib.request.Request(url, headers=self._auth_headers(provider))
         started = time.time()
@@ -516,6 +619,9 @@ class Bridge:
         base = (provider.get("base_url") or "").rstrip("/")
         if not base:
             raise ValueError("active provider has no base_url")
+        problem = self.check_provider_url(base)
+        if problem:
+            raise ValueError(problem)
         if not provider.get("system_prompt"):
             faces = ", ".join(f["name"] for f in load_firmware()["expressions"])
             system = (
@@ -654,6 +760,8 @@ class Bridge:
             serial_live = bool(self.info_at) and (now - self.info_at) < 8.0
             return {
                 "bridge": {
+                    "auth_required": True,
+                    "token_generated": self.token_generated,
                     "uptime_s": round(now - self.started_at),
                     "stats": dict(self.stats),
                     "serial_status": self.serial_status,
@@ -715,6 +823,52 @@ class Handler(BaseHTTPRequestHandler):
     def _error(self, message, status=400):
         self._json({"ok": False, "error": str(message)}, status)
 
+    def _client_host_ok(self):
+        host = (self.headers.get("Host") or "").split(":")[0].strip().lower()
+        return host in getattr(self.bridge, "allowed_hosts", {"127.0.0.1", "localhost"})
+
+    def _origin_ok(self):
+        origin = self.headers.get("Origin")
+        if not origin:
+            return True          # not a browser request: curl, tests, scripts
+        host = (urllib.parse.urlparse(origin).hostname or "").lower()
+        return host in getattr(self.bridge, "allowed_hosts", {"127.0.0.1", "localhost"})
+
+    def _token_ok(self):
+        supplied = ""
+        header = self.headers.get("Authorization") or ""
+        if header.lower().startswith("bearer "):
+            supplied = header[7:].strip()
+        if not supplied:
+            supplied = (self.headers.get("X-EGO-Token") or "").strip()
+        if not supplied and "?" in self.path:
+            query = self.path.split("?", 1)[1]
+            for pair in query.split("&"):
+                if pair.startswith("token="):
+                    supplied = urllib.parse.unquote(pair.split("=", 1)[1])
+                    break
+        expected = getattr(self.bridge, "api_token", "")
+        return bool(supplied) and bool(expected) and hmac.compare_digest(supplied, expected)
+
+    def _guard(self, method):
+        if not self._client_host_ok():
+            self._error("host not allowed", 403)
+            return False
+        if not self._token_ok():
+            self._json({"ok": False, "error": "unauthorized",
+                        "hint": "send Authorization: Bearer <token>; the token is in dashboard/config/api-token"},
+                       401)
+            return False
+        if method == "POST":
+            if not self._origin_ok():
+                self._error("origin not allowed", 403)
+                return False
+            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if ctype != "application/json":
+                self._error("Content-Type must be application/json", 415)
+                return False
+        return True
+
     def _body(self):
         length = int(self.headers.get("Content-Length") or 0)
         if not length:
@@ -758,6 +912,8 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         b = self.bridge
         try:
+            if path.startswith("/api/") and not self._guard("GET"):
+                return
             if path == "/api/state":
                 return self._json(b.snapshot())
             if path == "/api/logs":
@@ -817,6 +973,8 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         b = self.bridge
         try:
+            if not self._guard("POST"):
+                return
             body = self._body()
             if path == "/api/command":
                 cmd = body.get("command", "")
@@ -940,6 +1098,10 @@ def main(argv=None):
     ap.add_argument("--serial", help="serial port for full telemetry and Wi-Fi setup (e.g. COM5, /dev/ttyUSB0)")
     ap.add_argument("--bind", default="127.0.0.1", help="HTTP bind address (0.0.0.0 to open the dashboard to your LAN)")
     ap.add_argument("--http-port", type=int, default=8080)
+    ap.add_argument("--api-token", help="token required on every /api request "
+                    "(default: dashboard/config/api-token, generated on first run)")
+    ap.add_argument("--provider-host", action="append", metavar="HOST",
+                    help="allow this host for a model provider base_url (repeatable)")
     ap.add_argument("--mqtt-host", help="MQTT broker host (the robot connects out to the same broker)")
     ap.add_argument("--mqtt-port", type=int, default=8883)
     ap.add_argument("--mqtt-user")
@@ -969,6 +1131,8 @@ def main(argv=None):
         print(f"  LAN       : http://<this-PC-IP>:{args.http_port}/  (open to the network)")
     print(f"  robot     : {bridge.robot_ip or '(not set, use discovery)'}:{bridge.udp_port}")
     print(f"  serial    : {bridge.serial_status}")
+    print(f"  api token : {bridge.api_token}" + ("  (new, saved)" if bridge.token_generated else ""))
+    print(f"  token file: {TOKEN_FILE}")
     print("  Ctrl+C to stop")
 
     # keep the console honest about connection state

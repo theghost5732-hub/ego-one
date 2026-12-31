@@ -6,7 +6,9 @@
     <domain-config cleartextTrafficPermitted="true">
         <domain includeSubdomains="true">localhost</domain>
         <domain includeSubdomains="true">127.0.0.1</domain>
-        <domain includeSubdomains="true">192.168.0.0</domain>
-        <domain includeSubdomains="true">10.0.0.0</domain>
+        <!-- IP literals for the robot and a host bridge on the LAN. Network
+             ranges are not valid here: a <domain> must be a host name or a
+             single IP literal. -->
+        <domain includeSubdomains="false">192.168.4.1</domain>
     </domain-config>
 </network-security-config>

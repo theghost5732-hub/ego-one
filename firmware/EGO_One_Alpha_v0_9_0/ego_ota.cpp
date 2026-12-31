@@ -43,6 +43,8 @@ const char* stateName(State state) {
     case State::RECEIVING: return "receiving";
     case State::SIZE_MISMATCH: return "size_mismatch";
     case State::HASH_MISMATCH: return "hash_mismatch";
+    case State::VERSION_TOO_OLD: return "version_too_old";
+    case State::DEVICE_MISMATCH: return "device_mismatch";
     case State::SIGNATURE_INVALID: return "signature_invalid";
     case State::READY: return "ready";
   }
@@ -63,7 +65,7 @@ bool parseManifest(const char* text, size_t length, Manifest& out, char* error,
   }
 
   bool haveMagic = false, haveVersion = false, haveSize = false, haveHash = false,
-       haveSignature = false;
+       haveDevice = false, haveSignature = false;
   size_t position = 0;
   char line[600];
   while (position < length) {
@@ -81,7 +83,7 @@ bool parseManifest(const char* text, size_t length, Manifest& out, char* error,
     position = end + 1;
 
     if (!haveMagic) {
-      if (strcmp(line, "EGO-OTA 1") != 0) {
+      if (strcmp(line, kMagic) != 0) {
         if (error) snprintf(error, errorCapacity, "bad magic");
         return false;
       }
@@ -121,6 +123,30 @@ bool parseManifest(const char* text, size_t length, Manifest& out, char* error,
       haveSize = true;
       continue;
     }
+    if (startsWith(line, "device=")) {
+      if (haveDevice) {
+        if (error) snprintf(error, errorCapacity, "duplicate device");
+        return false;
+      }
+      const char* value = line + 7;
+      const size_t valueLength = strlen(value);
+      if (valueLength == 0 || valueLength >= kDeviceIdLength) {
+        if (error) snprintf(error, errorCapacity, "bad device");
+        return false;
+      }
+      for (size_t i = 0; i < valueLength; ++i) {
+        const char c = value[i];
+        const bool allowed = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+                             (c >= 'A' && c <= 'Z') || c == '-' || c == '_' || c == '*';
+        if (!allowed) {
+          if (error) snprintf(error, errorCapacity, "bad device");
+          return false;
+        }
+      }
+      memcpy(out.device, value, valueLength + 1);
+      haveDevice = true;
+      continue;
+    }
     if (startsWith(line, "sha256=")) {
       if (haveHash || !parseHex(line + 7, out.sha256, sizeof(out.sha256))) {
         if (error) snprintf(error, errorCapacity, "bad sha256");
@@ -141,7 +167,7 @@ bool parseManifest(const char* text, size_t length, Manifest& out, char* error,
     return false;
   }
 
-  if (!haveMagic || !haveVersion || !haveSize || !haveHash || !haveSignature) {
+  if (!haveMagic || !haveVersion || !haveSize || !haveHash || !haveDevice || !haveSignature) {
     if (error) snprintf(error, errorCapacity, "missing field");
     return false;
   }
@@ -149,15 +175,37 @@ bool parseManifest(const char* text, size_t length, Manifest& out, char* error,
   return true;
 }
 
+int compareVersions(const char* left, const char* right) {
+  for (int part = 0; part < 3; ++part) {
+    uint32_t a = 0, b = 0;
+    while (left != nullptr && *left >= '0' && *left <= '9') a = a * 10u + (uint32_t)(*left++ - '0');
+    while (right != nullptr && *right >= '0' && *right <= '9') b = b * 10u + (uint32_t)(*right++ - '0');
+    if (a != b) return a < b ? -1 : 1;
+    if (left != nullptr && *left == '.') ++left;
+    if (right != nullptr && *right == '.') ++right;
+  }
+  return 0;
+}
+
+bool versionBelow(const char* candidate, const char* running) {
+  return compareVersions(candidate, running) < 0;
+}
+
 Job::Job() : received_(0), state_(State::IDLE) {
   memset(&manifest_, 0, sizeof(manifest_));
   memset(digest_, 0, sizeof(digest_));
+  memset(bound_, 0, sizeof(bound_));
+  runningVersion_[0] = '\0';
+  deviceId_[0] = '\0';
 }
 
-void Job::begin(const Manifest& manifest) {
+void Job::begin(const Manifest& manifest, const char* runningVersion, const char* deviceId) {
   manifest_ = manifest;
   hash_.begin();
   memset(digest_, 0, sizeof(digest_));
+  memset(bound_, 0, sizeof(bound_));
+  snprintf(runningVersion_, sizeof(runningVersion_), "%s", runningVersion ? runningVersion : "0.0.0");
+  snprintf(deviceId_, sizeof(deviceId_), "%s", deviceId ? deviceId : "");
   received_ = 0;
   state_ = manifest.valid ? State::RECEIVING : State::IDLE;
 }
@@ -184,7 +232,25 @@ State Job::finish(VerifyFn verify, void* context) {
     state_ = State::HASH_MISMATCH;
     return state_;
   }
-  if (verify == nullptr || !verify(digest_, manifest_.signature, kSignatureBytes, context)) {
+  // Anti-rollback: a correctly signed older image is still refused.
+  if (versionBelow(manifest_.version, runningVersion_)) {
+    state_ = State::VERSION_TOO_OLD;
+    return state_;
+  }
+  // The manifest names the device it is for, so one robot's update cannot be
+  // installed on another.
+  if (strcmp(manifest_.device, "*") != 0 && strcmp(manifest_.device, deviceId_) != 0) {
+    state_ = State::DEVICE_MISMATCH;
+    return state_;
+  }
+  // The signature covers the image hash, the version and the device id.
+  Sha256 bound;
+  bound.begin();
+  bound.update(digest_, sizeof(digest_));
+  bound.update(manifest_.version, strlen(manifest_.version));
+  bound.update(manifest_.device, strlen(manifest_.device));
+  bound.finish(bound_);
+  if (verify == nullptr || !verify(bound_, manifest_.signature, kSignatureBytes, context)) {
     state_ = State::SIGNATURE_INVALID;
     return state_;
   }

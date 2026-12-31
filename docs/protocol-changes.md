@@ -1,0 +1,97 @@
+# Protocol changes in v1.5.0 (breaking)
+
+The security review of 2026-12-31 changed the wire protocol in four places and
+the host bridge in three. Nothing here is optional: a host built for v1.4.0
+cannot command a v1.5.0 device, and the dashboard will not answer without its
+token. This file is the migration list.
+
+## 1. Commands need a nonce
+
+```
+v1.4.0   AUTH <token> <command>
+v1.5.0   AUTH <token 32 hex> <nonce decimal> <command...>
+```
+
+The nonce must be strictly greater than the last accepted one since the device
+booted. A bridge or script that sends the same nonce twice gets
+`refused (replay)`. The bundled bridge starts its counter at the wall clock, so
+restarting the bridge or the robot does not produce a lower number.
+
+`ego::auth::LanAuth::authorizeLine()` implements the rule; see
+`firmware/EGO_One_Alpha_v0_9_0/ego_auth.h`.
+
+## 2. Pairing replaces the AUDIOHOST handshake
+
+```
+v1.4.0   AUDIOHOST <ip> <port> <token>     (first claim won, token from the caller)
+v1.5.0   PAIR START                        (device shows a 6-digit code, 60 s)
+         PAIR CONFIRM <code>               (device generates the token, prints OK)
+         PAIR STATUS
+         AUDIOHOST <ip> <port>             (audio destination only, needs AUTH)
+```
+
+`PAIRFORGET` (serial only) throws the token away and returns the device to the
+unpaired state. `TOKEN ROTATE` is gone: rotating a credential the network could
+set was the problem.
+
+The display shows the code while the window is open. A device with no token
+answers `PING` and `PAIR` and refuses everything else.
+
+## 3. OTA manifests are version 2
+
+```
+EGO-OTA 2
+version=1.5.0
+size=870085
+device=ego-3f2a91          # or * for any device
+sha256=<64 hex>
+sig=<512 hex>              # RSA-2048 over sha256( sha256(image) || version || device )
+```
+
+`tools/ota/sign.py` produces this format (`--device` defaults to `*`). A v1
+manifest is rejected with `bad magic`. The device refuses a version below the
+running firmware (`version_too_old`) and a manifest for another device
+(`device_mismatch`), before it spends time on the signature.
+
+OTA also requires `EGO_OTA_ROOT_CA` in `secrets.h`: the download is TLS with a
+verified certificate, and with no CA the command prints
+`ERR OTA needs EGO_OTA_ROOT_CA in secrets.h` and stops.
+
+## 4. Provisioning needs a paired device and a password
+
+`PROVISION START` now refuses when the device is unpaired, and the setup AP is
+WPA2 with a password generated for that five-minute window (printed on the
+console and shown on the display). The form still asks for the pairing token.
+
+## 5. The host bridge requires a token
+
+Every `/api` request needs `Authorization: Bearer <token>` (or `?token=` for the
+event stream, which `EventSource` cannot put in a header). The token is in
+`dashboard/config/api-token`, created on first run with mode 0600 and printed
+once at startup:
+
+```
+EGO One bridge
+  dashboard : http://127.0.0.1:8080/
+  api token : 3f9c...            (new, saved)
+  token file: .../dashboard/config/api-token
+```
+
+The dashboard asks for it on first load and keeps it in `sessionStorage` for the
+tab. `--api-token` pins a known value (the test suite uses that).
+
+## 6. Model providers are allowlisted
+
+`POST /api/models` still stores provider objects, but `probe` and `chat` refuse
+a `base_url` whose host is not in the built-in list (OpenAI, Anthropic, Google,
+OpenRouter, Groq, Mistral, DeepSeek, Together, xAI, Fireworks, Perplexity) or in
+`--provider-host`. Plain `http://` is only allowed for loopback. Before this,
+any caller could point a provider at their own server and the bridge would send
+the owner's API key to it.
+
+## 7. The robot token moved out of `bridge.json`
+
+`bridge.json` keeps `robot_ip`, `udp_port` and the model list. The robot token
+lives in `dashboard/config/secrets.json` with mode 0600. Existing installs are
+migrated on first start: the old `token` field is read once and rewritten into
+the secrets file.

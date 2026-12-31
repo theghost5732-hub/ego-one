@@ -29,6 +29,26 @@ sys.path.insert(0, str(DASH / "tests"))
 
 from mock_robot import MockRobot  # noqa: E402
 
+# The bridge requires its API token on every /api request (security hardening).
+# The tests pass a fixed one and attach it to every call below.
+TOKEN = "ego-test-bridge-token-0123456789abcdef"
+
+_real_urlopen = urllib.request.urlopen
+
+
+def _authed_urlopen(request, *args, **kwargs):
+    url = request.full_url if hasattr(request, "full_url") else str(request)
+    if "/api/" in url:
+        if hasattr(request, "full_url"):
+            if not request.headers.get("Authorization"):
+                request.add_header("Authorization", "Bearer " + TOKEN)
+        else:
+            request = urllib.request.Request(url, headers={"Authorization": "Bearer " + TOKEN})
+    return _real_urlopen(request, *args, **kwargs)
+
+
+urllib.request.urlopen = _authed_urlopen
+
 
 def free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
@@ -52,7 +72,8 @@ class BridgeTest(unittest.TestCase):
         cls.bridge = subprocess.Popen(
             [sys.executable, str(DASH / "server" / "ego_bridge.py"),
              "--robot", "127.0.0.1", "--udp-port", str(cls.udp_port),
-             "--serial", cls.pty, "--http-port", str(cls.http_port)],
+             "--serial", cls.pty, "--http-port", str(cls.http_port),
+             "--api-token", TOKEN],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         )
         cls.base = f"http://127.0.0.1:{cls.http_port}"
@@ -197,7 +218,7 @@ class MqttChannelTest(unittest.TestCase):
         cls.bridge = subprocess.Popen(
             [sys.executable, str(DASH / "server" / "ego_bridge.py"),
              "--robot", "127.0.0.1", "--udp-port", str(cls.udp_port),
-             "--http-port", str(cls.http_port),
+             "--http-port", str(cls.http_port), "--api-token", TOKEN,
              "--mqtt-host", "127.0.0.1", "--mqtt-port", str(cls.broker.port), "--mqtt-plain"],
         )
         cls.base = f"http://127.0.0.1:{cls.http_port}"
@@ -299,7 +320,7 @@ class MqttTlsTest(unittest.TestCase):
         def start_bridge(extra):
             port = free_tcp_port()
             proc = subprocess.Popen([sys.executable, str(DASH / "server" / "ego_bridge.py"),
-                                     "--http-port", str(port), "--mqtt-host", "localhost",
+                                     "--http-port", str(port), "--api-token", TOKEN, "--mqtt-host", "localhost",
                                      "--mqtt-port", str(cls.broker.port)] + extra)
             base = f"http://127.0.0.1:{port}"
             for _ in range(80):
@@ -348,7 +369,7 @@ class MqttTlsTest(unittest.TestCase):
         # Same broker, no CA given: the handshake must fail instead of silently passing.
         port = free_tcp_port()
         proc = subprocess.Popen([sys.executable, str(DASH / "server" / "ego_bridge.py"),
-                                 "--http-port", str(port), "--mqtt-host", "localhost",
+                                 "--http-port", str(port), "--api-token", TOKEN, "--mqtt-host", "localhost",
                                  "--mqtt-port", str(self.broker.port)])
         try:
             base = f"http://127.0.0.1:{port}"

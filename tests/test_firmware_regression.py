@@ -22,8 +22,10 @@ CORE_H = (SKETCH_DIR / 'ego_core.h').read_text(encoding='utf-8')
 
 class Version(unittest.TestCase):
     def test_version_1_0_0(self):
-        self.assertIn('FIRMWARE_VERSION[] = "1.4.0"', CODE)
-        self.assertIn('EGO ONE FIRMWARE v1.4.0', CODE)
+        # v1.5.0: the security hardening changed the wire protocol, so the
+        # version moved. The banner now prints FIRMWARE_VERSION itself.
+        self.assertIn('FIRMWARE_VERSION[] = "1.5.0"', CODE)
+        self.assertIn('EGO ONE FIRMWARE v%s', CODE)
 
     def test_core_module_included(self):
         self.assertIn('#include "ego_core.h"', CODE)
@@ -31,8 +33,12 @@ class Version(unittest.TestCase):
 
 class Security(unittest.TestCase):
     def test_no_tls_insecure_shortcut(self):
-        for pattern in ('setInsecure', 'setInsecureClient', 'verifyNone'):
-            self.assertNotIn(pattern, CODE)
+        # Comments are allowed to mention setInsecure() (the OTA code explains
+        # why it builds its own client); a call is not.
+        code_only = '\n'.join(line for line in CODE.splitlines()
+                              if not line.strip().startswith('//'))
+        for pattern in ('.setInsecure()', 'setInsecureClient', 'verifyNone'):
+            self.assertNotIn(pattern, code_only)
 
     def test_no_unbounded_c_string_calls(self):
         # strcpy/strcat/sprintf/gets have no place in firmware that parses
@@ -63,8 +69,12 @@ class Security(unittest.TestCase):
 
     def test_udp_commands_require_pairing(self):
         self.assertIn('void processUdpCommand(', CODE)
-        self.assertIn('AUTH ', CODE)
-        self.assertIn('audioHostToken', CODE)
+        # v1.5.0: one authorization module for every channel, a nonce per
+        # command, and pairing that needs a code shown on the device.
+        self.assertIn('lanAuth.authorizeLine(', CODE)
+        self.assertIn('if (!lanAuth.paired())', CODE)
+        self.assertIn('pairing.confirm(', CODE)
+        self.assertNotIn('audioHostToken', CODE)
 
     def test_security_monitor_is_receive_only(self):
         self.assertIn('receive-only management-frame detector', CODE)
@@ -107,8 +117,7 @@ class MqttTls(unittest.TestCase):
 
     def test_mqtt_commands_require_auth(self):
         body = CODE.split('static void egoMqttHandleIncoming() {', 1)[1].split('static void egoMqttTick(', 1)[0]
-        self.assertIn('AUTH ', body)
-        self.assertIn('pairToken', body)
+        self.assertIn('lanAuth.authorizeLine(publish.payload', body)
 
     def test_mqtt_has_backoff(self):
         self.assertIn('ego::mqtt::Backoff mqttBackoff', CODE)
@@ -132,8 +141,7 @@ class WebSocketTls(unittest.TestCase):
 
     def test_ws_commands_require_auth(self):
         body = CODE.split('static void egoWsHandleIncoming() {', 1)[1].split('static void egoWsTick(', 1)[0]
-        self.assertIn('AUTH ', body)
-        self.assertIn('pairToken', body)
+        self.assertIn('lanAuth.authorizeLine(frame.payload', body)
 
 
 class DiscoveryAndProvisioning(unittest.TestCase):
