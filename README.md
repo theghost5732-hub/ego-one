@@ -2,7 +2,9 @@
 
 Firmware for EGO One, a small ESP32 companion robot with an expressive OLED face. Part of the M19 Robotics project in Egypt.
 
-**Status: alpha.** The firmware compiles and its source-level regression tests pass. The author is testing it on real hardware now, so expect rough edges.
+**Status: alpha.** Firmware **1.5.1** changes the protocol: a 1.4.0 host can no
+longer draw on the screen or drive the speaker. Read `docs/migration-1.4-to-1.5.md`
+before flashing a device you already use, and see `CHANGELOG.md`. The firmware compiles and its source-level regression tests pass. The author is testing it on real hardware now, so expect rough edges.
 
 > **التطبيق محتاج بناء APK قبل الاستخدام، التعديل لم يُختبر.** The Android app's `AUTH` frame changed in v1.5.1 (it now carries a nonce). That edit has **not been compiled or tested**: there is no Android SDK on the machine where it was made. Build an APK (`android/build_apk.sh`) and run one command against a real robot before treating the app as working.
 
@@ -23,7 +25,7 @@ Firmware for EGO One, a small ESP32 companion robot with an expressive OLED face
 Not implemented yet: external I2S amplifier backend, camera, motors, Spotify, desktop action skills.
 
 
-## Security hardening (v1.5.0)
+## Security hardening (v1.5.1)
 
 The security review of 2026-12-31 changed the protocol: commands now carry a
 nonce, pairing needs a code from the display, OTA manifests are version 2 and

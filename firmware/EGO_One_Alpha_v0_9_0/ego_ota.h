@@ -6,7 +6,7 @@
 // Wire format (text, one field per line, strict):
 //
 //   EGO-OTA 2
-//   version=1.5.0
+//   version=1.5.1
 //   size=870085
 //   device=ego-3f2a91        ("*" accepts any device)
 //   sha256=<64 hex chars>

@@ -9,7 +9,7 @@ FACE_H = (FACE_DIR / 'ego_faces.h').read_text(encoding='utf-8')
 
 class FirmwareRegression(unittest.TestCase):
     def test_version(self):
-        self.assertIn('FIRMWARE_VERSION[] = "1.5.0"', CODE)
+        self.assertIn('FIRMWARE_VERSION[] = "1.5.1"', CODE)
         self.assertIn('EGO ONE FIRMWARE v%s', CODE)
     def test_classic_esp32_i2s_ports_separate(self):
         self.assertIn('MIC_I2S_PORT = I2S_NUM_1', CODE)

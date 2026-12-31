@@ -1,6 +1,6 @@
 # EGO One security notes
 
-This file is the threat model for the EGO One firmware (v1.5.0), the host
+This file is the threat model for the EGO One firmware (v1.5.1), the host
 bridge and the dashboard. It says who the adversary is, what is protected, what
 is **not** protected, and how to report a problem. Every claim in the
 "protected" list below is backed by a test that fails when the control is
@@ -118,6 +118,17 @@ that host. It has no camera, no motors and no internet account of its own.
   different origin and is refused. (`test_bridge_attack.py` H10–H20: 12 of 12
   blocked.) A local process that can read the token file can still use the API;
   the token is a door key, not a sandbox.
+- **The Android app is signed with a debug key.** `android/build_apk.sh` signs
+  with the well-known Android debug keystore and the built APK is committed under
+  `android/dist/`. Anyone can build an APK with the same signing identity, so the
+  signature proves nothing and Android will happily install a replacement. This
+  is an **open item**: a release build needs a release keystore, which belongs to
+  the account owner and is not in this repository. Until then, treat the APK as a
+  development artifact and install it only on your own phone.
+- **OTA and pairing are untested on hardware.** The signed-OTA logic, the TLS
+  root CA path and the pairing flow are covered by host-side tests only. No board
+  has run an OTA or a pairing in this release. Treat both as unverified until a
+  bench run says otherwise.
 - **The MQTT broker sees the device token.** TLS ends at the broker, and the
   command payload carries `AUTH <token> ...`. Use a broker you control, or move
   to per-device certificates before pointing the robot at a hosted broker.

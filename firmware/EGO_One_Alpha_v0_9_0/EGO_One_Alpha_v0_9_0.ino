@@ -147,7 +147,7 @@ static constexpr uint8_t PIN_I2C_SCL = 22;
 static constexpr uint8_t PIN_TOUCH   = 4;
 static constexpr uint16_t UDP_PORT   = 4210;
 static constexpr uint16_t SPEAKER_UDP_PORT = 4211;
-static constexpr char FIRMWARE_VERSION[] = "1.5.0";
+static constexpr char FIRMWARE_VERSION[] = "1.5.1";
 static constexpr size_t MEDIA_FRAME_BYTES = 1024; // 128x64 monochrome XBM
 // Audio capture is opt-in at runtime: AUDIO START / AUDIO STOP.
 static constexpr i2s_port_t MIC_I2S_PORT = I2S_NUM_1;
@@ -699,7 +699,7 @@ void renderClock() {
 
 void renderStatus() {
   u8g2.setFont(u8g2_font_6x12_tf);
-  u8g2.drawStr(3, 12, "EGO ONE / v1.5.0");
+  u8g2.drawStr(3, 12, "EGO ONE / v1.5.1");
   u8g2.drawHLine(3, 16, 122);
   u8g2.drawStr(3, 31, "STATE:");
   u8g2.drawStr(48, 31, stateName(currentState));
@@ -1024,7 +1024,8 @@ void processHostCommand(const char* command) {
     Serial.println("EYES <open 0-100> <width 16-32> | SQUINT <0-100> | MOUTH <style> <open 0-100>");
     Serial.println("BLINK | BLINK2 | WINK L|R | FACELIST | FACEINFO");
     Serial.println("WIFI <ssid>|<password> | WIFI CLEAR | INFO | PING");
-    Serial.println("AUDIOHOST <IPv4> <port> [token] | AUDIOHOST RELEASE | AUDIO START | AUDIO STOP");
+    Serial.println("FACTORY RESET | FACTORY RESET CONFIRM (erases everything, serial only)");
+  Serial.println("AUDIOHOST <IPv4> <port> [token] | AUDIOHOST RELEASE | AUDIO START | AUDIO STOP");
     Serial.println("TTS START | TTS END | TTS ABORT (speaker UDP port 4211)");
     Serial.println("SECURITY ON/OFF/STATUS/RESET | SECURITY THRESHOLD <1-100>");
   Serial.println("ROUTER LIST|ADD <id> <model> <key 0/1> <avail 0/1>|SELECT <id> [model]|ASK <text>|DELTA <text>|DONE|ERROR [msg]|FAILOVER|STATUS");
@@ -1093,7 +1094,48 @@ void processUdpCommand(const char* command, const IPAddress& sender) {
   Serial.printf("[NET] command refused (%s)\n", ego::auth::resultName(result));
 }
 
+// Set by "FACTORY RESET", cleared by anything else. Wiping a device is
+// destructive and irreversible, so it takes two lines and it is serial only.
+static uint32_t factoryResetArmedAt = 0;
+
 void processSerialCommand(const char* command) {
+  if (strcmp(command, "FACTORY RESET") == 0) {
+    factoryResetArmedAt = millis();
+    Serial.println("WARNING: this erases Wi-Fi credentials, the pairing token, the nonce floor");
+    Serial.println("and every preference on the device. It cannot be undone.");
+    Serial.println("Send FACTORY RESET CONFIRM within 60 s to do it.");
+    return;
+  }
+  if (strcmp(command, "FACTORY RESET CONFIRM") == 0) {
+    if (factoryResetArmedAt == 0 || (uint32_t)(millis() - factoryResetArmedAt) > 60000u) {
+      Serial.println("ERR factory reset was not armed (send FACTORY RESET first, within 60 s)");
+      return;
+    }
+    Serial.println("[FACTORY] erasing Wi-Fi credentials, pairing token and preferences");
+    stopSecurityMonitor("factory reset");
+    preferences.begin("ego-net", false);
+    preferences.clear();
+    preferences.end();
+    preferences.begin("ego-auth", false);
+    preferences.clear();
+    preferences.end();
+    preferences.begin("ego-state", false);
+    preferences.clear();
+    preferences.end();
+    lanAuth.clearToken();
+    lanAuth.setNonceFloor(0);
+    mediaStream.clear();
+    speakerStream.clear();
+    pairing.forget();
+    pairToken[0] = '\0';
+    hostSession.authenticated = false;
+    Serial.println("OK factory reset done; restarting unpaired");
+    Serial.flush();
+    delay(200);
+    ESP.restart();
+    return;
+  }
+  if (factoryResetArmedAt != 0) factoryResetArmedAt = 0;
   if (strncmp(command, "PAIRFORGET", 10) == 0) {
     // Serial only. This throws the credential away and the device goes back to
     // needing a code from its own display; it must never be reachable over the
@@ -2673,7 +2715,9 @@ static void egoMdnsStart() {
     return;
   }
   MDNS.addService("ego", "tcp", UDP_PORT);
-  MDNS.addServiceTxt("ego", "tcp", "fw", (const char*)FIRMWARE_VERSION);
+  // No firmware version in the TXT record: a device on the LAN should not
+  // announce which release it runs. The device id stays, because discovery
+  // needs it and it is not a secret.
   MDNS.addServiceTxt("ego", "tcp", "id", (const char*)mqttDeviceId);
   mdnsStarted = true;
   Serial.printf("[MDNS] ego-one.local -> %s\n", WiFi.localIP().toString().c_str());
