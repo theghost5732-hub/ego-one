@@ -132,3 +132,30 @@ counts from zero will be refused until it catches up.
 own port**. `http://127.0.0.1:3000` (another local dev server) is refused with
 403. POST bodies over 256 KB are refused with 413 before they are read, and a
 body read times out after 10 s.
+
+## 11. Media and speaker frames carry a tag (breaking)
+
+Before this, the only check on a 1025-byte display frame or a speaker packet was
+"it came from the bound host's IP address". An address is not an identity: a
+spoofed source could draw on the display or talk through the speaker.
+
+Every frame now carries a counter and an 8-byte HMAC-SHA256 tag over
+`counter || payload`, with a key derived as
+`HMAC-SHA256(pairing token, boot id big endian)`.
+
+```
+media    [type 1][counter 4 BE][bitmap 1024][tag 8]                  = 1037 bytes
+speaker  "EGT1"[seq 2 LE][count 2 LE][counter 4 BE][samples count][tag 8]
+```
+
+* The counter must be fresh: a sliding window of 64 accepts reordering but
+  refuses a replay.
+* The boot id is new on every boot, so a frame captured before a reboot does not
+  verify after it.
+* `PONG` gained a `BOOT=<8 hex>` field. A host that does not have it must send
+  `PING` before streaming.
+* **A 1.4.0 host cannot draw on the screen or drive the speaker any more.** The
+  bridge (`seal_media_frame`, `stream_key`) and the Android app do this; any
+  other host has to implement the two lines above.
+* Nothing changes for a device with no pairing token: it accepts no stream at
+  all, which is the intended state before pairing.

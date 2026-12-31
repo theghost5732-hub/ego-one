@@ -18,6 +18,8 @@ you point it there yourself.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import hmac
 import json
 import os
 import socket
@@ -25,7 +27,7 @@ import sys
 import threading
 import time
 
-VERSION = "1.4.0"
+VERSION = "1.5.1"
 FACES = [
     "neutral", "happy", "very_happy", "excited", "delighted", "curious", "very_curious",
     "thinking", "deep_thinking", "listening", "attentive", "speaking", "whispering",
@@ -49,8 +51,12 @@ class MockRobot:
         self.host = host
         self.verbose = verbose
         self.log_path = log_path
-        self.commands = []          # every command line received, in order
-        self.media_frames = []
+        self.commands = []          # every raw line received, in order
+        self.parsed_commands = []   # the command inside the AUTH envelope
+        self.media_frames = []      # (type, bitmap) of frames that passed the tag check
+        self.media_rejected = 0     # frames refused: bad tag, replay, or untagged 1.4.0
+        self._media_counter = 0
+        self.boot_id = int.from_bytes(os.urandom(4), "big")
         self.bound_host = None
         self.face = "curious"
         self.state = "BOOTING"
@@ -99,6 +105,12 @@ class MockRobot:
             except OSError:
                 pass
 
+    def _stream_tag(self, counter, payload):
+        key = hmac.new(self.token.encode(), self.boot_id.to_bytes(4, "big"),
+                       hashlib.sha256).digest()
+        return hmac.new(key, counter.to_bytes(4, "big") + bytes(payload),
+                        hashlib.sha256).digest()[:8]
+
     # ------------------------------------------------------------------- loop
     def _note(self, line):
         self.commands.append(line)
@@ -116,11 +128,25 @@ class MockRobot:
                 continue
             except OSError:
                 break
-            if len(data) == 1025:
+            if len(data) == 1037:
+                # v1.5.1: [type 1][counter 4][bitmap 1024][tag 8]
                 frame_type = data[0]
-                self.media_frames.append((frame_type, data[1:]))
-                self._note(f"MEDIA type={frame_type} bytes=1024")
-                self.screen = "MEDIA"
+                counter = int.from_bytes(data[1:5], "big")
+                bitmap = data[5:5 + 1024]
+                tag = data[5 + 1024:]
+                expected = self._stream_tag(counter, bitmap)
+                if self.token and hmac.compare_digest(tag, expected) and counter > self._media_counter:
+                    self._media_counter = counter
+                    self.media_frames.append((frame_type, bitmap))
+                    self._note(f"MEDIA type={frame_type} bytes=1024 counter={counter}")
+                    self.screen = "MEDIA"
+                else:
+                    self.media_rejected += 1
+                    self._note("MEDIA rejected: bad tag or replay")
+                continue
+            if len(data) == 1025:
+                self.media_rejected += 1
+                self._note("MEDIA rejected: untagged 1.4.0 frame")
                 continue
             line = data.decode("utf-8", "replace").strip()
             self._note(line)
@@ -129,6 +155,26 @@ class MockRobot:
                 self.sock.sendto(reply.encode("utf-8"), addr)
 
     def _handle(self, line, addr):
+        authenticated = False
+        if self.token and line.startswith("AUTH "):
+            # v1.5.1: AUTH <token> <nonce> <command>
+            fields = line[5:].split(" ", 2)
+            if fields[0] != self.token:
+                self._note("ERR token mismatch")
+                return None
+            if len(fields) < 3 or not fields[1].isdigit():
+                self._note("ERR missing nonce")
+                return None
+            line = fields[2]
+            authenticated = True
+        elif line.startswith("AUTH "):
+            # No token configured: accept the envelope and use the command.
+            fields = line[5:].split(" ", 2)
+            if len(fields) >= 3:
+                line = fields[2]
+                authenticated = True
+        if authenticated or not self.token:
+            self.parsed_commands.append(line)
         if line == "STATUS":
             # Not in firmware v0.9.0 yet: this is the proposed UDP telemetry shape
             # the bridge already understands, so the feature can be tested early.
@@ -144,20 +190,14 @@ class MockRobot:
             })
         if line == "PING":
             return (f"PONG EGO_ONE {VERSION} {self.host} "
-                    f"MIC={1 if self.mic else 0} SPK={1 if self.spk else 0} SEC={1 if self.sec else 0}")
+                    f"MIC={1 if self.mic else 0} SPK={1 if self.spk else 0} "
+                    f"SEC={1 if self.sec else 0} BOOT={self.boot_id:08x}")
         # pairing model of v0.9.0
         if self.bound_host and addr[0] != self.bound_host and not line.startswith("PING"):
             return None
-        if self.token:
-            if line.startswith("AUTH "):
-                tok, _, rest = line[5:].partition(" ")
-                if tok != self.token:
-                    self._note("ERR token mismatch")
-                    return None
-                line = rest
-            elif not (line.startswith("AUDIOHOST ") or line == "PING"):
-                self._note("ERR missing AUTH")
-                return None
+        if self.token and not authenticated and not line.startswith("AUDIOHOST "):
+            self._note("ERR missing AUTH")
+            return None
         if line.startswith("AUDIOHOST "):
             self.bound_host = addr[0]
             return None

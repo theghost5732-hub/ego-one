@@ -237,7 +237,11 @@
     async media(frameType, xbm) {
       if (NATIVE) {
         var e = this.endpoint();
-        var res = JSON.parse(await NativeRpc.call('mediaAsync', [e.host, e.port, frameType, bytesToBase64(xbm)]));
+        // The device authenticates display frames with a key derived from the
+        // robot token and its boot id, so the app has to pass both.
+        var boot = (Ctl.pong && Ctl.pong.boot) || '';
+        var res = JSON.parse(await NativeRpc.call('mediaAsync',
+          [e.host, e.port, frameType, bytesToBase64(xbm), Ctl.token || '', boot]));
         this.pushLog({ source: 'udp', dir: 'tx', text: '→ MEDIA frame type=' + frameType, ts: new Date().toISOString() });
         if (!res.ok) throw new Error(res.error || 'media failed');
         return;
@@ -301,16 +305,18 @@
 
   function parsePong(raw) {
     var parts = String(raw || '').split(/\s+/);
-    var out = { raw: raw, version: null, ip: null, mic: null, spk: null, sec: null };
+    var out = { raw: raw, version: null, ip: null, mic: null, spk: null, sec: null, boot: null };
     if (parts[0] === 'PONG') {
       out.device = parts[1] || null;
       out.version = parts[2] || null;
       out.ip = parts[3] || null;
       parts.slice(4).forEach(function (tok) {
         var kv = tok.split('=');
-        if (kv.length === 2 && ['mic', 'spk', 'sec'].indexOf(kv[0].toLowerCase()) !== -1) {
-          out[kv[0].toLowerCase()] = kv[1] === '1';
-        }
+        if (kv.length !== 2) return;
+        var key = kv[0].toLowerCase();
+        if (['mic', 'spk', 'sec'].indexOf(key) !== -1) out[key] = kv[1] === '1';
+        // v1.5.1: the boot id keys the authenticated media stream.
+        else if (key === 'boot') out.boot = kv[1];
       });
     }
     return out;

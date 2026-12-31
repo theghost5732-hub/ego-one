@@ -34,5 +34,6 @@ firmware/EGO_One_Alpha_v0_9_0/secrets.h
 __pycache__/
 *.pyc
 
-# generated at first run: the dashboard bridge API token
+# generated at first run: the bridge API token and the robot token
 dashboard/config/api-token
+dashboard/config/secrets.json

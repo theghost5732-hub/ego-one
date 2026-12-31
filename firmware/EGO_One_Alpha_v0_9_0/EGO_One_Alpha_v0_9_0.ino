@@ -97,6 +97,7 @@
 #include "ego_ota.h"
 #include "ego_auth.h"
 #include "ego_pairing.h"
+#include "ego_stream.h"
 #include <HTTPClient.h>
 #include <Update.h>
 #include <esp_ota_ops.h>
@@ -245,6 +246,12 @@ uint32_t audioPacketsDropped = 0;
 // "AUTH <token 32 hex> <nonce> <command>" with a nonce that never repeats.
 ego::auth::LanAuth lanAuth;
 ego::pairing::Manager pairing;
+// Media and speaker frames are authenticated with a key derived from the
+// pairing token and this boot id, so an IP address is no longer an identity and
+// a frame captured before a reboot does not verify after it.
+ego::stream::Verifier mediaStream;
+ego::stream::Verifier speakerStream;
+uint32_t egoBootId = 0;
 // The last accepted nonce is saved at most every 30 s, so a captured frame
 // cannot be replayed after a reboot (see docs/protocol-changes.md).
 static uint32_t lastNonceSaveAt = 0;
@@ -508,6 +515,15 @@ uint32_t provisioningUntil = 0;
 WiFiServer provisioningServer(80);
 char provisioningSsid[24] = {0};
 char pairToken[33] = {0};
+static void egoStreamRefresh() {
+  if (pairToken[0] == '\0') {
+    mediaStream.clear();
+    speakerStream.clear();
+    return;
+  }
+  mediaStream.begin(pairToken, egoBootId);
+  speakerStream.begin(pairToken, egoBootId);
+}
 char lastNonce[33] = {0};
 uint8_t activePersona = 0;
 bool deviceAsleep = false;
@@ -821,6 +837,7 @@ void processHostCommand(const char* command) {
         preferences.begin("ego-auth", false);
         preferences.putString("token", pairToken);
         preferences.end();
+        egoStreamRefresh();
         Serial.println("OK paired");
       } else {
         Serial.printf("ERR pair %s\n", ego::pairing::resultName(result));
@@ -957,6 +974,10 @@ void processHostCommand(const char* command) {
         udp.print(speakerStreamActive ? "1" : "0");
         udp.print(" SEC=");
         udp.print(securityMonitorEnabled ? "1" : "0");
+        udp.print(" BOOT=");
+        for (int shift = 28; shift >= 0; shift -= 4) {
+          udp.print("0123456789abcdef"[(egoBootId >> shift) & 0x0F]);
+        }
         udp.endPacket();
       }
     }
@@ -1079,6 +1100,8 @@ void processSerialCommand(const char* command) {
     // network, which is why it lives here and not in processHostCommand.
     lanAuth.clearToken();
     lanAuth.setNonceFloor(0);
+    mediaStream.clear();
+    speakerStream.clear();
     lastNonceSaved = 0;
     preferences.begin("ego-auth", false);
     preferences.remove("nonce");
@@ -1260,20 +1283,27 @@ void handleSpeakerPackets(uint32_t now) {
   for (uint8_t processed = 0; processed < 3; ++processed) {
     int packetSize = speakerUdp.parsePacket();
     if (packetSize <= 0) return;
-    if (packetSize < 9 || packetSize > (int)(8 + SPEAKER_SAMPLES_PER_PACKET)) {
+    if (packetSize < (int)(ego::stream::kSpeakerSamplesOffset + 1 + ego::stream::kTagLength) ||
+        packetSize > (int)(ego::stream::kSpeakerSamplesOffset + SPEAKER_SAMPLES_PER_PACKET +
+                           ego::stream::kTagLength)) {
       while (speakerUdp.available()) speakerUdp.read();
       speakerPacketsDropped++;
       continue;
     }
-    uint8_t packet[8 + SPEAKER_SAMPLES_PER_PACKET];
+    uint8_t packet[ego::stream::kSpeakerSamplesOffset + SPEAKER_SAMPLES_PER_PACKET +
+                   ego::stream::kTagLength];
     int received = speakerUdp.read(packet, sizeof(packet));
     while (speakerUdp.available()) speakerUdp.read();
-    if (received < 9 || packet[0] != 'E' || packet[1] != 'G' || packet[2] != 'T' || packet[3] != '1') {
+    uint16_t sequence = 0;
+    uint16_t count = 0;
+    const uint8_t* samples = nullptr;
+    if (!speakerStream.openSpeaker(packet, (size_t)(received > 0 ? received : 0), &sequence,
+                                   &count, &samples)) {
+      // Bad tag, wrong boot id, replayed counter or malformed header: the DAC
+      // never sees it.
       speakerPacketsDropped++;
       continue;
     }
-    uint16_t sequence = (uint16_t)((uint16_t)packet[4] | ((uint16_t)packet[5] << 8));
-    uint16_t count = (uint16_t)((uint16_t)packet[6] | ((uint16_t)packet[7] << 8));
     // Only the paired host may drive the DAC.
     if (audioHostIp == IPAddress() || speakerUdp.remoteIP() != audioHostIp) {
       speakerPacketsDropped++;
@@ -1297,7 +1327,7 @@ void handleSpeakerPackets(uint32_t now) {
 
     uint32_t sumSquares = 0;
     for (uint16_t i = 0; i < count; ++i) {
-      uint8_t sample = packet[8 + i];
+      uint8_t sample = samples[i];
       int16_t centered = (int16_t)sample - 128;
       sumSquares += (uint32_t)(centered * centered);
       // I2S built-in DAC consumes the most significant 8 bits of each 16-bit word.
@@ -2901,22 +2931,33 @@ void handleUdpPackets(uint32_t now) {
     int packetSize = udp.parsePacket();
     if (packetSize <= 0) return;
 
-    if (packetSize == (int)(MEDIA_FRAME_BYTES + 1)) {
+    if (packetSize == (int)ego::stream::kMediaFrameLength) {
+      // A display frame is authenticated, not just addressed: the tag is an
+      // HMAC over the counter and the bitmap with a key only the paired host
+      // can derive. A spoofed source address draws nothing.
+      static uint8_t mediaPacket[ego::stream::kMediaFrameLength];
       IPAddress sender = udp.remoteIP();
-      int type = udp.read();
-      int received = udp.read(mediaFrame, MEDIA_FRAME_BYTES);
+      int received = udp.read(mediaPacket, sizeof(mediaPacket));
       while (udp.available()) udp.read();
-      // Once a host is paired, only it may push media frames.
-      if (audioHostIp != IPAddress() && sender != audioHostIp) {
+      if (audioHostIp == IPAddress() || sender != audioHostIp) {
         unpairedCommandsDropped++;
         continue;
       }
-      if ((type == 0 || type == 1) && received == (int)MEDIA_FRAME_BYTES) {
-        mediaFrameType = (uint8_t)type;
-        mediaFrameValid = true;
-        mediaFrameReceivedAt = now;
-        currentScreen = ScreenMode::MEDIA;
+      uint8_t frameTypeOut = 0;
+      const uint8_t* payload = nullptr;
+      size_t payloadLength = 0;
+      if (received != (int)sizeof(mediaPacket) ||
+          !mediaStream.openMedia(mediaPacket, (size_t)received, &frameTypeOut, &payload,
+                                 &payloadLength) ||
+          payloadLength != MEDIA_FRAME_BYTES) {
+        unpairedCommandsDropped++;
+        continue;
       }
+      memcpy(mediaFrame, payload, MEDIA_FRAME_BYTES);
+      mediaFrameType = frameTypeOut;
+      mediaFrameValid = true;
+      mediaFrameReceivedAt = now;
+      currentScreen = ScreenMode::MEDIA;
       continue;
     }
 
@@ -2940,6 +2981,7 @@ void handleUdpPackets(uint32_t now) {
 void setup() {
   Serial.begin(115200);
   delay(40);
+  egoBootId = (uint32_t)esp_random();
   randomSeed((uint32_t)esp_random());
 
   pinMode(PIN_TOUCH, INPUT);
@@ -2971,9 +3013,14 @@ void setup() {
     pairing.restore(pairToken);
     lanAuth.setNonceFloor(preferences.getUInt("nonce", 0));
     lastNonceSaved = lanAuth.nonceFloor();
+    // Derive the stream keys now: a device that booted paired must accept
+    // display and speaker frames from the host without re-pairing first.
+    egoStreamRefresh();
     Serial.println("[AUTH] paired token restored from NVS");
   } else {
     pairToken[0] = '\0';
+    mediaStream.clear();
+    speakerStream.clear();
     Serial.println("[AUTH] not paired: send PAIR START, then PAIR CONFIRM <code from the display>");
   }
   egoOtaBootCheck(millis());

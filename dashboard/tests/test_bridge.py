@@ -32,6 +32,9 @@ from mock_robot import MockRobot  # noqa: E402
 # The bridge requires its API token on every /api request (security hardening).
 # The tests pass a fixed one and attach it to every call below.
 TOKEN = "ego-test-bridge-token-0123456789abcdef"
+# The robot's pairing token. v1.5.1 authenticates display frames with it, so the
+# mock robot and the bridge have to share one to stream at all.
+ROBOT_TOKEN = "0123456789abcdef0123456789abcdef"
 
 _real_urlopen = urllib.request.urlopen
 
@@ -67,13 +70,13 @@ class BridgeTest(unittest.TestCase):
     def setUpClass(cls):
         cls.udp_port = free_port()
         cls.http_port = free_tcp_port()
-        cls.robot = MockRobot(port=cls.udp_port).start()
+        cls.robot = MockRobot(port=cls.udp_port, token=ROBOT_TOKEN).start()
         cls.pty = cls.robot.start_pty()
         cls.bridge = subprocess.Popen(
             [sys.executable, str(DASH / "server" / "ego_bridge.py"),
              "--robot", "127.0.0.1", "--udp-port", str(cls.udp_port),
              "--serial", cls.pty, "--http-port", str(cls.http_port),
-             "--api-token", TOKEN],
+             "--api-token", TOKEN, "--token", ROBOT_TOKEN],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         )
         cls.base = f"http://127.0.0.1:{cls.http_port}"
@@ -110,13 +113,13 @@ class BridgeTest(unittest.TestCase):
         self.post("/api/ping", {})
         state = self.get("/api/state")
         self.assertTrue(state["robot"]["online"])
-        self.assertEqual(state["robot"]["pong"]["version"], "1.4.0")
+        self.assertEqual(state["robot"]["pong"]["version"], "1.5.1")
         self.assertIsNotNone(state["robot"]["rtt_ms"])
 
     def test_02_command_reaches_the_robot(self):
         self.post("/api/command", {"command": "FACE excited"})
         time.sleep(0.3)
-        self.assertIn("FACE excited", self.robot.commands)
+        self.assertIn("FACE excited", self.robot.parsed_commands)
         self.assertEqual(self.robot.face, "excited")
 
     def test_03_state_command_changes_robot_state(self):
@@ -124,15 +127,26 @@ class BridgeTest(unittest.TestCase):
         time.sleep(0.3)
         self.assertEqual(self.robot.state, "THINKING")
 
-    def test_04_media_frame_is_1025_bytes(self):
+    def test_04_media_frame_is_authenticated(self):
+        # v1.5.1: a display frame carries a counter and an 8-byte tag derived
+        # from the robot token and the boot id, so a spoofed source address
+        # cannot draw on the screen. The mock robot verifies it exactly as the
+        # firmware does, so this test fails if the bridge stops sealing frames.
         import base64
         frame = bytes([(i * 7) & 0xFF for i in range(1024)])
+        self.post("/api/ping", {})            # learn the boot id first
         self.post("/api/media", {"type": 0, "xbm": base64.b64encode(frame).decode()})
         time.sleep(0.3)
-        self.assertTrue(self.robot.media_frames)
+        self.assertTrue(self.robot.media_frames, "the robot refused an authenticated frame")
         kind, payload = self.robot.media_frames[-1]
         self.assertEqual(kind, 0)
         self.assertEqual(payload, frame)
+        self.assertEqual(self.robot.media_rejected, 0)
+        # A second, identical frame is a fresh counter, not a replay.
+        self.post("/api/media", {"type": 1, "xbm": base64.b64encode(frame).decode()})
+        time.sleep(0.3)
+        self.assertEqual(len(self.robot.media_frames), 2)
+        self.assertEqual(self.robot.media_rejected, 0)
 
     def test_05_serial_info_is_parsed(self):
         self.post("/api/serial/command", {"command": "INFO"})
@@ -143,7 +157,7 @@ class BridgeTest(unittest.TestCase):
                 break
             time.sleep(0.1)
         self.assertEqual(state["telemetry"]["tier"], "serial")
-        self.assertEqual(info["firmware"], "1.4.0")
+        self.assertEqual(info["firmware"], "1.5.1")
         self.assertIn("uptime_ms", info)
         self.assertEqual(info["udp_port"], "4210")
 
@@ -163,7 +177,7 @@ class BridgeTest(unittest.TestCase):
                 break
             time.sleep(0.1)
         info = state["telemetry"]["info"]
-        self.assertEqual(info.get("fw"), "1.4.0")
+        self.assertEqual(info.get("fw"), "1.5.1")
         self.assertEqual(info.get("battery"), "unknown")
         self.assertIn(info.get("router"), ("idle", "busy", "error", "offline"))
         self.assertIsNotNone(state["telemetry"]["status_age_s"])
@@ -171,7 +185,7 @@ class BridgeTest(unittest.TestCase):
     def test_06c_router_commands_reach_the_robot(self):
         self.post("/api/router", {"command": "STATUS"})
         time.sleep(0.3)
-        self.assertIn("ROUTER STATUS", self.robot.commands)
+        self.assertIn("ROUTER STATUS", self.robot.parsed_commands)
 
     def test_06d_robot_panels_send_real_commands(self):
         before = self.robot.timers
@@ -179,8 +193,8 @@ class BridgeTest(unittest.TestCase):
         self.post("/api/command", {"command": "PERSONA playful"})
         self.post("/api/command", {"command": "MOOD SET 40"})
         time.sleep(0.4)
-        self.assertIn("TIMER ADD 60 tea", self.robot.commands)
-        self.assertIn("PERSONA playful", self.robot.commands)
+        self.assertIn("TIMER ADD 60 tea", self.robot.parsed_commands)
+        self.assertIn("PERSONA playful", self.robot.parsed_commands)
         self.assertEqual(self.robot.timers, before + 1)
         self.assertEqual(self.robot.persona, "playful")
 
@@ -277,13 +291,14 @@ class MqttChannelTest(unittest.TestCase):
         result = self.post("/api/mqtt/send", {"command": "FACE happy"})
         self.assertTrue(result["ok"])
         time.sleep(0.4)
-        self.assertTrue(any(t == "ego/dev42/cmd" and p == "FACE happy"
+        # The payload is the AUTH envelope now: AUTH <token> <nonce> <command>.
+        self.assertTrue(any(t == "ego/dev42/cmd" and p.endswith(" FACE happy")
                             for t, p in self.broker.published))
 
     def test_04_ui_transport_switch(self):
         self.post("/api/command", {"command": "STATE THINKING", "transport": "mqtt"})
         time.sleep(0.4)
-        self.assertTrue(any(p == "STATE THINKING" for _, p in self.broker.published))
+        self.assertTrue(any(p.endswith(" STATE THINKING") for _, p in self.broker.published))
 
     def test_05_bad_transport_is_rejected(self):
         with self.assertRaises(urllib.error.HTTPError) as ctx:
@@ -409,8 +424,8 @@ class RobotRouterTest(unittest.TestCase):
             self.assertTrue(result["truncated"])
             self.assertLessEqual(result["sent_bytes"], 384)
             time.sleep(0.2)
-            self.assertTrue(any(c.startswith("ROUTER ASK") for c in robot.commands))
-            self.assertTrue(any(c == "ROUTER DONE" for c in robot.commands))
+            self.assertTrue(any(c.startswith("ROUTER ASK") for c in robot.parsed_commands))
+            self.assertTrue(any(c == "ROUTER DONE" for c in robot.parsed_commands))
             self.assertLessEqual(len(robot.router["reply"]), 384)
         finally:
             robot.stop()

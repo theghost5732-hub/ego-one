@@ -35,6 +35,14 @@ that host. It has no camera, no motors and no internet account of its own.
 - **One credential, one comparison.** UDP, MQTT and WebSocket all authorize
   through `ego::auth::LanAuth`, which compares a fixed 32-character token with
   `ego::constantTimeEqual`. (`sec_tests.cpp` SEC-A, SEC-T.)
+- **The stream is authenticated, not just addressed.** A display frame or a
+  speaker packet is accepted only if it carries an 8-byte HMAC-SHA256 tag made
+  with a key derived from the pairing token and the device's boot id, over a
+  32-bit counter and the payload. Spoofing the host's IP address no longer draws
+  on the screen or talks through the speaker, and a frame captured before a
+  reboot does not verify after it. (`test_stream.cpp`: 52 checks; H9, H10 in
+  `attack_hardening.cpp`; `test_stream_interop.py`: the Python bridge's frames
+  are accepted by the device's own C++ verifier.)
 - **No replays.** Every command carries a nonce that must be strictly greater
   than the last accepted one: `AUTH <token> <nonce> <command>`. A captured frame
   is refused. (`sec_tests.cpp` SEC-A: 0 of 1000 replays accepted; the v1.4.0
@@ -91,6 +99,11 @@ that host. It has no camera, no motors and no internet account of its own.
 - **Serial is a trusted channel.** `WIFI`, `TOKEN`, `PAIRFORGET` and
   `AUDIOHOST` are accepted on USB serial without a token, by design (physical
   access). Do not expose the serial port over a network.
+- **The stream key is only as good as the token.** The media and speaker tags
+  are derived from the pairing token, so anyone who learns the token can compute
+  valid tags for the current boot. The token is 128 bits and never crosses the
+  network in clear on the UDP path any more, but it does travel in the MQTT
+  payload (see below).
 - **No TLS between robot and host on the LAN.** The host link is UDP with token
   authentication and a nonce. Traffic is not confidential against a LAN
   attacker who can sniff, which means the microphone stream is readable on the

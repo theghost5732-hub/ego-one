@@ -22,6 +22,9 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+
 /**
  * Native side of the EGO One app.
  *
@@ -200,27 +203,72 @@ public class NativeBridge {
 
     /** Push a 128x64 XBM frame on a worker thread; collect with takeResults(). */
     @JavascriptInterface
-    public int mediaAsync(final String host, final int port, final int type, final String xbmBase64) {
+    public int mediaAsync(final String host, final int port, final int type,
+                          final String xbmBase64, final String token, final String bootHex) {
         final int id = seq.incrementAndGet();
         pool.execute(new Runnable() {
             @Override
             public void run() {
-                complete(id, sendMedia(host, port, type, xbmBase64));
+                complete(id, sendMedia(host, port, type, xbmBase64, token, bootHex));
             }
         });
         return id;
     }
 
-    /** Push a 128x64 XBM frame to the MEDIA screen: 1 type byte + 1024 bytes. */
-    public String sendMedia(String host, int port, int type, String xbmBase64) {
+    /** Counter for the authenticated media stream. It only goes up while this
+     *  app runs; the robot's boot id is part of the key, so a reboot of the
+     *  robot makes old frames useless instead of requiring persisted state. */
+    private final AtomicInteger mediaCounter = new AtomicInteger(0);
+
+    /** 8-byte tag over counter||payload with key = HMAC-SHA256(token, boot id). */
+    private static byte[] streamTag(String token, String bootHex, int counter, byte[] payload)
+            throws Exception {
+        if (token == null || token.length() != 32) throw new Exception("no robot token");
+        long bootValue;
+        try {
+            bootValue = Long.parseLong(bootHex == null ? "" : bootHex.trim(), 16);
+        } catch (NumberFormatException e) {
+            throw new Exception("no boot id from PING");
+        }
+        int boot = (int) bootValue;
+        byte[] bootBytes = {(byte) (boot >>> 24), (byte) (boot >>> 16),
+                (byte) (boot >>> 8), (byte) boot};
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(token.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+        byte[] key = mac.doFinal(bootBytes);
+        byte[] message = new byte[4 + payload.length];
+        message[0] = (byte) (counter >>> 24);
+        message[1] = (byte) (counter >>> 16);
+        message[2] = (byte) (counter >>> 8);
+        message[3] = (byte) counter;
+        System.arraycopy(payload, 0, message, 4, payload.length);
+        mac.init(new SecretKeySpec(key, "HmacSHA256"));
+        byte[] full = mac.doFinal(message);
+        byte[] tag = new byte[8];
+        System.arraycopy(full, 0, tag, 0, 8);
+        return tag;
+    }
+
+    /** Push a 128x64 XBM frame to the MEDIA screen.
+     *  v1.5.1 wire format: [type 1][counter 4][bitmap 1024][tag 8] = 1037 bytes.
+     *  The tag is why a spoofed source address can no longer draw on the screen. */
+    public String sendMedia(String host, int port, int type, String xbmBase64,
+                            String token, String bootHex) {
         if (host == null || host.trim().isEmpty()) return err("no host");
         DatagramSocket socket = null;
         try {
             byte[] bitmap = Base64.decode(xbmBase64, Base64.DEFAULT);
             if (bitmap.length != 1024) return err("xbm must be 1024 bytes, got " + bitmap.length);
-            byte[] packet = new byte[1025];
+            int counter = mediaCounter.incrementAndGet();
+            byte[] tag = streamTag(token, bootHex, counter, bitmap);
+            byte[] packet = new byte[1 + 4 + 1024 + 8];
             packet[0] = (byte) (type & 0xFF);
-            System.arraycopy(bitmap, 0, packet, 1, 1024);
+            packet[1] = (byte) (counter >>> 24);
+            packet[2] = (byte) (counter >>> 16);
+            packet[3] = (byte) (counter >>> 8);
+            packet[4] = (byte) counter;
+            System.arraycopy(bitmap, 0, packet, 5, 1024);
+            System.arraycopy(tag, 0, packet, 5 + 1024, 8);
             socket = new DatagramSocket();
             InetAddress address = InetAddress.getByName(host.trim());
             socket.send(new DatagramPacket(packet, packet.length, address, port));

@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import hmac
 import json
 import os
@@ -106,6 +107,46 @@ except ImportError:                                     # run from another cwd
     from mqtt_client import MqttClient
 
 DEFAULT_UDP_PORT = 4210
+
+# ---------------------------------------------------------- stream sealing
+# The device authenticates every display frame and speaker packet with a tag
+# derived from the robot token and the boot id it advertises in PONG. An IP
+# address is not an identity, so the frame itself has to carry proof.
+STREAM_TAG_BYTES = 8
+MEDIA_PAYLOAD_BYTES = 1024
+
+
+def stream_key(robot_token, boot_id):
+    """HMAC-SHA256(key=the 32 token characters, message=boot id big endian)."""
+    if not robot_token:
+        raise ValueError("no robot token: pair the robot first")
+    if boot_id is None:
+        raise ValueError("boot id unknown: send PING before streaming")
+    return hmac.new(str(robot_token).encode("utf-8"),
+                    int(boot_id).to_bytes(4, "big"), hashlib.sha256).digest()
+
+
+def stream_tag(key, counter, payload):
+    message = int(counter).to_bytes(4, "big") + bytes(payload)
+    return hmac.new(key, message, hashlib.sha256).digest()[:STREAM_TAG_BYTES]
+
+
+def seal_media_frame(key, frame_type, counter, xbm):
+    if len(xbm) != MEDIA_PAYLOAD_BYTES:
+        raise ValueError("media frame must be exactly 1024 bytes")
+    counter_bytes = int(counter).to_bytes(4, "big")
+    body = bytes([frame_type & 0xFF]) + counter_bytes + bytes(xbm)
+    return body + stream_tag(key, counter, xbm)
+
+
+def seal_speaker_frame(key, sequence, counter, samples):
+    if not samples or len(samples) > 320:
+        raise ValueError("speaker frame must carry 1..320 samples")
+    header = b"EGT1" + int(sequence & 0xFFFF).to_bytes(2, "little") + \
+        len(samples).to_bytes(2, "little") + int(counter).to_bytes(4, "big")
+    return header + bytes(samples) + stream_tag(key, counter, samples)
+
+
 MAX_LOG = 400
 
 
@@ -289,6 +330,10 @@ class Bridge:
             stored_nonce = 0
         self.nonce = max(int(time.time()), stored_nonce + 1)
         self.nonce_saved = self.nonce
+        # Independent counter for the authenticated media stream. It starts at
+        # one and only goes up while this bridge runs; a reboot of the robot
+        # changes the key, so the counter does not need to persist.
+        self.media_counter = 0
         self.robot_ip = args.robot or self.config.get("robot_ip") or ""
         self.udp_port = args.udp_port
         self.speaker_port = args.speaker_udp_port
@@ -429,11 +474,17 @@ class Bridge:
         return command
 
     def send_media(self, frame_type, xbm):
-        if len(xbm) != 1024:
+        if len(xbm) != MEDIA_PAYLOAD_BYTES:
             raise ValueError("media frame must be exactly 1024 bytes")
         if not self.robot_ip:
             raise ValueError("no robot address set")
-        packet = bytes([frame_type & 0xFF]) + bytes(xbm)
+        boot = (self.pong or {}).get("boot")
+        if boot is None:
+            self.ping()
+            boot = (self.pong or {}).get("boot")
+        key = stream_key(self.token, boot)
+        self.media_counter += 1
+        packet = seal_media_frame(key, frame_type, self.media_counter, xbm)
         self.udp.sendto(packet, (self.robot_ip, self.udp_port))
         self.stats["sent"] += 1
         self.log.add("udp", f"→ MEDIA frame type={frame_type} ({len(packet)} bytes)", "tx")
@@ -441,7 +492,8 @@ class Bridge:
     def _parse_pong(self, text, rtt):
         # "PONG EGO_ONE 0.9.0 192.168.1.50 MIC=1 SPK=0 SEC=1"
         parts = text.split()
-        data = {"raw": text, "version": None, "ip": None, "mic": None, "spk": None, "sec": None}
+        data = {"raw": text, "version": None, "ip": None, "mic": None, "spk": None,
+                "sec": None, "boot": None}
         if len(parts) >= 3 and parts[0] == "PONG":
             data["device"] = parts[1]
             if len(parts) >= 4:
@@ -454,6 +506,11 @@ class Bridge:
                 k = k.lower()
                 if k in ("mic", "spk", "sec"):
                     data[k] = v == "1"
+                elif k == "boot":
+                    try:
+                        data["boot"] = int(v, 16)
+                    except ValueError:
+                        data["boot"] = None
         with self.lock:
             self.pong = data
             self.last_pong = time.time()
