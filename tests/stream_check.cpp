@@ -3,8 +3,8 @@
 // bridge is accepted by the exact C++ code the device runs, and that a frame
 // sealed with a different token is not.
 //
-//   g++ -std=c++11 -O1 -o /tmp/stream_check tests/stream_check.cpp \
-//       firmware/EGO_One_Alpha_v0_9_0/ego_stream.cpp \
+//   g++ -std=c++11 -O1 -o /tmp/stream_check tests/stream_check.cpp
+//       firmware/EGO_One_Alpha_v0_9_0/ego_stream.cpp
 //       firmware/EGO_One_Alpha_v0_9_0/ego_core.cpp
 //   /tmp/stream_check <token> <boot-hex> media <frame-hex> [<frame-hex> ...]
 //   /tmp/stream_check <token> <boot-hex> speaker <frame-hex> [<frame-hex> ...]

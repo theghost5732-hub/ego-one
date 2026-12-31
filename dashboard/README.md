@@ -51,7 +51,7 @@ changed and the dashboard is stale, and the test suite runs it.
 * **MQTT channel** - the bridge can connect to the same broker the robot uses
   (`--mqtt-host/--mqtt-port/--mqtt-user/--mqtt-pass`, TLS by default), subscribe to
   `ego/+/status` and `ego/+/cmd`, show the last message with its timestamp, and publish
-  commands to `ego/<id>/cmd` wrapped in `AUTH <token>`. The UI can send its commands
+  commands to `ego/<id>/cmd` wrapped in `AUTH2`. The UI can send its commands
   over MQTT instead of UDP with one toggle. Plain TCP and unverified TLS exist only for
   a local test broker and are labelled as test in the UI.
 * **Robot router** - firmware v1.1.0 has its own model router. The dashboard sends
@@ -85,7 +85,7 @@ changed and the dashboard is stale, and the test suite runs it.
 | to robot | `SECURITY ON\|OFF\|STATUS\|RESET`, `SECURITY THRESHOLD <1-100>` | |
 | to robot | 1025-byte packet: type byte (0 player / 1 lyrics) + 1024-byte XBM | MEDIA frame |
 | serial only | `INFO`, `HELP`, `WIFI <ssid>\|<password>`, `WIFI CLEAR` | over UDP these are "ERR unknown command" |
-| pairing | `AUDIOHOST <ip> <port> [token]`, then `AUTH <token> <command>` | the bridge adds `AUTH` when you set a token |
+| pairing | `AUDIOHOST <ip> <port>`, then `AUTH2 <nonce> <hmac> <command>` | the bridge builds the `AUTH2` MAC when you set a token |
 | to robot | `STATUS` (proposed, not in v0.9.0) | the bridge asks every poll; if a firmware answers with JSON it is merged into telemetry and shown in the dashboard with no code change |
 
 Lines are ASCII, no newline needed over UDP (the bridge strips any), and the
@@ -103,7 +103,7 @@ python3 dashboard/server/ego_bridge.py --help
 
   --robot 192.168.1.50      robot IP (or discover it in the dashboard)
   --udp-port 4210           control port
-  --token <token>           send commands as AUTH <token> <command>
+  --token <token>           send commands as AUTH2 <nonce> <hmac> <command>
   --serial COM5             full telemetry + Wi-Fi setup (pyserial on Windows,
                             raw termios on Linux/macOS with no extra packages)
   --bind 0.0.0.0            open the dashboard to your LAN (default 127.0.0.1)

@@ -16,7 +16,7 @@ robot (ESP32)  --UDP 4210 / serial-->  host bridge (localhost)  -->  provider
 ## 1. Firmware side (implemented, v1.4.0)
 
 Commands arrive on the same channel as the rest of the protocol (UDP 4210 with
-`AUTH <token> <command>` once paired, or USB serial) and are parsed by the
+the `AUTH2` envelope once paired, or USB serial) and are parsed by the
 bounded parser in `ego_core.cpp`. Nothing is accepted without a matching token.
 
 | Command | Meaning | Reply |
@@ -55,7 +55,7 @@ binds `127.0.0.1` by default, one JSON API and one protocol client.
 
 **Robot side (implemented):**
 - UDP control channel on 4210 (`PING`/`PONG` telemetry, LAN discovery by broadcast `PING`, command send);
-- every command wrapped in `AUTH <token> <command>` when a pairing token is configured;
+- every command wrapped in `AUTH2 <nonce> <hmac> <command>` when a pairing token is configured;
 - `MEDIA` frames (1 type byte + 1024-byte XBM) to the screen;
 - optional serial link at 115200 for the commands UDP does not carry;
 - `STATUS` JSON parsed into the dashboard when the firmware answers it.

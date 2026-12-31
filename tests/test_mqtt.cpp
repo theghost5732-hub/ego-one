@@ -1,6 +1,6 @@
 // tests/test_mqtt.cpp — native tests for the MQTT 3.1.1 packet codec and backoff.
-//   g++ -std=c++11 -Wall -Wextra -fsanitize=address,undefined \
-//       -o /tmp/test_mqtt tests/test_mqtt.cpp \
+//   g++ -std=c++11 -Wall -Wextra -fsanitize=address,undefined
+//       -o /tmp/test_mqtt tests/test_mqtt.cpp
 //       firmware/EGO_One_Alpha_v0_9_0/ego_mqtt.cpp && /tmp/test_mqtt
 #include <stdio.h>
 #include <string.h>

@@ -1,5 +1,67 @@
 # Changelog
 
+## 1.5.2 — 2026-12-31
+
+A hotfix release after the owner read the code behind 1.5.1. Three defects were
+confirmed on `b92a47a`, plus one design change and a pile of clean-up.
+
+**The host has to be updated with the device, again.** The command envelope
+changed from `AUTH <token> <nonce> <command>` to
+`AUTH2 <nonce> <hmac> <command>`. A 1.5.1 bridge or APK cannot command a 1.5.2
+robot, and a 1.5.2 host cannot command a 1.5.1 robot.
+
+Fixed:
+
+- **`AUDIOHOST` never stored the host address.** The branch parsed the address,
+  saved only the port, and printed `OK audio host=<ip>:<port>`. `audioHostIp`
+  stayed `0.0.0.0`, so `AUDIO START`, `TTS START` and every microphone, speaker
+  and display packet were refused with "ERR set AUDIOHOST first" while the
+  device said it had accepted the command. One line: `audioHostIp = requested;`.
+- **The replay floor was lost on every reboot.** `setup()` called
+  `preferences.end()` and then read the nonce on the closed handle, which returns
+  0 every time. The NVS write happened; the restore did not. The floor is now
+  read before `end()`, and `tests/attack_hardening.cpp` H4/H4b check both the
+  block and the residual window.
+- **`SECURITY.md` cited six test files that did not exist.** `test_auth.cpp`,
+  `sec_tests.cpp`, `attack_hardening.cpp`, `test_sec_static.py`,
+  `test_bridge_sec.py` and `test_bridge_attack.py` are now real, they run in CI,
+  and `tests/test_sec_static.py` fails if the document ever names a file that is
+  not in the tree.
+- **The token crossed the network in clear.** Every command frame carried the
+  32-character pairing token, so anyone on the same Wi-Fi could read it from one
+  packet and own the robot. Now:
+  `AUTH2 <nonce> <hmac> <command>` with
+  `hmac = HMAC-SHA256(token, nonce || ' ' || command)`, compared in constant
+  time. Firmware, dashboard bridge and Android app changed together. The old
+  `AUTH` form is still parsed on USB serial only.
+- **Five bad commands from a stranger locked out the owner.** The lockout was
+  one global counter. It is now a per-source table (`ego::auth::SourceLimiter`),
+  used per client address on UDP and WebSocket.
+- **`TOKEN ROTATE` printed the old token and changed nothing.** It now generates
+  a new 128-bit token, stores it, re-derives the stream keys and prints the new
+  value on serial.
+- **The OTA download loop could hang `loop()` forever.** It ran until the server
+  closed the connection. It now stops at the size the manifest signed, refuses a
+  short image, and gives up after 180 s.
+- **`test_stream.cpp` did not compile without `<ctime>`.** Added.
+- **`.gitignore` had committed merge-conflict markers.** Cleaned; the polyglot
+  build directories are gone with the ports.
+
+Removed:
+
+- **The C, Rust and MicroPython ports** (`c/`, `rust/`, `micropython/`). Keeping
+  the face engine in four languages cost time and served no product goal. The
+  tree of v1.5.1 is preserved on the `archive/polyglot` branch; `docs/polyglot.md`
+  now says so at the top.
+
+Tooling:
+
+- **CI runs every native test and every Python test**, not just `test_core`:
+  `test_auth`, `sec_tests`, `attack_hardening`, `test_stream`, `test_ota`,
+  `test_mqtt`, `test_ws`, `test_status_json`, plus the bridge suites and the
+  source regression tests, with the Python suite run once from the repo root and
+  once for `dashboard/tests`.
+
 ## 1.5.1 — 2026-12-31
 
 **The host has to be updated with the device.** If you flash 1.5.1 and keep a

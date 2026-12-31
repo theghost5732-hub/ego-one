@@ -1,7 +1,7 @@
 // tests/test_core.cpp — native unit tests and fuzzing for ego_core.
 //
 // Build and run (no ESP32 toolchain needed):
-//   g++ -std=c++11 -Wall -Wextra -fsanitize=address,undefined -o /tmp/test_core \
+//   g++ -std=c++11 -Wall -Wextra -fsanitize=address,undefined -o /tmp/test_core
 //       tests/test_core.cpp firmware/EGO_One_Alpha_v0_9_0/ego_core.cpp
 //   /tmp/test_core
 //

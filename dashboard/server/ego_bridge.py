@@ -88,6 +88,13 @@ def load_api_token(explicit=None):
         if TOKEN_FILE.exists():
             token = TOKEN_FILE.read_text(encoding="utf-8").strip()
             if len(token) >= 24:
+                # Re-assert the mode every run: a token file that was copied,
+                # restored from a backup or created under a loose umask must not
+                # stay world-readable just because it already existed.
+                try:
+                    os.chmod(TOKEN_FILE, 0o600)
+                except Exception:
+                    pass
                 return token, False
     except Exception:
         pass
@@ -124,6 +131,27 @@ def stream_key(robot_token, boot_id):
         raise ValueError("boot id unknown: send PING before streaming")
     return hmac.new(str(robot_token).encode("utf-8"),
                     int(boot_id).to_bytes(4, "big"), hashlib.sha256).digest()
+
+
+AUTH2_OVERHEAD = len("AUTH2 ") + 10 + 1 + 64 + 1   # 82 bytes before the command
+
+
+def auth2_mac(robot_token, nonce, command):
+    """HMAC-SHA256(token, nonce || ' ' || command), lowercase hex.
+
+    The device computes the same bytes (ego::auth::LanAuth::expectedMac) and
+    compares them in constant time. Tests pin the two implementations together:
+    tests/sec_tests.cpp has the same vector as
+    dashboard/tests/test_bridge_sec.py.
+    """
+    if not robot_token:
+        raise ValueError("no robot token: pair the robot first")
+    message = f"{int(nonce)} {command}".encode("utf-8")
+    return hmac.new(str(robot_token).encode("utf-8"), message, hashlib.sha256).hexdigest()
+
+
+def auth2_frame(robot_token, nonce, command):
+    return f"AUTH2 {int(nonce)} {auth2_mac(robot_token, nonce, command)} {command}"
 
 
 def stream_tag(key, counter, payload):
@@ -440,6 +468,16 @@ class Bridge:
 
     # --------------------------------------------------------------------- udp
     def _frame(self, command):
+        """Wrap one command in the AUTH2 envelope.
+
+        AUTH2 <nonce> <hmac> <command>, where
+        hmac = HMAC-SHA256(key = the 32 ASCII characters of the pairing token,
+                           message = nonce ASCII || ' ' || command ASCII).
+
+        v1.5.2 sends the token itself nowhere: a LAN sniffer sees a nonce and a
+        MAC, and a captured frame cannot be replayed because its nonce is spent.
+        The firmware refuses the old AUTH envelope on every network channel.
+        """
         if self.token:
             self.nonce += 1
             # Keep the replay floor on disk, but not once per frame: every 64
@@ -447,7 +485,7 @@ class Bridge:
             if self.nonce - self.nonce_saved >= 64:
                 self.save_secrets()
                 self.nonce_saved = self.nonce
-            return f"AUTH {self.token} {self.nonce} {command}"
+            return auth2_frame(self.token, self.nonce, command)
         return command
 
     def send_command(self, command, record=True, transport="udp"):
@@ -460,8 +498,8 @@ class Bridge:
         if not self.robot_ip:
             raise ValueError("no robot address set")
         wire = self._frame(command)
-        if len(wire) >= 128:
-            raise ValueError("command is longer than the firmware's 128-byte UDP buffer")
+        if len(wire) >= 256:
+            raise ValueError("command is longer than the firmware's 256-byte UDP buffer")
         try:
             self.udp.sendto(wire.encode("utf-8"), (self.robot_ip, self.udp_port))
         except OSError as exc:
@@ -762,8 +800,9 @@ class Bridge:
                 self._parse_status(payload)
             elif topic.endswith("/cmd"):
                 # A command someone else published: mirror it, the robot already has it.
-                body = payload[5:] if payload.startswith("AUTH ") else payload
-                body = body.split(" ", 1)[1] if payload.startswith("AUTH ") else body
+                # AUTH2 <nonce> <mac> <command> / legacy AUTH <token> <nonce> <command>
+                fields = payload.split(" ", 3)
+                body = fields[3] if len(fields) == 4 and fields[0] in ("AUTH", "AUTH2") else payload
                 self.log.add("mqtt", f"command seen on the broker: {body}", "info")
 
         client = MqttClient(host, port, client_id="ego-bridge",

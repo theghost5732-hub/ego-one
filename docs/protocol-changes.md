@@ -1,5 +1,12 @@
 # Protocol changes in v1.5.0 (breaking)
 
+> **Superseded in part by v1.5.2.** The `AUTH <token> <nonce> <command>`
+> envelope described below was replaced by
+> `AUTH2 <nonce> <hmac> <command>`: the token is no longer sent at all. Read
+> `docs/migration-1.5.1-to-1.5.2.md` for the current form. Everything else here
+> (pairing on the display, signed OTA v2, the bridge token, the replay floor)
+> still applies.
+
 The security review of 2026-12-31 changed the wire protocol in four places and
 the host bridge in three. Nothing here is optional: a host built for v1.4.0
 cannot command a v1.5.0 device, and the dashboard will not answer without its

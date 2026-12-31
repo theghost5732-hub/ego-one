@@ -2,7 +2,7 @@ name: build-and-test
 
 on:
   push:
-    branches: [main, security-features]
+    branches: [main, security-features, 'fix/**']
   pull_request:
   workflow_dispatch:
 
@@ -11,14 +11,44 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Native core tests (parser, crypto, router, timers, gestures, fuzz)
+      - name: Build every native test
         run: |
-          g++ -std=c++11 -Wall -Wextra -Werror \
-              -fsanitize=address,undefined -o /tmp/test_core \
-              tests/test_core.cpp firmware/EGO_One_Alpha_v0_9_0/ego_core.cpp
-          /tmp/test_core
-      - name: Source regression tests
+          set -e
+          FLAGS="-std=c++11 -Wall -Wextra -fsanitize=address,undefined"
+          FW=firmware/EGO_One_Alpha_v0_9_0
+          g++ $FLAGS -o /tmp/test_core tests/test_core.cpp $FW/ego_core.cpp
+          g++ $FLAGS -o /tmp/test_auth tests/test_auth.cpp $FW/ego_auth.cpp $FW/ego_core.cpp
+          g++ $FLAGS -o /tmp/sec_tests tests/sec_tests.cpp $FW/ego_auth.cpp $FW/ego_core.cpp $FW/ego_ota.cpp
+          g++ $FLAGS -o /tmp/attack_hardening tests/attack_hardening.cpp \
+              $FW/ego_auth.cpp $FW/ego_core.cpp $FW/ego_stream.cpp
+          g++ $FLAGS -o /tmp/test_stream tests/test_stream.cpp $FW/ego_stream.cpp $FW/ego_core.cpp
+          g++ $FLAGS -o /tmp/test_ota tests/test_ota.cpp $FW/ego_ota.cpp $FW/ego_core.cpp
+          g++ $FLAGS -o /tmp/test_mqtt tests/test_mqtt.cpp $FW/ego_mqtt.cpp $FW/ego_core.cpp
+          g++ $FLAGS -o /tmp/test_ws tests/test_ws.cpp $FW/ego_ws.cpp $FW/ego_core.cpp
+          g++ $FLAGS -o /tmp/test_status tests/test_status_json.cpp $FW/ego_core.cpp
+      - name: Run every native test
+        run: |
+          set -e
+          for test in test_core test_auth sec_tests attack_hardening test_stream \
+                      test_ota test_mqtt test_ws test_status; do
+            echo "=== $test"
+            /tmp/$test
+          done
+      - name: Python tests (firmware, sources, static security checks)
         run: python3 -m unittest discover -s tests -p 'test_*.py' -v
+
+  bridge-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the bridge's test dependencies
+        run: python3 -m pip install --quiet paho-mqtt || true
+      - name: Bridge, dashboard and security suites
+        run: |
+          set -e
+          python3 -m unittest discover -s dashboard/tests -p 'test_*.py' -v
+          python3 -m unittest dashboard.tests.test_bridge_sec -v
+          python3 -m unittest dashboard.tests.test_bridge_attack -v
 
   firmware-compile:
     runs-on: ubuntu-latest

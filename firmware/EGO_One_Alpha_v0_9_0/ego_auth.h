@@ -5,19 +5,33 @@
 // exact code that authorizes a command on the device is also what
 // tests/test_auth.cpp runs on a PC.
 //
-// Wire format (one line, every channel):
+// Wire format (one line, every network channel, since v1.5.2):
 //
-//   AUTH <token 32 hex> <nonce decimal> <command...>
+//   AUTH2 <nonce> <hmac> <command...>
 //
-//   token : 128 bits, generated on the device during pairing, stored in NVS.
-//           Never taken from a network message.
-//   nonce : strictly greater than the last accepted nonce since boot. A
-//           captured frame can be replayed only by beating the counter, and
-//           the counter never goes backwards.
+//   nonce : decimal, 1-10 digits, no leading zero ("0" itself is allowed).
+//           Strictly greater than the last accepted nonce since boot.
+//   hmac  : 64 hex chars = HMAC-SHA256(key = the 32 ASCII characters of the
+//           pairing token, message = nonce ASCII || 0x20 || command ASCII),
+//           where `command` is everything after the second space, with no
+//           trailing newline. The 32 raw bytes are compared with
+//           ego::constantTimeEqual, so nothing about the MAC leaks through
+//           timing.
 //
-// Failures lock the channel: 2 s, 4 s, 8 s ... capped at maxLockMs. The token
-// is compared with ego::constantTimeEqual, so the comparison time does not
-// depend on where the first wrong character is.
+//   The token itself never crosses the network in v1.5.2. A captured packet
+//   is useless: it carries a MAC, not the key, and its nonce is spent.
+//
+//   AUTH <token 32 hex> <nonce decimal> <command...>   (legacy, v1.5.1)
+//
+//   Still parsed for USB serial only, where the channel is physical access.
+//   `authorizeLine(..., allowLegacy = false)` refuses it everywhere else.
+//
+// Failures lock the channel: 2 s, 4 s, 8 s ... capped at maxLockMs. In the
+// firmware that lockout is per source address (SourceLimiter below), so a
+// stranger on the LAN cannot lock the owner out of their own robot; LanAuth's
+// own global lockout is disabled there. The token is compared with
+// ego::constantTimeEqual, so the comparison time does not depend on where the
+// first wrong character is.
 //
 // MIT, copyright Mohamed Rabia. Part of M19 Robotics.
 #ifndef EGO_AUTH_H
@@ -33,13 +47,16 @@ constexpr size_t kTokenLength = 32;                 // 32 hex chars = 128 bits
 constexpr size_t kTokenCapacity = kTokenLength + 1; // + NUL
 constexpr size_t kMaxLine = 192;                    // same ceiling as the parser
 constexpr size_t kMaxNonceDigits = 10;
+constexpr size_t kMacLength = 32;                   // HMAC-SHA256 output
+constexpr size_t kMacHexLength = kMacLength * 2;    // 64 hex chars on the wire
 
 enum class Result : uint8_t {
   OK,
   NOT_PAIRED,    // no token on the device yet: only pairing commands may run
   MISSING_TOKEN, // line does not start with "AUTH "
-  MALFORMED,     // token or nonce field is the wrong shape
+  MALFORMED,     // token, nonce or MAC field is the wrong shape
   BAD_TOKEN,     // constant-time compare failed
+  BAD_MAC,       // AUTH2 MAC did not verify
   REPLAY,        // nonce not greater than the last accepted one
   LOCKED         // too many failures, still inside the lockout window
 };
@@ -65,12 +82,25 @@ class LanAuth {
   const char* token() const { return token_; }
 
   // Parses and authorizes one line. On OK, `commandOut` points inside `line` at
-  // the command that follows the nonce (never a copy, never past the NUL).
-  Result authorizeLine(const char* line, uint32_t nowMs, const char** commandOut);
+  // the command (never a copy, never past the NUL). `allowLegacy` permits the
+  // v1.5.1 "AUTH <token> <nonce> <command>" form, which carries the token in
+  // clear; pass false on every network channel.
+  Result authorizeLine(const char* line, uint32_t nowMs, const char** commandOut,
+                       bool allowLegacy = false);
 
   // Same decision with the fields already split, used by tests and by any
   // channel that decodes its own framing.
   Result authorize(const char* token, const char* nonce, uint32_t nowMs);
+
+  // AUTH2 fields already split: the MAC over nonce||' '||command is checked
+  // and the nonce must be fresh.
+  Result authorizeHmac(const char* nonce, const char* macHex, const char* command,
+                       uint32_t nowMs);
+
+  // The MAC the device expects for (nonce, command) under the stored token.
+  // Returns false when the device has no token. Used by the host bridge, the
+  // Android app and the tests, so all three derive the same bytes.
+  bool expectedMac(const char* nonce, const char* command, uint8_t out[kMacLength]) const;
 
   bool locked(uint32_t nowMs) const;
   uint32_t failures() const { return failures_; }
@@ -103,6 +133,62 @@ class LanAuth {
 
 // True when `text` is exactly kTokenLength hexadecimal characters.
 bool isTokenHex(const char* text);
+
+// How often the sketch writes the replay floor to NVS. Bounds the window in
+// which a frame captured just before a power cut is still replayable after it:
+// at most kNonceSaveStride accepted commands, or kNonceSaveIntervalMs.
+constexpr uint32_t kNonceSaveStride = 64;
+constexpr uint32_t kNonceSaveIntervalMs = 30000;
+
+// True when the floor must be written now: it moved at least kNonceSaveStride
+// past the last saved value, or kNonceSaveIntervalMs elapsed since that write.
+// Portable so tests/attack_hardening.cpp measures the same rule the sketch
+// applies (H4b).
+bool nonceSaveDue(uint32_t floor, uint32_t lastSaved, uint32_t nowMs, uint32_t lastSaveAtMs);
+
+// Decodes `count` bytes from `2 * count` hex characters. Returns false on a
+// short string or a non-hex character. Case-insensitive.
+bool decodeHex(const char* hex, uint8_t* out, size_t count);
+
+// Per-source lockout. LanAuth's own lockout is one global counter: five wrong
+// lines from one stranger would lock every other host out of the robot. This
+// table keeps the backoff per source address instead, with a fixed footprint
+// (no allocation) and least-recently-seen eviction.
+class SourceLimiter {
+ public:
+  static constexpr size_t kSlots = 8;
+
+  SourceLimiter();
+
+  // False while this source is inside its lockout window.
+  bool allow(uint32_t source, uint32_t nowMs);
+  // Counts one failed line from `source` and extends that source's lockout.
+  void recordFailure(uint32_t source, uint32_t nowMs);
+  // Clears that source's failures and lockout.
+  void recordSuccess(uint32_t source);
+  void clear();
+
+  uint32_t failures(uint32_t source) const;
+  size_t lockedSources(uint32_t nowMs) const;
+
+  const Policy& policy() const { return policy_; }
+  void setPolicy(const Policy& policy) { policy_ = policy; }
+
+ private:
+  struct Entry {
+    uint32_t source;
+    uint32_t failures;
+    uint32_t lockUntil;
+    uint32_t lastSeen;
+    bool used;
+  };
+
+  Entry* find(uint32_t source);
+  Entry* findOrCreate(uint32_t source, uint32_t nowMs);
+
+  Entry entries_[kSlots];
+  Policy policy_;
+};
 
 }  // namespace auth
 }  // namespace ego
