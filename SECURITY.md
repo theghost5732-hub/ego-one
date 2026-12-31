@@ -122,3 +122,11 @@ that host. It has no camera, no motors and no internet account of its own.
 Open a private security advisory on the repository, or email the maintainer
 listed in the repository profile. Please do not open a public issue for a
 working exploit. Expect an answer within a week.
+
+## Release note: audio in 1.4.0
+
+Version **1.4.0, which is published, sends room audio over plain UDP with no
+encryption**: anyone on the same Wi-Fi can record the room. Version **1.5.1 does
+not change that** — the audio path in this branch is still unencrypted (see "What
+is NOT protected"). Encrypting it needs a protocol decision (DTLS, or a session
+key taken from pairing) and is **not in any released version**.
