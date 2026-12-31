@@ -35,11 +35,12 @@ static int g_skipped = 0;
 
 static const char* kToken = "0123456789abcdef0123456789abcdef";
 
-static std::string macFor(const char* nonce, const std::string& command) {
+static std::string macFor(const char* client, const char* nonce,
+                          const std::string& command) {
   ego::auth::LanAuth helper;
   helper.setToken(kToken);
   uint8_t mac[ego::auth::kMacLength];
-  if (!helper.expectedMac(nonce, command.c_str(), mac)) return "";
+  if (!helper.expectedMac(client, nonce, command.c_str(), mac)) return "";
   static const char kHex[] = "0123456789abcdef";
   std::string out;
   for (size_t i = 0; i < ego::auth::kMacLength; ++i) {
@@ -49,8 +50,10 @@ static std::string macFor(const char* nonce, const std::string& command) {
   return out;
 }
 
-static std::string frame(const char* nonce, const std::string& command) {
-  return "AUTH2 " + std::string(nonce) + " " + macFor(nonce, command) + " " + command;
+static std::string frame(const char* nonce, const std::string& command,
+                         const char* client = "b1") {
+  return "AUTH2 " + std::string(client) + " " + std::string(nonce) + " " +
+         macFor(client, nonce, command) + " " + command;
 }
 
 // =============================================================== SEC-A: auth
@@ -86,7 +89,7 @@ static void secA_replays() {
   for (int i = 0; i < 1000; ++i) {
     ego::auth::LanAuth copy;             // fresh instance: no lockout help
     copy.setToken(kToken);
-    copy.setNonceFloor(900);
+    copy.setClientFloor(0xb1, 900);
     const char* inner = nullptr;
     if (copy.authorizeLine(line.c_str(), 0, &inner) == ego::auth::Result::OK) ++accepted;
   }
@@ -98,7 +101,7 @@ static void secA_lockout() {
   ego::auth::LanAuth auth;
   auth.setToken(kToken);
   const char* command = nullptr;
-  const std::string bad = "AUTH2 1 " + std::string(64, 'b') + " PING";
+  const std::string bad = "AUTH2 b1 1 " + std::string(64, 'b') + " PING";
   for (int i = 0; i < 5; ++i) auth.authorizeLine(bad.c_str(), 0, &command);
   CHECK(auth.locked(0));
   CHECK(auth.authorizeLine(frame("2", "PING").c_str(), 0, &command) ==

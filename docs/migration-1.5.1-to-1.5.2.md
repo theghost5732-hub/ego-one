@@ -7,21 +7,29 @@ matters: **the pairing token no longer travels on the network.**
 
 ```
 v1.5.1   AUTH  <token 32 hex> <nonce> <command...>
-v1.5.2   AUTH2 <nonce> <hmac> <command...>
+v1.5.2   AUTH2 <client> <nonce> <hmac> <command...>
 ```
 
 where
 
 ```
 hmac = HMAC-SHA256( key     = the 32 ASCII characters of the pairing token,
-                    message = nonce ASCII || 0x20 || command ASCII )
+                    message = client || 0x20 || nonce || 0x20 || command )
 ```
 
+- `client` is 1 to 8 lowercase hex characters, canonical (no leading zero; `0`
+  alone is the serial path). The PC bridge uses `b1`, the Android app `a1`.
 - `nonce` is decimal, 1 to 10 digits, no leading zero (`0` itself is allowed),
-  and must be strictly greater than the last nonce the device accepted.
+  and must be strictly greater than the last nonce the device accepted **from
+  that client**.
 - `hmac` is 64 hex characters. The device compares the 32 raw bytes in constant
   time.
-- `command` is everything after the second space, with no trailing newline.
+- `command` is everything after the third space, with no trailing newline.
+
+The client id is what lets two hosts share one robot: each has its own replay
+floor, so the phone is not refused because the PC's counter is ahead. It is
+inside the MAC, so a frame captured from one host cannot be replayed as the
+other.
 
 Because the MAC covers the nonce and the command, a captured packet is useless:
 it carries no key, and its nonce is spent. In v1.5.1 anyone on the same Wi-Fi
@@ -44,9 +52,10 @@ If you drive the robot with a hand-written script, this is the whole job:
 
 ```python
 import hashlib, hmac
-def frame(token, nonce, command):
-    mac = hmac.new(token.encode(), f"{nonce} {command}".encode(), hashlib.sha256).hexdigest()
-    return f"AUTH2 {nonce} {mac} {command}"
+def frame(token, nonce, command, client="b1"):
+    mac = hmac.new(token.encode(), f"{client} {nonce} {command}".encode(),
+                   hashlib.sha256).hexdigest()
+    return f"AUTH2 {client} {nonce} {mac} {command}"
 ```
 
 The bridge and the Android app use exactly this, and
@@ -63,6 +72,11 @@ The bridge and the Android app use exactly this, and
   on every power cut.
 - Five bad commands from a stranger no longer lock the owner out: the lockout is
   per source address.
+- The replay floor is per client, not one counter for every host, so the phone
+  and the PC bridge can both command the robot.
+- An MQTT or WebSocket reconnect no longer stalls the face for 5-6 s: the
+  waits are 1.5 s and 2 s, and no handshake is attempted while the microphone
+  or the speaker is running.
 - `TOKEN ROTATE` rotates the token instead of printing the old one.
 - The OTA download stops at the signed size and gives up after 180 s instead of
   holding `loop()` forever.

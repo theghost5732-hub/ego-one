@@ -43,6 +43,15 @@ Fixed:
 - **The OTA download loop could hang `loop()` forever.** It ran until the server
   closed the connection. It now stops at the size the manifest signed, refuses a
   short image, and gives up after 180 s.
+- **One nonce counter for every host.** The PC bridge and the Android app shared
+  one replay floor, so whichever was behind had its commands refused. The floor
+  is now per client (`AUTH2 <client> <nonce> <hmac> <command>`), and the client
+  id is inside the MAC, so a frame cannot be relabelled as another host.
+- **An MQTT or WebSocket reconnect froze the face for 5-6 s.** The connect
+  timeout is 2 s, the CONNACK and handshake waits are 1.5 s and 2 s, and no
+  handshake is attempted while the microphone or speaker is running. A TLS
+  `connect()` still blocks for up to 2 s: a fully non-blocking client needs a
+  different TLS stack.
 - **The WebSocket client verified its host with the MQTT broker's root CA.**
   The dashboard host and the broker are different servers. `EGO_WS_ROOT_CA` is
   now its own setting and falls back to `EGO_MQTT_ROOT_CA` when you leave it

@@ -133,25 +133,27 @@ def stream_key(robot_token, boot_id):
                     int(boot_id).to_bytes(4, "big"), hashlib.sha256).digest()
 
 
-AUTH2_OVERHEAD = len("AUTH2 ") + 10 + 1 + 64 + 1   # 82 bytes before the command
+# This host's client id. The device keeps one replay floor per client id, and
+# the id is inside the MAC, so the phone and the PC no longer share a counter.
+CLIENT_ID = "b1"
+AUTH2_OVERHEAD = len("AUTH2 ") + 2 + 1 + 10 + 1 + 64 + 1   # 85 bytes before the command
 
 
-def auth2_mac(robot_token, nonce, command):
-    """HMAC-SHA256(token, nonce || ' ' || command), lowercase hex.
+def auth2_mac(robot_token, client, nonce, command):
+    """HMAC-SHA256(token, client || ' ' || nonce || ' ' || command), lowercase hex.
 
     The device computes the same bytes (ego::auth::LanAuth::expectedMac) and
-    compares them in constant time. Tests pin the two implementations together:
-    tests/sec_tests.cpp has the same vector as
-    dashboard/tests/test_bridge_sec.py.
+    compares them in constant time. tests/test_auth.cpp pins the device side and
+    dashboard/tests/test_bridge_attack.py checks the bridge's own frame.
     """
     if not robot_token:
         raise ValueError("no robot token: pair the robot first")
-    message = f"{int(nonce)} {command}".encode("utf-8")
+    message = f"{client} {int(nonce)} {command}".encode("utf-8")
     return hmac.new(str(robot_token).encode("utf-8"), message, hashlib.sha256).hexdigest()
 
 
-def auth2_frame(robot_token, nonce, command):
-    return f"AUTH2 {int(nonce)} {auth2_mac(robot_token, nonce, command)} {command}"
+def auth2_frame(robot_token, nonce, command, client=CLIENT_ID):
+    return f"AUTH2 {client} {int(nonce)} {auth2_mac(robot_token, client, nonce, command)} {command}"
 
 
 def stream_tag(key, counter, payload):
@@ -470,9 +472,9 @@ class Bridge:
     def _frame(self, command):
         """Wrap one command in the AUTH2 envelope.
 
-        AUTH2 <nonce> <hmac> <command>, where
+        AUTH2 <client> <nonce> <hmac> <command>, where
         hmac = HMAC-SHA256(key = the 32 ASCII characters of the pairing token,
-                           message = nonce ASCII || ' ' || command ASCII).
+                           message = client || ' ' || nonce || ' ' || command).
 
         v1.5.2 sends the token itself nowhere: a LAN sniffer sees a nonce and a
         MAC, and a captured frame cannot be replayed because its nonce is spent.
@@ -800,9 +802,13 @@ class Bridge:
                 self._parse_status(payload)
             elif topic.endswith("/cmd"):
                 # A command someone else published: mirror it, the robot already has it.
-                # AUTH2 <nonce> <mac> <command> / legacy AUTH <token> <nonce> <command>
-                fields = payload.split(" ", 3)
-                body = fields[3] if len(fields) == 4 and fields[0] in ("AUTH", "AUTH2") else payload
+                # AUTH2 <client> <nonce> <mac> <command> / legacy AUTH <token> <nonce> <command>
+                if payload.startswith("AUTH2 "):
+                    fields = payload.split(" ", 4)
+                    body = fields[4] if len(fields) == 5 else payload
+                else:
+                    fields = payload.split(" ", 3)
+                    body = fields[3] if len(fields) == 4 and fields[0] == "AUTH" else payload
                 self.log.add("mqtt", f"command seen on the broker: {body}", "info")
 
         client = MqttClient(host, port, client_id="ego-bridge",

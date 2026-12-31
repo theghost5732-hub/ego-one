@@ -2,6 +2,7 @@
 // MIT, copyright Mohamed Rabia. Part of M19 Robotics.
 #include "ego_auth.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #include "ego_core.h"
@@ -25,6 +26,23 @@ size_t takeField(const char* text, char* out, size_t capacity) {
   }
   out[length] = '\0';
   return length;
+}
+
+// Nonce fields are canonical: digits only, at most kMaxNonceDigits, and no
+// leading zero, so "01" and "1" cannot both be valid spellings of one nonce
+// (which would give an attacker two packets with one MAC).
+bool parseCanonicalNonce(const char* text, uint32_t& out) {
+  if (text == nullptr) return false;
+  const size_t length = strlen(text);
+  if (length == 0 || length > kMaxNonceDigits) return false;
+  for (size_t i = 0; i < length; ++i) {
+    if (text[i] < '0' || text[i] > '9') return false;
+  }
+  if (length > 1 && text[0] == '0') return false;
+  unsigned long value = 0;
+  if (!parseUInt(text, 0xfffffffful, value)) return false;
+  out = (uint32_t)value;
+  return true;
 }
 
 }  // namespace
@@ -51,16 +69,6 @@ bool isTokenHex(const char* text) {
   return text[kTokenLength] == '\0';
 }
 
-bool nonceSaveDue(uint32_t floor, uint32_t lastSaved, uint32_t nowMs, uint32_t lastSaveAtMs) {
-  if (floor == lastSaved) return false;
-  const bool strideDue = (uint32_t)(floor - lastSaved) >= kNonceSaveStride;
-  if (strideDue) return true;
-  // No write since boot: save the first nonce at once, so the floor on disk is
-  // never a whole boot behind.
-  if (lastSaveAtMs == 0) return true;
-  return (uint32_t)(nowMs - lastSaveAtMs) >= kNonceSaveIntervalMs;
-}
-
 bool decodeHex(const char* hex, uint8_t* out, size_t count) {
   if (hex == nullptr || out == nullptr) return false;
   for (size_t i = 0; i < count; ++i) {
@@ -74,9 +82,54 @@ bool decodeHex(const char* hex, uint8_t* out, size_t count) {
   return true;
 }
 
-LanAuth::LanAuth()
-    : policy_(), lastNonce_(0), haveNonce_(false), failures_(0), lockUntil_(0) {
+void encodeHex(const uint8_t* input, size_t count, char* out) {
+  static const char kHex[] = "0123456789abcdef";
+  if (input == nullptr || out == nullptr) return;
+  for (size_t i = 0; i < count; ++i) {
+    out[i * 2] = kHex[input[i] >> 4];
+    out[i * 2 + 1] = kHex[input[i] & 0x0F];
+  }
+  out[count * 2] = '\0';
+}
+
+bool parseClient(const char* text, uint32_t& out) {
+  if (text == nullptr) return false;
+  const size_t length = strlen(text);
+  if (length == 0 || length > kMaxClientDigits) return false;
+  for (size_t i = 0; i < length; ++i) {
+    if (!isHex(text[i])) return false;
+  }
+  if (length > 1 && text[0] == '0') return false;
+  uint32_t value = 0;
+  for (size_t i = 0; i < length; ++i) {
+    const char c = (char)(text[i] | 0x20);
+    const uint32_t digit = (c <= '9') ? (uint32_t)(c - '0') : (uint32_t)(c - 'a' + 10);
+    value = (value << 4) | digit;
+  }
+  out = value;
+  return true;
+}
+
+bool nonceSaveDue(uint32_t commandsSinceSave, uint32_t nowMs, uint32_t lastSaveAtMs) {
+  if (commandsSinceSave == 0) return false;
+  // The stride is what bounds the replay window across a reboot: without it a
+  // frame captured seconds before the power cut could be replayed after it.
+  if (commandsSinceSave >= kNonceSaveStride) return true;
+  // No write since boot: save the first change at once, so the floors on disk
+  // are never a whole boot behind.
+  if (lastSaveAtMs == 0) return true;
+  return (uint32_t)(nowMs - lastSaveAtMs) >= kNonceSaveIntervalMs;
+}
+
+// ------------------------------------------------------------------ LanAuth
+
+LanAuth::LanAuth() : policy_(), failures_(0), lockUntil_(0) {
   token_[0] = '\0';
+  for (size_t i = 0; i < kClientSlots; ++i) {
+    floors_[i].client = 0;
+    floors_[i].nonce = 0;
+    floors_[i].used = false;
+  }
 }
 
 bool LanAuth::setToken(const char* hexToken) {
@@ -90,24 +143,129 @@ bool LanAuth::setToken(const char* hexToken) {
 
 void LanAuth::clearToken() {
   token_[0] = '\0';
-  haveNonce_ = false;
-  lastNonce_ = 0;
+  for (size_t i = 0; i < kClientSlots; ++i) {
+    floors_[i].client = 0;
+    floors_[i].nonce = 0;
+    floors_[i].used = false;
+  }
   failures_ = 0;
   lockUntil_ = 0;
 }
 
 void LanAuth::reset() {
-  // The nonce floor stays: dropping it on a reconnect would let a captured
-  // frame through again. clearToken() is the only path that resets it.
+  // The floors stay: dropping them on a reconnect would let a captured frame
+  // through again. clearToken() is the only path that resets them.
   failures_ = 0;
   lockUntil_ = 0;
 }
 
-void LanAuth::setNonceFloor(uint32_t nonce) {
-  if (!haveNonce_ || nonce > lastNonce_) {
-    haveNonce_ = true;
-    lastNonce_ = nonce;
+LanAuth::Floor* LanAuth::findFloor(uint32_t client) {
+  for (size_t i = 0; i < kClientSlots; ++i) {
+    if (floors_[i].used && floors_[i].client == client) return &floors_[i];
   }
+  return nullptr;
+}
+
+const LanAuth::Floor* LanAuth::findFloor(uint32_t client) const {
+  for (size_t i = 0; i < kClientSlots; ++i) {
+    if (floors_[i].used && floors_[i].client == client) return &floors_[i];
+  }
+  return nullptr;
+}
+
+LanAuth::Floor* LanAuth::findOrCreateFloor(uint32_t client) {
+  Floor* floor = findFloor(client);
+  if (floor != nullptr) return floor;
+  for (size_t i = 0; i < kClientSlots; ++i) {
+    if (!floors_[i].used) {
+      floor = &floors_[i];
+      floor->used = true;
+      floor->client = client;
+      floor->nonce = 0;
+      return floor;
+    }
+  }
+  // Table full: evict the slot with the lowest floor. That is the client that
+  // has been quietest, and losing its floor costs a retry, not a hole: a
+  // captured frame still has to carry a MAC for its own client id.
+  floor = &floors_[0];
+  for (size_t i = 1; i < kClientSlots; ++i) {
+    if (floors_[i].nonce < floor->nonce) floor = &floors_[i];
+  }
+  floor->client = client;
+  floor->nonce = 0;
+  return floor;
+}
+
+uint32_t LanAuth::clientFloor(uint32_t client) const {
+  const Floor* floor = findFloor(client);
+  return floor ? floor->nonce : 0;
+}
+
+bool LanAuth::hasFloor(uint32_t client) const { return findFloor(client) != nullptr; }
+
+void LanAuth::setClientFloor(uint32_t client, uint32_t nonce) {
+  Floor* floor = findOrCreateFloor(client);
+  if (floor == nullptr) return;
+  if (!floor->used || nonce > floor->nonce) {
+    floor->used = true;
+    floor->nonce = nonce;
+  }
+}
+
+uint32_t LanAuth::highestFloor() const {
+  uint32_t highest = 0;
+  for (size_t i = 0; i < kClientSlots; ++i) {
+    if (floors_[i].used && floors_[i].nonce > highest) highest = floors_[i].nonce;
+  }
+  return highest;
+}
+
+size_t LanAuth::exportFloors(char* out, size_t capacity) const {
+  if (out == nullptr || capacity == 0) return 0;
+  size_t used = 0;
+  bool first = true;
+  for (size_t i = 0; i < kClientSlots; ++i) {
+    if (!floors_[i].used) continue;
+    char entry[24];
+    const int written = snprintf(entry, sizeof(entry), "%s%lx:%lu", first ? "" : ",",
+                                 (unsigned long)floors_[i].client,
+                                 (unsigned long)floors_[i].nonce);
+    if (written <= 0 || used + (size_t)written + 1 > capacity) return 0;
+    memcpy(out + used, entry, (size_t)written);
+    used += (size_t)written;
+    first = false;
+  }
+  out[used] = '\0';
+  return used;
+}
+
+size_t LanAuth::importFloors(const char* text) {
+  if (text == nullptr) return 0;
+  size_t applied = 0;
+  const char* cursor = text;
+  while (*cursor != '\0') {
+    const char* end = strchr(cursor, ',');
+    const size_t length = end ? (size_t)(end - cursor) : strlen(cursor);
+    if (length > 0 && length < 24) {
+      char entry[24];
+      memcpy(entry, cursor, length);
+      entry[length] = '\0';
+      char* colon = strchr(entry, ':');
+      if (colon != nullptr) {
+        *colon = '\0';
+        uint32_t client = 0;
+        uint32_t nonce = 0;
+        if (parseClient(entry, client) && parseCanonicalNonce(colon + 1, nonce)) {
+          setClientFloor(client, nonce);
+          ++applied;
+        }
+      }
+    }
+    if (end == nullptr) break;
+    cursor = end + 1;
+  }
+  return applied;
 }
 
 bool LanAuth::locked(uint32_t nowMs) const {
@@ -125,6 +283,7 @@ void LanAuth::recordFailure(uint32_t nowMs) {
 }
 
 Result LanAuth::authorize(const char* token, const char* nonce, uint32_t nowMs) {
+  // Legacy path (v1.5.1 envelope, serial only). Client 0.
   if (locked(nowMs)) return Result::LOCKED;
   if (!paired()) return Result::NOT_PAIRED;
   if (token == nullptr || nonce == nullptr) return Result::MALFORMED;
@@ -133,8 +292,8 @@ Result LanAuth::authorize(const char* token, const char* nonce, uint32_t nowMs) 
     recordFailure(nowMs);
     return Result::MALFORMED;
   }
-  unsigned long value = 0;
-  if (!parseUInt(nonce, 0xfffffffful, value)) {
+  uint32_t value = 0;
+  if (!parseCanonicalNonce(nonce, value)) {
     recordFailure(nowMs);
     return Result::MALFORMED;
   }
@@ -144,19 +303,93 @@ Result LanAuth::authorize(const char* token, const char* nonce, uint32_t nowMs) 
     recordFailure(nowMs);
     return Result::BAD_TOKEN;
   }
-  if (haveNonce_ && (uint32_t)value <= lastNonce_) {
+  const Floor* floor = findFloor(0);
+  if (floor != nullptr && value <= floor->nonce) {
     recordFailure(nowMs);
     return Result::REPLAY;
   }
-  haveNonce_ = true;
-  lastNonce_ = (uint32_t)value;
+  setClientFloor(0, value);
+  failures_ = 0;
+  lockUntil_ = 0;
+  return Result::OK;
+}
+
+bool LanAuth::expectedMac(const char* client, const char* nonce, const char* command,
+                          uint8_t out[kMacLength]) const {
+  if (!paired() || client == nullptr || nonce == nullptr || command == nullptr ||
+      out == nullptr) {
+    return false;
+  }
+  // message = client || ' ' || nonce || ' ' || command. The spaces are what
+  // keep the encoding unambiguous: neither field contains a space, and there is
+  // exactly one separator between them, so two different field triples cannot
+  // produce the same bytes.
+  uint8_t message[kMaxLine + kMaxNonceDigits + kMaxClientDigits + 4];
+  size_t used = 0;
+  const char* parts[3] = {client, nonce, command};
+  for (size_t p = 0; p < 3; ++p) {
+    if (p != 0) {
+      if (used >= sizeof(message)) return false;
+      message[used++] = ' ';
+    }
+    for (const char* c = parts[p]; *c != '\0'; ++c) {
+      if (used >= sizeof(message)) return false;
+      message[used++] = (uint8_t)*c;
+    }
+  }
+  hmacSha256(reinterpret_cast<const uint8_t*>(token_), kTokenLength, message, used, out);
+  return true;
+}
+
+Result LanAuth::authorizeHmac(const char* client, const char* nonce, const char* macHex,
+                              const char* command, uint32_t nowMs) {
+  if (locked(nowMs)) return Result::LOCKED;
+  if (!paired()) return Result::NOT_PAIRED;
+  if (client == nullptr || nonce == nullptr || macHex == nullptr || command == nullptr) {
+    return Result::MALFORMED;
+  }
+
+  uint32_t clientId = 0;
+  if (!parseClient(client, clientId)) {
+    recordFailure(nowMs);
+    return Result::MALFORMED;
+  }
+  uint32_t value = 0;
+  if (!parseCanonicalNonce(nonce, value)) {
+    recordFailure(nowMs);
+    return Result::MALFORMED;
+  }
+
+  uint8_t supplied[kMacLength];
+  if (strlen(macHex) != kMacHexLength || !decodeHex(macHex, supplied, kMacLength)) {
+    recordFailure(nowMs);
+    return Result::MALFORMED;
+  }
+  uint8_t expected[kMacLength];
+  if (!expectedMac(client, nonce, command, expected)) {
+    recordFailure(nowMs);
+    return Result::BAD_MAC;
+  }
+  if (!constantTimeEqual(supplied, expected, kMacLength)) {
+    recordFailure(nowMs);
+    return Result::BAD_MAC;
+  }
+  // The MAC proves the sender holds the token AND that it chose this client id.
+  // Only now is it safe to consume the nonce: a forged line must not be able to
+  // push a floor up and make the real host's next packet look stale.
+  const Floor* floor = findFloor(clientId);
+  if (floor != nullptr && value <= floor->nonce) {
+    recordFailure(nowMs);
+    return Result::REPLAY;
+  }
+  setClientFloor(clientId, value);
   failures_ = 0;
   lockUntil_ = 0;
   return Result::OK;
 }
 
 Result LanAuth::authorizeLine(const char* line, uint32_t nowMs, const char** commandOut,
-                             bool allowLegacy) {
+                              bool allowLegacy) {
   if (commandOut != nullptr) *commandOut = nullptr;
   if (line == nullptr) return Result::MALFORMED;
   if (locked(nowMs)) return Result::LOCKED;
@@ -168,6 +401,20 @@ Result LanAuth::authorizeLine(const char* line, uint32_t nowMs, const char** com
       return Result::MALFORMED;
     }
     const char* cursor = line + 6;
+
+    char client[kMaxClientDigits + 1];
+    const size_t clientLength = takeField(cursor, client, sizeof(client));
+    if (clientLength == 0) {
+      recordFailure(nowMs);
+      return Result::MALFORMED;
+    }
+    cursor += clientLength;
+    if (*cursor != ' ') {
+      recordFailure(nowMs);
+      return Result::MALFORMED;
+    }
+    ++cursor;
+
     char nonce[kMaxNonceDigits + 1];
     const size_t nonceLength = takeField(cursor, nonce, sizeof(nonce));
     if (nonceLength == 0) {
@@ -198,15 +445,15 @@ Result LanAuth::authorizeLine(const char* line, uint32_t nowMs, const char** com
       return Result::MALFORMED;
     }
 
-    const Result result = authorizeHmac(nonce, mac, cursor, nowMs);
+    const Result result = authorizeHmac(client, nonce, mac, cursor, nowMs);
     if (result == Result::OK && commandOut != nullptr) *commandOut = cursor;
     return result;
   }
 
   if (!allowLegacy) {
     // v1.5.2 removed the token-in-the-clear envelope from every network
-    // channel. Refuse it by name so the host's log says why, and count it as
-    // a failure: a host that still sends AUTH is running the old bridge.
+    // channel. Refuse it by name so the host's log says why, and count it as a
+    // failure: a host that still sends AUTH is running the old bridge.
     if (strncmp(line, "AUTH ", 5) == 0) {
       recordFailure(nowMs);
       return Result::MISSING_TOKEN;
@@ -250,82 +497,6 @@ Result LanAuth::authorizeLine(const char* line, uint32_t nowMs, const char** com
   const Result result = authorize(token, nonce, nowMs);
   if (result == Result::OK && commandOut != nullptr) *commandOut = cursor;
   return result;
-}
-
-bool LanAuth::expectedMac(const char* nonce, const char* command, uint8_t out[kMacLength]) const {
-  if (!paired() || nonce == nullptr || command == nullptr || out == nullptr) return false;
-  // message = nonce || ' ' || command. The space is what keeps the encoding
-  // unambiguous: a nonce never contains a space, and there is exactly one
-  // separator, so two different (nonce, command) pairs cannot produce the same
-  // bytes.
-  uint8_t message[kMaxLine + kMaxNonceDigits + 2];
-  size_t used = 0;
-  for (const char* p = nonce; *p != '\0' && used < sizeof(message); ++p) message[used++] = (uint8_t)*p;
-  if (used >= sizeof(message)) return false;
-  message[used++] = ' ';
-  for (const char* p = command; *p != '\0' && used < sizeof(message); ++p) message[used++] = (uint8_t)*p;
-  if (used >= sizeof(message)) return false;
-  hmacSha256(reinterpret_cast<const uint8_t*>(token_), kTokenLength, message, used, out);
-  return true;
-}
-
-Result LanAuth::authorizeHmac(const char* nonce, const char* macHex, const char* command,
-                              uint32_t nowMs) {
-  if (locked(nowMs)) return Result::LOCKED;
-  if (!paired()) return Result::NOT_PAIRED;
-  if (nonce == nullptr || macHex == nullptr || command == nullptr) return Result::MALFORMED;
-
-  // The nonce field is canonical: digits only, at most kMaxNonceDigits, and no
-  // leading zero (so "01" and "1" cannot both be valid spellings of one
-  // nonce, which would give an attacker two packets with one MAC).
-  const size_t nonceLength = strlen(nonce);
-  if (nonceLength == 0 || nonceLength > kMaxNonceDigits) {
-    recordFailure(nowMs);
-    return Result::MALFORMED;
-  }
-  for (size_t i = 0; i < nonceLength; ++i) {
-    if (nonce[i] < '0' || nonce[i] > '9') {
-      recordFailure(nowMs);
-      return Result::MALFORMED;
-    }
-  }
-  if (nonceLength > 1 && nonce[0] == '0') {
-    recordFailure(nowMs);
-    return Result::MALFORMED;
-  }
-
-  unsigned long value = 0;
-  if (!parseUInt(nonce, 0xfffffffful, value)) {
-    recordFailure(nowMs);
-    return Result::MALFORMED;
-  }
-
-  uint8_t supplied[kMacLength];
-  if (strlen(macHex) != kMacHexLength || !decodeHex(macHex, supplied, kMacLength)) {
-    recordFailure(nowMs);
-    return Result::MALFORMED;
-  }
-  uint8_t expected[kMacLength];
-  if (!expectedMac(nonce, command, expected)) {
-    recordFailure(nowMs);
-    return Result::BAD_MAC;
-  }
-  if (!constantTimeEqual(supplied, expected, kMacLength)) {
-    recordFailure(nowMs);
-    return Result::BAD_MAC;
-  }
-  // The MAC proves the sender holds the token. Only now is it safe to consume
-  // the nonce: a forged line must not be able to push the floor up and make
-  // the real host's next packet look stale.
-  if (haveNonce_ && (uint32_t)value <= lastNonce_) {
-    recordFailure(nowMs);
-    return Result::REPLAY;
-  }
-  haveNonce_ = true;
-  lastNonce_ = (uint32_t)value;
-  failures_ = 0;
-  lockUntil_ = 0;
-  return Result::OK;
 }
 
 // ------------------------------------------------------------ SourceLimiter

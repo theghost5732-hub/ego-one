@@ -48,7 +48,7 @@ class MockRobot:
     def __init__(self, port=4210, token=None, host="127.0.0.1", verbose=False, log_path=None):
         self.port = port
         self.token = token or ""
-        self.last_nonce = 0        # highest AUTH2 nonce accepted, like the device's floor
+        self.last_nonce = {}       # client id -> highest AUTH2 nonce, like the device
         self.host = host
         self.verbose = verbose
         self.log_path = log_path
@@ -158,26 +158,30 @@ class MockRobot:
     def _handle(self, line, addr):
         authenticated = False
         if line.startswith("AUTH2 "):
-            # v1.5.2: AUTH2 <nonce> <hmac> <command>; the token is not on the wire.
-            fields = line[6:].split(" ", 2)
-            if len(fields) < 3 or not fields[0].isdigit():
+            # v1.5.2: AUTH2 <client> <nonce> <hmac> <command>; no token on the wire.
+            fields = line[6:].split(" ", 3)
+            if len(fields) < 4 or not fields[1].isdigit():
                 self._note("ERR malformed AUTH2")
                 return None
-            nonce, mac, command = fields[0], fields[1], fields[2]
+            client, nonce, mac, command = fields[0], fields[1], fields[2], fields[3]
+            if not client or len(client) > 8 or any(c not in "0123456789abcdef" for c in client):
+                self._note("ERR bad client id")
+                return None
             if nonce != str(int(nonce)) or len(nonce) > 10:
                 self._note("ERR non-canonical nonce")
                 return None
             if self.token:
                 expected = hmac.new(self.token.encode(),
-                                    (nonce + " " + command).encode(),
+                                    (client + " " + nonce + " " + command).encode(),
                                     hashlib.sha256).hexdigest()
                 if not hmac.compare_digest(mac, expected):
                     self._note("ERR bad MAC")
                     return None
-                if int(nonce) <= self.last_nonce:
+                floor = self.last_nonce.get(client, -1)
+                if int(nonce) <= floor:
                     self._note("ERR replay")
                     return None
-                self.last_nonce = int(nonce)
+                self.last_nonce[client] = int(nonce)
             line = command
             authenticated = True
         elif line.startswith("AUTH "):

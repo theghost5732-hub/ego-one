@@ -428,19 +428,23 @@ static void egoRenderNotifyOverlay();
 static void egoJoinArgs(const ego::Command& cmd, size_t from, char* out, size_t cap);
 static bool egoOtaVerify(const uint8_t digest[32], const uint8_t* signature, size_t signatureLength, void* context);
 static void egoOtaRun(const char* url);
+// v1.5.2: one floor per client, saved as "client:nonce,client:nonce". Two
+// triggers: 30 s of wall time, or kNonceSaveStride accepted commands. The
+// stride is what bounds the replay window across a reboot: without it a frame
+// captured seconds before the power cut could be replayed after it. The rule
+// itself lives in ego::auth::nonceSaveDue so attack_hardening.cpp measures the
+// same code path instead of a copy of it.
+static uint32_t acceptedSinceSave = 0;
 static void egoPersistNonceFloor(uint32_t now) {
-  const uint32_t floor = lanAuth.nonceFloor();
-  // Two triggers: 30 s of wall time, or kNonceSaveStride accepted commands.
-  // The stride is what bounds the replay window across a reboot: without it a
-  // frame captured seconds before the power cut could be replayed after it.
-  // The rule itself lives in ego::auth::nonceSaveDue so attack_hardening.cpp
-  // measures the same code path instead of a copy of it.
-  if (!ego::auth::nonceSaveDue(floor, lastNonceSaved, now, lastNonceSaveAt)) return;
+  if (!ego::auth::nonceSaveDue(acceptedSinceSave, now, lastNonceSaveAt)) return;
+  char floors[96];
+  const size_t length = lanAuth.exportFloors(floors, sizeof(floors));
+  if (length == 0) return;
   preferences.begin("ego-auth", false);
-  preferences.putUInt("nonce", floor);
+  preferences.putString("floors", floors);
   preferences.end();
   lastNonceSaveAt = now;
-  lastNonceSaved = floor;
+  acceptedSinceSave = 0;
 }
 static void egoOtaStatus();
 static void egoOtaConfirm();
@@ -568,8 +572,10 @@ static bool egoRotateToken() {
   pairToken[32] = '\0';
   preferences.begin("ego-auth", false);
   preferences.putString("token", pairToken);
+  preferences.putString("floors", "");
   preferences.putUInt("nonce", 0);
   preferences.end();
+  acceptedSinceSave = 0;
   pairing.restore(pairToken);
   egoStreamRefresh();
   udpLimiter.clear();
@@ -1155,6 +1161,7 @@ void processUdpCommand(const char* command, const IPAddress& sender) {
   const ego::auth::Result result = lanAuth.authorizeLine(command, now, &inner, false);
   if (result == ego::auth::Result::OK) {
     udpLimiter.recordSuccess(source);
+    ++acceptedSinceSave;
     egoPersistNonceFloor(now);
     processHostCommand(inner);
     return;
@@ -1181,6 +1188,7 @@ void processSerialCommand(const char* command) {
       Serial.printf("ERR envelope refused (%s)\n", ego::auth::resultName(result));
       return;
     }
+    ++acceptedSinceSave;
     egoPersistNonceFloor(millis());
     processSerialCommand(inner);
     return;
@@ -2525,7 +2533,11 @@ static bool egoMqttConnect() {
   if (!mqttEnabled || WiFi.status() != WL_CONNECTED) return false;
   if (strlen(EGO_MQTT_HOST) == 0 || EGO_MQTT_PORT == 0) return false;
   mqttClient.setCACert(EGO_MQTT_ROOT_CA);
-  mqttClient.setTimeout(6);
+  // v1.5.2: 2 s, not 6. WiFiClientSecure::connect() blocks, so the face stops
+  // for as long as this takes; 2 s is the shortest timeout that still works on
+  // a slow link, and egoMqttTick() skips the attempt entirely while audio is
+  // running.
+  mqttClient.setTimeout(2);
   if (!mqttClient.connect(EGO_MQTT_HOST, EGO_MQTT_PORT)) {
     Serial.println("[MQTT] TLS connect failed");
     mqttClient.stop();  // release any partial TLS state before the retry
@@ -2540,8 +2552,10 @@ static bool egoMqttConnect() {
     return false;
   }
   mqttPacketsOut++;
-  // Wait for CONNACK (2 + 2 bytes) with a bounded timeout.
-  const uint32_t deadline = millis() + 5000;
+  // Wait for CONNACK (2 + 2 bytes) with a bounded timeout. v1.5.2 cut this
+  // from 5 s to 1.5 s: a broker that answers later than that is a broker the
+  // robot does not need to be connected to this second.
+  const uint32_t deadline = millis() + 1500;
   uint8_t response[8];
   size_t received = 0;
   while (millis() < deadline && received < 4) {
@@ -2641,6 +2655,7 @@ static void egoMqttHandleIncoming() {
       const char* inner = nullptr;
       const ego::auth::Result result = lanAuth.authorizeLine(publish.payload, millis(), &inner, false);
       if (result == ego::auth::Result::OK) {
+        ++acceptedSinceSave;
         egoPersistNonceFloor(millis());
         processHostCommand(inner);
       } else {
@@ -2655,6 +2670,10 @@ static void egoMqttHandleIncoming() {
 
 static void egoMqttTick(uint32_t now) {
   if (!mqttEnabled) return;
+  // A reconnect blocks loop() while the TLS handshake runs. Never do it in the
+  // middle of playback or capture: the face and the audio come first, and the
+  // backoff will try again a few seconds later.
+  if (speakerStreamActive || audioCaptureEnabled) return;
   if (!mqttConnected) {
     if ((int32_t)(now - mqttNextAttemptAt) < 0) return;
     if (!egoMqttConnect()) {
@@ -2697,7 +2716,7 @@ static bool egoWsConnect() {
   if (!wsEnabled || WiFi.status() != WL_CONNECTED) return false;
   if (strlen(EGO_WS_HOST) == 0 || EGO_WS_PORT == 0) return false;
   wsClient.setCACert(EGO_WS_ROOT_CA);
-  wsClient.setTimeout(6);
+  wsClient.setTimeout(2);   // v1.5.2: was 6; see the note in egoMqttConnect
   if (!wsClient.connect(EGO_WS_HOST, EGO_WS_PORT)) {
     Serial.println("[WS] TLS connect failed");
     wsClient.stop();  // release any partial TLS state before the retry
@@ -2717,7 +2736,7 @@ static bool egoWsConnect() {
   // Read the HTTP response headers and check the accept value.
   char headers[384];
   size_t used = 0;
-  const uint32_t deadline = millis() + 6000;
+  const uint32_t deadline = millis() + 2000;   // v1.5.2: was 6 s
   while (millis() < deadline && used < sizeof(headers) - 1) {
     if (wsClient.available() > 0) {
       const int value = wsClient.read();
@@ -2805,6 +2824,7 @@ static void egoWsHandleIncoming() {
     const ego::auth::Result result = lanAuth.authorizeLine(frame.payload, now, &inner, false);
     if (result == ego::auth::Result::OK) {
       wsLimiter.recordSuccess(source);
+      ++acceptedSinceSave;
       egoPersistNonceFloor(now);
       processHostCommand(inner);
     } else {
@@ -2817,6 +2837,9 @@ static void egoWsHandleIncoming() {
 
 static void egoWsTick(uint32_t now) {
   if (!wsEnabled) return;
+  // Same rule as MQTT: no handshake while the speaker or the microphone is
+  // running.
+  if (speakerStreamActive || audioCaptureEnabled) return;
   if (!wsConnected) {
     if ((int32_t)(now - wsNextAttemptAt) < 0) return;
     if (!egoWsConnect()) { wsNextAttemptAt = now + wsBackoff.next(); return; }
@@ -3196,14 +3219,19 @@ void setup() {
   // read after preferences.end(), on a closed handle, which returns 0 every
   // time -- so the replay floor was lost on every boot and the promise in
   // SECURITY.md was false.
-  const uint32_t storedNonce = preferences.getUInt("nonce", 0);
+  const String storedFloors = preferences.getString("floors", "");
+  const uint32_t storedNonce = preferences.getUInt("nonce", 0);   // v1.5.1 key
   preferences.end();
   if (storedToken.length() == 32 && lanAuth.setToken(storedToken.c_str())) {
     strncpy(pairToken, storedToken.c_str(), sizeof(pairToken) - 1);
     pairToken[32] = '\0';
     pairing.restore(pairToken);
-    lanAuth.setNonceFloor(storedNonce);
-    lastNonceSaved = lanAuth.nonceFloor();
+    if (storedFloors.length() > 0) {
+      lanAuth.importFloors(storedFloors.c_str());
+    } else if (storedNonce > 0) {
+      // Migrate the v1.5.1 single counter into client 0 (the serial path).
+      lanAuth.setNonceFloor(storedNonce);
+    }
     // Derive the stream keys now: a device that booted paired must accept
     // display and speaker frames from the host without re-pairing first.
     egoStreamRefresh();

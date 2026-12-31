@@ -106,20 +106,23 @@ class S37TokenNeverOnTheWire(unittest.TestCase):
 
     def test_bridge_sends_auth2(self):
         self.assertIn('def auth2_mac(', BRIDGE)
-        self.assertIn('AUTH2 {int(nonce)}', BRIDGE)
+        self.assertIn('AUTH2 {client} {int(nonce)}', BRIDGE)
         self.assertIn('AUTH2_OVERHEAD', BRIDGE)
+        # One replay floor per client: the id is in the frame and in the MAC.
+        self.assertIn('CLIENT_ID = "b1"', BRIDGE)
         # The old frame builder must be gone.
         self.assertNotIn('return f"AUTH {self.token} {self.nonce} {command}"', BRIDGE)
 
     def test_android_sends_auth2(self):
         self.assertIn('authMac(', ANDROID)
-        self.assertIn('"AUTH2 " + nonce', ANDROID)
+        self.assertIn('"AUTH2 " + CLIENT_ID + " " + nonce', ANDROID)
+        self.assertIn('CLIENT_ID = "a1"', ANDROID)
         self.assertNotIn('"AUTH " + token + " " + nextNonce()', ANDROID)
 
     def test_bridge_and_android_agree_with_the_firmware_rule(self):
         # Same message shape in all three places: nonce, one space, command.
-        self.assertIn('f"{int(nonce)} {command}"', BRIDGE)
-        self.assertIn('(nonce + " " + command)', ANDROID)
+        self.assertIn('f"{client} {int(nonce)} {command}"', BRIDGE)
+        self.assertIn('(client + " " + nonce + " " + command)', ANDROID)
         auth_cpp = module('ego_auth.cpp')
         self.assertIn("message[used++] = ' ';", auth_cpp)
 

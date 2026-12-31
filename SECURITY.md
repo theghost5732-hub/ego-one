@@ -61,11 +61,13 @@ that host. It has no camera, no motors and no internet account of its own.
   `tests/attack_hardening.cpp` H9 and H10; `tests/test_stream_interop.py`: the
   Python bridge's frames are accepted by the device's own C++ verifier.)
 - **No replays.** Every command carries a nonce that must be strictly greater
-  than the last accepted one, and the MAC covers it, so a captured frame is
-  refused. (`tests/sec_tests.cpp` SEC-A: 0 of 1000 replays accepted;
+  than the last accepted one **from that client**, and the MAC covers the client
+  id and the nonce, so a captured frame is refused and cannot be relabelled as
+  another host. (`tests/sec_tests.cpp` SEC-A: 0 of 1000 replays accepted;
+  `tests/test_auth.cpp`: `testClientsKeepSeparateFloors`;
   `tests/attack_hardening.cpp` H10b for the command channel.)
-- **The replay floor survives a reboot.** The device writes the highest accepted
-  nonce to NVS and restores it in `setup()`, so a frame captured before a power
+- **The replay floors survive a reboot.** The device writes every client's
+  highest accepted nonce to NVS and restores them in `setup()`, so a frame captured before a power
   cut cannot be replayed after it. The gap between two writes is the residual
   window, and it is bounded: at most **64 accepted commands** or **30 s** of
   accepted traffic are replayable once, immediately after a reboot.

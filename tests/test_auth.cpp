@@ -38,12 +38,12 @@ static int g_failures = 0;
 static const char* kToken = "0123456789abcdef0123456789abcdef";
 static const char* kOtherToken = "fedcba9876543210fedcba9876543210";
 
-static std::string macFor(const char* token, const std::string& nonce,
-                          const std::string& command) {
+static std::string macFor(const char* token, const std::string& client,
+                          const std::string& nonce, const std::string& command) {
   ego::auth::LanAuth helper;
   helper.setToken(token);
   uint8_t mac[ego::auth::kMacLength];
-  if (!helper.expectedMac(nonce.c_str(), command.c_str(), mac)) return "";
+  if (!helper.expectedMac(client.c_str(), nonce.c_str(), command.c_str(), mac)) return "";
   static const char kHex[] = "0123456789abcdef";
   std::string out;
   for (size_t i = 0; i < ego::auth::kMacLength; ++i) {
@@ -53,9 +53,10 @@ static std::string macFor(const char* token, const std::string& nonce,
   return out;
 }
 
-static std::string frame(const char* token, const std::string& nonce,
-                         const std::string& command) {
-  return "AUTH2 " + nonce + " " + macFor(token, nonce, command) + " " + command;
+static std::string frame(const char* token, const std::string& client,
+                         const std::string& nonce, const std::string& command) {
+  return "AUTH2 " + client + " " + nonce + " " + macFor(token, client, nonce, command) +
+         " " + command;
 }
 
 // --------------------------------------------------------------- token shape
@@ -81,18 +82,18 @@ static void testTokenShape() {
 static void testAuth2Accepted() {
   ego::auth::LanAuth auth;
   auth.setToken(kToken);
-  const std::string line = frame(kToken, "1", "FACE HAPPY");
+  const std::string line = frame(kToken, "b1", "1", "FACE HAPPY");
   const char* command = nullptr;
   CHECK(auth.authorizeLine(line.c_str(), 0, &command) == ego::auth::Result::OK);
   CHECK(command != nullptr);
   CHECK(command != nullptr && strcmp(command, "FACE HAPPY") == 0);
   // commandOut points inside the caller's line, never a copy.
   CHECK(command >= line.c_str() && command < line.c_str() + line.size() + 1);
-  CHECK(auth.nonceFloor() == 1);
-  CHECK(auth.haveNonce());
+  CHECK(auth.clientFloor(0xb1) == 1);
+  CHECK(auth.hasFloor(0xb1));
 
   // Commands with spaces, punctuation and an empty tail survive intact.
-  const std::string notify = frame(kToken, "2", "NOTIFY hello, world!");
+  const std::string notify = frame(kToken, "b1", "2", "NOTIFY hello, world!");
   CHECK(auth.authorizeLine(notify.c_str(), 0, &command) == ego::auth::Result::OK);
   CHECK(command != nullptr && strcmp(command, "NOTIFY hello, world!") == 0);
 }
@@ -100,7 +101,7 @@ static void testAuth2Accepted() {
 static void testTokenIsNotInTheLine() {
   ego::auth::LanAuth auth;
   auth.setToken(kToken);
-  const std::string line = frame(kToken, "7", "STATE IDLE");
+  const std::string line = frame(kToken, "b1", "7", "STATE IDLE");
   CHECK(line.find(kToken) == std::string::npos);
   const char* command = nullptr;
   CHECK(auth.authorizeLine(line.c_str(), 0, &command) == ego::auth::Result::OK);
@@ -114,34 +115,34 @@ static void testAuth2Refusals() {
   const char* command = nullptr;
 
   // MAC made with a different token.
-  const std::string wrongKey = frame(kOtherToken, "5", "FACE HAPPY");
+  const std::string wrongKey = frame(kOtherToken, "b1", "5", "FACE HAPPY");
   CHECK(auth.authorizeLine(wrongKey.c_str(), 0, &command) ==
         ego::auth::Result::BAD_MAC);
   CHECK(command == nullptr);
-  CHECK(auth.nonceFloor() == 0);   // a forged line must not consume the nonce
+  CHECK(auth.clientFloor(0xb1) == 0);   // a forged line must not consume the nonce
 
   // MAC over a different command than the one in the line.
   const std::string swapped =
-      "AUTH2 5 " + macFor(kToken, "5", "FACE SAD") + " FACE HAPPY";
+      "AUTH2 b1 5 " + macFor(kToken, "b1", "5", "FACE SAD") + " FACE HAPPY";
   CHECK(auth.authorizeLine(swapped.c_str(), 0, &command) ==
         ego::auth::Result::BAD_MAC);
 
   // MAC over a different nonce than the one in the line.
   const std::string shifted =
-      "AUTH2 6 " + macFor(kToken, "5", "FACE HAPPY") + " FACE HAPPY";
+      "AUTH2 b1 6 " + macFor(kToken, "b1", "5", "FACE HAPPY") + " FACE HAPPY";
   CHECK(auth.authorizeLine(shifted.c_str(), 0, &command) ==
         ego::auth::Result::BAD_MAC);
 
   // Truncated, oversized and non-hex MACs are malformed, not crashes.
-  const std::string mac = macFor(kToken, "8", "PING");
-  CHECK(auth.authorizeLine(("AUTH2 8 " + mac.substr(0, 63) + " PING").c_str(), 0,
+  const std::string mac = macFor(kToken, "b1", "8", "PING");
+  CHECK(auth.authorizeLine(("AUTH2 b1 8 " + mac.substr(0, 63) + " PING").c_str(), 0,
                            &command) == ego::auth::Result::MALFORMED);
-  CHECK(auth.authorizeLine(("AUTH2 8 " + mac + "0 PING").c_str(), 0, &command) ==
+  CHECK(auth.authorizeLine(("AUTH2 b1 8 " + mac + "0 PING").c_str(), 0, &command) ==
         ego::auth::Result::MALFORMED);
   auth.reset();   // the five failures above locked the channel for 2 s
   std::string nonHex = mac;
   nonHex[3] = 'z';
-  CHECK(auth.authorizeLine(("AUTH2 8 " + nonHex + " PING").c_str(), 0, &command) ==
+  CHECK(auth.authorizeLine(("AUTH2 b1 8 " + nonHex + " PING").c_str(), 0, &command) ==
         ego::auth::Result::MALFORMED);
 
   // Uppercase hex is the same 32 bytes: accepted.
@@ -149,7 +150,7 @@ static void testAuth2Refusals() {
   for (size_t i = 0; i < upper.size(); ++i) {
     if (upper[i] >= 'a' && upper[i] <= 'f') upper[i] = (char)(upper[i] - 'a' + 'A');
   }
-  CHECK(auth.authorizeLine(("AUTH2 8 " + upper + " PING").c_str(), 0, &command) ==
+  CHECK(auth.authorizeLine(("AUTH2 b1 8 " + upper + " PING").c_str(), 0, &command) ==
         ego::auth::Result::OK);
 
   // Structure: missing pieces, extra spaces, empty command.
@@ -158,9 +159,9 @@ static void testAuth2Refusals() {
   CHECK(auth.authorizeLine("AUTH2 9", 0, &command) == ego::auth::Result::MALFORMED);
   CHECK(auth.authorizeLine("AUTH2 9 ", 0, &command) == ego::auth::Result::MALFORMED);
   CHECK(auth.authorizeLine(
-            ("AUTH2  9 " + macFor(kToken, "9", "PING") + " PING").c_str(), 0,
+            ("AUTH2  b1 9 " + macFor(kToken, "b1", "9", "PING") + " PING").c_str(), 0,
             &command) == ego::auth::Result::MALFORMED);
-  CHECK(auth.authorizeLine(("AUTH2 9 " + macFor(kToken, "9", "") + " ").c_str(), 0,
+  CHECK(auth.authorizeLine(("AUTH2 b1 9 " + macFor(kToken, "b1", "9", "") + " ").c_str(), 0,
                            &command) == ego::auth::Result::MALFORMED);
   CHECK(auth.authorizeLine(nullptr, 0, &command) == ego::auth::Result::MALFORMED);
 }
@@ -171,21 +172,21 @@ static void testNonceMustBeCanonical() {
   const char* command = nullptr;
   // "007" and "7" would be two packets with one MAC input; only the canonical
   // spelling is allowed.
-  const std::string padded = frame(kToken, "007", "PING");
+  const std::string padded = frame(kToken, "b1", "007", "PING");
   CHECK(auth.authorizeLine(padded.c_str(), 0, &command) ==
         ego::auth::Result::MALFORMED);
-  CHECK(auth.authorizeLine(("AUTH2 -1 " + macFor(kToken, "-1", "PING") + " PING").c_str(),
+  CHECK(auth.authorizeLine(("AUTH2 b1 -1 " + macFor(kToken, "b1", "-1", "PING") + " PING").c_str(),
                            0, &command) == ego::auth::Result::MALFORMED);
-  CHECK(auth.authorizeLine(("AUTH2 1e3 " + macFor(kToken, "1e3", "PING") + " PING").c_str(),
+  CHECK(auth.authorizeLine(("AUTH2 b1 1e3 " + macFor(kToken, "b1", "1e3", "PING") + " PING").c_str(),
                            0, &command) == ego::auth::Result::MALFORMED);
   // 11 digits is past the field width.
   const std::string longNonce = "12345678901";
   CHECK(auth.authorizeLine(
-            ("AUTH2 " + longNonce + " " + macFor(kToken, longNonce, "PING") + " PING")
+            ("AUTH2 b1 " + longNonce + " " + macFor(kToken, "b1", longNonce, "PING") + " PING")
                 .c_str(),
             0, &command) == ego::auth::Result::MALFORMED);
   // "0" is canonical and valid for the first command.
-  CHECK(auth.authorizeLine(frame(kToken, "0", "PING").c_str(), 0, &command) ==
+  CHECK(auth.authorizeLine(frame(kToken, "b1", "0", "PING").c_str(), 0, &command) ==
         ego::auth::Result::OK);
 }
 
@@ -195,7 +196,7 @@ static void testReplayIsRefused() {
   ego::auth::LanAuth auth;
   auth.setToken(kToken);
   const char* command = nullptr;
-  const std::string line = frame(kToken, "100", "FACE HAPPY");
+  const std::string line = frame(kToken, "b1", "100", "FACE HAPPY");
   CHECK(auth.authorizeLine(line.c_str(), 0, &command) == ego::auth::Result::OK);
   // The identical packet, a thousand times: every one is a replay.
   int accepted = 0;
@@ -207,28 +208,28 @@ static void testReplayIsRefused() {
   // A lower nonce is a replay too, even with a valid MAC. (The 1000 refusals
   // above locked the channel; reset clears the lock and keeps the floor.)
   auth.reset();
-  const std::string older = frame(kToken, "99", "FACE HAPPY");
+  const std::string older = frame(kToken, "b1", "99", "FACE HAPPY");
   CHECK(auth.authorizeLine(older.c_str(), 0, &command) == ego::auth::Result::REPLAY);
   // The next one is fine.
-  CHECK(auth.authorizeLine(frame(kToken, "101", "PING").c_str(), 0, &command) ==
+  CHECK(auth.authorizeLine(frame(kToken, "b1", "101", "PING").c_str(), 0, &command) ==
         ego::auth::Result::OK);
 }
 
 static void testNonceFloorSurvivesReboot() {
-  // The sketch restores the floor from NVS in setup(); this is that restore.
+  // The sketch restores the floors from NVS in setup(); this is that restore.
   ego::auth::LanAuth auth;
   auth.setToken(kToken);
-  auth.setNonceFloor(500);
+  auth.setClientFloor(0xb1, 500);
   const char* command = nullptr;
-  CHECK(auth.authorizeLine(frame(kToken, "500", "PING").c_str(), 0, &command) ==
+  CHECK(auth.authorizeLine(frame(kToken, "b1", "500", "PING").c_str(), 0, &command) ==
         ego::auth::Result::REPLAY);
-  CHECK(auth.authorizeLine(frame(kToken, "501", "PING").c_str(), 0, &command) ==
+  CHECK(auth.authorizeLine(frame(kToken, "b1", "501", "PING").c_str(), 0, &command) ==
         ego::auth::Result::OK);
   // reset() (a reconnect) keeps the floor; clearToken() is the only reset.
   auth.reset();
-  CHECK(auth.authorizeLine(frame(kToken, "501", "PING").c_str(), 0, &command) ==
+  CHECK(auth.authorizeLine(frame(kToken, "b1", "501", "PING").c_str(), 0, &command) ==
         ego::auth::Result::REPLAY);
-  CHECK(auth.authorizeLine(frame(kToken, "502", "PING").c_str(), 0, &command) ==
+  CHECK(auth.authorizeLine(frame(kToken, "b1", "502", "PING").c_str(), 0, &command) ==
         ego::auth::Result::OK);
 }
 
@@ -261,7 +262,7 @@ static void testLegacyFormIsSerialOnly() {
   ego::auth::LanAuth blank;
   CHECK(blank.authorizeLine(legacy.c_str(), 0, &command, true) ==
         ego::auth::Result::NOT_PAIRED);
-  CHECK(blank.authorizeLine(frame(kToken, "1", "PING").c_str(), 0, &command) ==
+  CHECK(blank.authorizeLine(frame(kToken, "b1", "1", "PING").c_str(), 0, &command) ==
         ego::auth::Result::NOT_PAIRED);
 }
 
@@ -272,17 +273,17 @@ static void testGlobalLockout() {
   auth.setToken(kToken);
   const char* command = nullptr;
   for (uint32_t i = 0; i < 4; ++i) {
-    CHECK(auth.authorizeLine(("AUTH2 1 " + std::string(64, 'a') + " PING").c_str(), 0,
+    CHECK(auth.authorizeLine(("AUTH2 b1 1 " + std::string(64, 'a') + " PING").c_str(), 0,
                              &command) == ego::auth::Result::BAD_MAC);
   }
   CHECK(!auth.locked(0));
-  CHECK(auth.authorizeLine(("AUTH2 1 " + std::string(64, 'a') + " PING").c_str(), 0,
+  CHECK(auth.authorizeLine(("AUTH2 b1 1 " + std::string(64, 'a') + " PING").c_str(), 0,
                            &command) == ego::auth::Result::BAD_MAC);
   // Fifth failure: the channel locks for 2 s.
   CHECK(auth.locked(0));
-  CHECK(auth.authorizeLine(frame(kToken, "5", "PING").c_str(), 0, &command) ==
+  CHECK(auth.authorizeLine(frame(kToken, "b1", "5", "PING").c_str(), 0, &command) ==
         ego::auth::Result::LOCKED);
-  CHECK(auth.authorizeLine(frame(kToken, "5", "PING").c_str(), 2100, &command) ==
+  CHECK(auth.authorizeLine(frame(kToken, "b1", "5", "PING").c_str(), 2100, &command) ==
         ego::auth::Result::OK);
 }
 
@@ -330,20 +331,58 @@ static void testSourceTableIsBounded() {
   CHECK(limiter.allow(0x0A000001u, 39));
 }
 
+// ------------------------------------------------------ per-client floors
+
+static void testClientsKeepSeparateFloors() {
+  // The defect this fixes: one counter for every host, so the phone's next
+  // command was refused because the PC bridge's counter was ahead.
+  ego::auth::LanAuth auth;
+  auth.setToken(kToken);
+  const char* command = nullptr;
+  CHECK(auth.authorizeLine(frame(kToken, "b1", "900", "FACE HAPPY").c_str(), 0, &command) ==
+        ego::auth::Result::OK);
+  // The phone's counter is far behind the PC's, and its command still runs.
+  CHECK(auth.authorizeLine(frame(kToken, "a1", "5", "STATE THINKING").c_str(), 0,
+                           &command) == ego::auth::Result::OK);
+  CHECK(auth.clientFloor(0xb1) == 900);
+  CHECK(auth.clientFloor(0xa1) == 5);
+  // Each client still cannot replay its own frames.
+  CHECK(auth.authorizeLine(frame(kToken, "b1", "900", "FACE HAPPY").c_str(), 0, &command) ==
+        ego::auth::Result::REPLAY);
+  CHECK(auth.authorizeLine(frame(kToken, "a1", "5", "STATE THINKING").c_str(), 0,
+                           &command) == ego::auth::Result::REPLAY);
+  // A captured PC frame relabelled as the phone fails: the client id is inside
+  // the MAC.
+  std::string stolen = frame(kToken, "b1", "901", "FACE HAPPY");
+  stolen.replace(6, 2, "a1");
+  CHECK(auth.authorizeLine(stolen.c_str(), 0, &command) == ego::auth::Result::BAD_MAC);
+  // Export and import round-trip, which is how the floors survive a reboot.
+  char text[96];
+  const size_t length = auth.exportFloors(text, sizeof(text));
+  CHECK(length > 0);
+  ego::auth::LanAuth restored;
+  restored.setToken(kToken);
+  CHECK(restored.importFloors(text) == 2);
+  CHECK(restored.clientFloor(0xb1) == 900);
+  CHECK(restored.clientFloor(0xa1) == 5);
+  CHECK(restored.authorizeLine(frame(kToken, "b1", "900", "FACE HAPPY").c_str(), 0,
+                               &command) == ego::auth::Result::REPLAY);
+}
+
 // -------------------------------------------------------- save throttle rule
 
 static void testNonceSaveThrottle() {
   using namespace ego::auth;
-  // Nothing moved: no write.
-  CHECK(!nonceSaveDue(100, 100, 0, 0));
-  // 64 commands past the last write: write, regardless of the clock.
-  CHECK(nonceSaveDue(164, 100, 0, 5000));
-  // No write since boot: the first nonce change is saved at once.
-  CHECK(nonceSaveDue(150, 100, 0, 0));
+  // Nothing accepted since the last write: no write.
+  CHECK(!nonceSaveDue(0, 60000, 5000));
+  // 64 commands since the last write: write, regardless of the clock.
+  CHECK(nonceSaveDue(64, 0, 5000));
+  // No write since boot: the first accepted command is saved at once.
+  CHECK(nonceSaveDue(1, 0, 0));
   // Fewer than 64, but 30 s of wall time: write.
-  CHECK(nonceSaveDue(150, 100, 35000, 5000));
+  CHECK(nonceSaveDue(1, 35000, 5000));
   // Fewer than 64 and less than 30 s: wait.
-  CHECK(!nonceSaveDue(150, 100, 34999, 5000));
+  CHECK(!nonceSaveDue(1, 34999, 5000));
   // The stride constant is the documented one.
   CHECK(kNonceSaveStride == 64);
   CHECK(kNonceSaveIntervalMs == 30000);
@@ -392,6 +431,7 @@ int main() {
   testPerSourceLockout();
   testSourceTableIsBounded();
   testNonceSaveThrottle();
+  testClientsKeepSeparateFloors();
   testFuzz();
 
   printf("%d checks, %d failures\n", g_checks, g_failures);

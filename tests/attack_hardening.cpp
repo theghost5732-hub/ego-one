@@ -35,11 +35,12 @@ static int g_failures = 0;
 static const char* kToken = "0123456789abcdef0123456789abcdef";
 static const uint32_t kBoot = 0x11223344;
 
-static std::string macFor(const char* nonce, const std::string& command) {
+static std::string macFor(const char* client, const char* nonce,
+                          const std::string& command) {
   ego::auth::LanAuth helper;
   helper.setToken(kToken);
   uint8_t mac[ego::auth::kMacLength];
-  if (!helper.expectedMac(nonce, command.c_str(), mac)) return "";
+  if (!helper.expectedMac(client, nonce, command.c_str(), mac)) return "";
   static const char kHex[] = "0123456789abcdef";
   std::string out;
   for (size_t i = 0; i < ego::auth::kMacLength; ++i) {
@@ -49,8 +50,10 @@ static std::string macFor(const char* nonce, const std::string& command) {
   return out;
 }
 
-static std::string frame(const char* nonce, const std::string& command) {
-  return "AUTH2 " + std::string(nonce) + " " + macFor(nonce, command) + " " + command;
+static std::string frame(const char* nonce, const std::string& command,
+                         const char* client = "b1") {
+  return "AUTH2 " + std::string(client) + " " + std::string(nonce) + " " +
+         macFor(client, nonce, command) + " " + command;
 }
 
 // ------------------------------------------------------------------- H4 / H4b
@@ -63,12 +66,13 @@ static void h4_floorSurvivesReboot() {
   const char* command = nullptr;
   const std::string captured = frame("4242", "FACE HAPPY");
   CHECK(before.authorizeLine(captured.c_str(), 0, &command) == ego::auth::Result::OK);
-  const uint32_t savedFloor = before.nonceFloor();   // what egoPersistNonceFloor writes
+  char saved[96];
+  CHECK(before.exportFloors(saved, sizeof(saved)) > 0);   // what egoPersistNonceFloor writes
 
-  // Power cut, then boot: setup() calls setNonceFloor(nonce from NVS).
+  // Power cut, then boot: setup() calls importFloors(text from NVS).
   ego::auth::LanAuth after;
   after.setToken(kToken);
-  after.setNonceFloor(savedFloor);
+  CHECK(after.importFloors(saved) == 1);
   const char* inner = nullptr;
   CHECK(after.authorizeLine(captured.c_str(), 0, &inner) == ego::auth::Result::REPLAY);
   CHECK(inner == nullptr);
@@ -81,8 +85,7 @@ static void h4_floorSurvivesReboot() {
 // reports the largest gap it can produce, in commands and in wall time.
 static void h4b_measureTheBound() {
   using namespace ego::auth;
-  uint32_t floor = 0;
-  uint32_t lastSaved = 0;
+  uint32_t sinceSave = 0;
   uint32_t lastSaveAt = 0;
   uint32_t largestGap = 0;
   uint32_t largestTimeGap = 0;
@@ -90,16 +93,16 @@ static void h4b_measureTheBound() {
   uint32_t commandIndex = 0;
   for (uint32_t now = 0; now < 120000; now += 7) {     // 2 minutes, 7 ms apart
     ++commandIndex;
-    floor = commandIndex;                              // one accepted command
-    if (nonceSaveDue(floor, lastSaved, now, lastSaveAt)) {
-      largestGap = floor - lastSaved;
+    ++sinceSave;                                       // one accepted command
+    if (nonceSaveDue(sinceSave, now, lastSaveAt)) {
+      largestGap = sinceSave;
       largestTimeGap = now - lastSaveAt;
-      lastSaved = floor;
+      sinceSave = 0;
       lastSaveAt = now;
       lastSaveCommand = commandIndex;
     }
   }
-  const uint32_t liveGap = commandIndex - lastSaved;
+  const uint32_t liveGap = sinceSave;
   printf("H4b: largest save interval %u commands / %u ms; open at the end %u commands\n",
          largestGap, largestTimeGap, liveGap);
   CHECK(largestGap <= kNonceSaveStride);
