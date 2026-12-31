@@ -4,6 +4,8 @@ Firmware for EGO One, a small ESP32 companion robot with an expressive OLED face
 
 **Status: alpha.** The firmware compiles and its source-level regression tests pass. The author is testing it on real hardware now, so expect rough edges.
 
+> **التطبيق محتاج بناء APK قبل الاستخدام، التعديل لم يُختبر.** The Android app's `AUTH` frame changed in v1.5.1 (it now carries a nonce). That edit has **not been compiled or tested**: there is no Android SDK on the machine where it was made. Build an APK (`android/build_apk.sh`) and run one command against a real robot before treating the app as working.
+
 ## What it does (v0.9.0)
 
 - Draws a face on a 128x64 monochrome SSD1306 OLED (I2C) at about 30 FPS, through the face engine in `firmware/EGO_One_Alpha_v0_9_0/src/ego_faces.cpp` (engine version 1.0.0).

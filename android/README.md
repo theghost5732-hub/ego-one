@@ -1,5 +1,9 @@
 # EGO One controller (Android)
 
+> **التطبيق محتاج بناء APK قبل الاستخدام، التعديل لم يُختبر.**
+>
+> The Android app's `AUTH` frame changed in v1.5.1 (it now carries a nonce). That edit has **not been compiled or tested**: there is no Android SDK on the machine where it was made. Build an APK (`android/build_apk.sh`) and run one command against a real robot before treating the app as working.
+
 The dashboard from `../dashboard/web`, bundled in a WebView, with a native UDP bridge
 so the phone can talk to the robot on its own, with no PC in the middle.
 
