@@ -167,7 +167,7 @@ speaker  "EGT1"[seq 2 LE][count 2 LE][counter 4 BE][samples count][tag 8]
 * Nothing changes for a device with no pairing token: it accepts no stream at
   all, which is the intended state before pairing.
 
-## AUDIT (1.5.3, additive)
+## AUDIT (1.6.0, additive)
 
 `AUDIT` returns one line of JSON:
 
@@ -186,7 +186,7 @@ other command. `STATUS` gained `audit_events` and `audit_tampered`.
 Nothing here is required for a host to keep working: an older bridge simply does
 not ask.
 
-## OBD (1.5.3, additive)
+## OBD (1.6.0, additive)
 
 `OBD STATUS` returns one line of JSON; `OBD START`, `OBD POLL ON|OFF`, `OBD DTC
 [STORED|PENDING|PERMANENT]`, `OBD MONITOR`, `OBD CLEAR` / `OBD CLEAR CONFIRM` and
@@ -195,7 +195,7 @@ Everything goes through the normal `AUTH2` envelope. Clearing codes needs two
 commands within 60 s, and is recorded in the security event log as `obd_clear`.
 `docs/obd.md` is the reference.
 
-## Stream tags cover the header (1.5.3, breaking for host audio and display)
+## Stream tags cover the header (1.6.0, breaking for host audio and display)
 
 The tag on a sealed frame is now
 

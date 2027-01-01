@@ -1,9 +1,9 @@
 # Changelog
 
-## Unreleased — the next release (1.5.3)
+## 1.6.0 — 2027-01-01
 
 **Review round two: two integrity gaps found and closed, and one canonical-form
-fix.** `tests/attack_round2.cpp` is the suite that found them (1,221 checks).
+fix.** The protocol changed, so this is a minor version, not a patch. `tests/attack_round2.cpp` is the suite that found them (1,221 checks).
 
 - **A captured audio packet could be renumbered.** The speaker tag covered the
   counter and the samples but not the `sequence` and `count` in the header, so

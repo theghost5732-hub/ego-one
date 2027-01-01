@@ -1,6 +1,6 @@
 # EGO One security notes
 
-This file is the threat model for the EGO One firmware (**v1.5.2**), the host
+This file is the threat model for the EGO One firmware (**v1.6.0**), the host
 bridge and the dashboard. It says who the adversary is, what is protected, what
 is **not** protected, and what has **not been verified on hardware**.
 

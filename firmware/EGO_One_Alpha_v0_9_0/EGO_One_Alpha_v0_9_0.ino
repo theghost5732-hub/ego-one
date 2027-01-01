@@ -1,5 +1,5 @@
 /*
-  EGO ONE firmware v1.5.2
+  EGO ONE firmware v1.6.0
   Single-file modular firmware, specialist workstreams integrated.
 
   v1.5.2 (hotfix after the 1.5.1 code review):
@@ -163,7 +163,7 @@ static constexpr uint8_t PIN_I2C_SCL = 22;
 static constexpr uint8_t PIN_TOUCH   = 4;
 static constexpr uint16_t UDP_PORT   = 4210;
 static constexpr uint16_t SPEAKER_UDP_PORT = 4211;
-static constexpr char FIRMWARE_VERSION[] = "1.5.2";
+static constexpr char FIRMWARE_VERSION[] = "1.6.0";
 static constexpr size_t MEDIA_FRAME_BYTES = 1024; // 128x64 monochrome XBM
 // Audio capture is opt-in at runtime: AUDIO START / AUDIO STOP.
 static constexpr i2s_port_t MIC_I2S_PORT = I2S_NUM_1;
@@ -926,7 +926,11 @@ void renderClock() {
 
 void renderStatus() {
   u8g2.setFont(u8g2_font_6x12_tf);
-  u8g2.drawStr(3, 12, "EGO ONE / v1.5.2");
+  // One version string in this sketch: the banner prints the constant, so a
+  // release cannot ship with a display that disagrees with STATUS and PONG.
+  char banner[24];
+  snprintf(banner, sizeof(banner), "EGO ONE / v%s", FIRMWARE_VERSION);
+  u8g2.drawStr(3, 12, banner);
   u8g2.drawHLine(3, 16, 122);
   u8g2.drawStr(3, 31, "STATE:");
   u8g2.drawStr(48, 31, stateName(currentState));
