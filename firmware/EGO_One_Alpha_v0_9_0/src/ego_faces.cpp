@@ -177,6 +177,46 @@ void strokeCapsule(float x0, float y0, float x1, float y1, float r, bool erase) 
                });
 }
 
+// Tapered stroke: a quad with round caps, filled as a polygon so the interior
+// reaches full coverage. A capsule of radius ~1 px leaves its middle at half
+// coverage, which the dither paints as a dashed line; this stays solid and
+// still ends in a point.
+void strokeTapered(float x0, float y0, float r0, float x1, float y1, float r1) {
+  const float dx = x1 - x0, dy = y1 - y0;
+  const float len = sqrtf(dx * dx + dy * dy);
+  if (len > 0.001f) {
+    const float nx = -dy / len, ny = dx / len;
+    const float pts[8] = {x0 + nx * r0, y0 + ny * r0, x1 + nx * r1, y1 + ny * r1,
+                          x1 - nx * r1, y1 - ny * r1, x0 - nx * r0, y0 - ny * r0};
+    fillPolygon(pts, 4, false);
+  }
+  fillCircle(x0, y0, r0, false);
+  fillCircle(x1, y1, r1, false);
+}
+
+// A curved stroke of even thickness with ends that thin out. strokeArc's
+// tolerance is normalised by the smaller radius, so on a wide shallow arc it
+// comes out several pixels thick in the middle: this walks the arc instead and
+// strokes it segment by segment, which keeps the line one weight all the way.
+void strokeArcSoft(float cx, float cy, float rx, float ry, float a0, float a1,
+                   float thickness) {
+  if (rx <= 0.0f || ry <= 0.0f || thickness <= 0.0f) return;
+  const int N = 10;
+  const float rMid = thickness * 0.5f;
+  float px = cx + rx * cosf(a0);
+  float py = cy + ry * sinf(a0);
+  float pr = rMid * 0.55f;
+  for (int i = 1; i <= N; ++i) {
+    const float t = (float)i / (float)N;
+    const float a = a0 + (a1 - a0) * t;
+    const float x = cx + rx * cosf(a);
+    const float y = cy + ry * sinf(a);
+    const float r = rMid * (0.55f + 0.45f * sinf(t * 3.14159265f));
+    strokeTapered(px, py, pr, x, y, r);
+    px = x; py = y; pr = r;
+  }
+}
+
 // Stroke along an elliptical arc. a0/a1 in radians, point = centre +
 // (rx*cos a, ry*sin a); with y pointing down, sin > 0 is below the centre.
 void strokeArc(float cx, float cy, float rx, float ry, float a0, float a1,
@@ -319,10 +359,10 @@ const Preset kPresets[] = {
   {"silly",        92,25, -5,-2,  5, 3, 1,0, 3,  5,2,14, 6, 0, Mouth::OShape},
   {"laughing",     26,28,  0, 1,  6, 2, 0,0, 3,  8,4,22, 0, FlagClosedHappy, Mouth::Grin},
   // ---- the car (see ego::obd::CarState): the device reacts to what it reads
-  {"car_ok",       78,26,  0,-1,  3, 1, 2,0, 2,  6,0,17, 0, 0, Mouth::Smile},
-  {"car_alert",    94,24, -3, 1,  7, 5, 3,1,-1, -6,0,16, 3, 0, Mouth::Frown},
-  {"car_stale",    70,22, -6,-1,  2, 8, 0,0, 0,  1,2,14, 8, 0, Mouth::Wave},
-  {"car_mil",     100,31,  0, 0, -6,-5, 0,0, 6, -3,3,16, 0, 0, Mouth::Open},
+  {"car_ok",       78,28,  0,-1,  2, 0, 1,3, 2,  9,0,17, 0, 0, Mouth::Smile},
+  {"car_alert",   100,26, -1, 0,  4, 5, 0,0, 1, -4,0,14, 0, 0, Mouth::Frown},
+  {"car_stale",    74,26, -3,-1,  3, 2, 0,1, 0,  1,1,14, 7, 0, Mouth::Wave},
+  {"car_mil",      68,28,  0, 0,  6, 0, 3,1, 1, -2,2,14, 0, 0, Mouth::Open},
   {"wink_left",    78,27,  0, 0,  4, 1, 1,0, 2,  6,1,16, 0, FlagWinkLeft, Mouth::Smile},
   {"wink_right",   78,27,  0, 0,  4, 1, 1,0, 2,  6,1,16, 0, FlagWinkRight, Mouth::Smile}
 };
@@ -814,7 +854,7 @@ constexpr float kPivotY = 34.0f;
 constexpr float kEyeCy = 26.0f;
 constexpr float kEyeDx = 21.0f;
 constexpr float kMouthCy = 52.0f;
-constexpr float kEyeFullH = 24.0f;      // half height is 12 px at lidOpen = 1
+constexpr float kEyeFullH = 26.0f;      // half height is 13 px at lidOpen = 1
 
 const uint8_t kBayer[16] = {0, 8, 2, 10,
                             12, 4, 14, 6,
@@ -908,75 +948,82 @@ void drawBrow(const Xf& xf, bool leftSide, float halfW, float eyeUpper, float br
   float baseY = eyeTop - xf.h(5.2f) - xf.h(browRaise);
   const float minY = eyeTop - xf.h(2.6f);
   if (baseY > minY) baseY = minY;
-  const float halfBrow = xf.w(halfW * 0.80f);
-  const float tilt = browAngle * xf.h(3.4f);
+  const float halfBrow = xf.w(halfW * 0.76f);
+  const float tilt = clampf(browAngle * xf.h(5.0f), -xf.h(6.0f), xf.h(6.0f));
   const float innerX = cx + (leftSide ? halfBrow : -halfBrow);
   const float outerX = cx + (leftSide ? -halfBrow : halfBrow);
   const float innerY = baseY - tilt;
   const float outerY = baseY + tilt * 0.42f;
-  // Two capsules of different weight give the brow a taper instead of a
-  // uniform 3 px line that dithers into a dashed look.
-  const float midX = (outerX + innerX) * 0.5f;
-  const float midY = (outerY + innerY) * 0.5f - xf.h(0.4f);
-  strokeCapsule(outerX, outerY, midX, midY, xf.h(1.6f), false);
-  strokeCapsule(midX, midY, innerX, innerY, xf.h(1.3f), false);
+  // Three capsules of decreasing weight: a brow that tapers to a point at the
+  // temple instead of a uniform bar, so it reads as a stroke and not a beam.
+  const float aX = lerpf(outerX, innerX, 0.40f);
+  const float aY = lerpf(outerY, innerY, 0.40f) - xf.h(0.35f);
+  const float bX = lerpf(outerX, innerX, 0.74f);
+  const float bY = lerpf(outerY, innerY, 0.74f) - xf.h(0.55f);
+  // Snap the stroke to the half-pixel grid: a 2 px brow that lands across two
+  // rows at half coverage each is exactly what the dither paints as dashes.
+  const float snap = (floorf(outerY) + 0.5f) - outerY;
+  const float y0 = outerY + snap, y1 = aY + snap, y2 = bY + snap, y3 = innerY + snap;
+  strokeTapered(outerX, y0, xf.h(0.70f), aX, y1, xf.h(1.00f));
+  strokeTapered(aX, y1, xf.h(1.00f), bX, y2, xf.h(1.15f));
+  strokeTapered(bX, y2, xf.h(1.15f), innerX, y3, xf.h(0.85f));
 }
 
 void drawMouth(const Xf& xf, Mouth style, float curve, float open, float widthPx) {
   const float cx = xf.x(kPivotX);
   const float cy = xf.y(kMouthCy);
-  const float halfW = xf.w(widthPx * 0.62f);   // 1.24x the preset number
+  const float halfW = xf.w(widthPx * 0.60f);   // 1.20x the preset number
   const float c = fabsf(curve);
   switch (style) {
     case Mouth::Neutral:
-      strokeCapsule(cx - halfW * 0.62f, cy, cx + halfW * 0.62f, cy, xf.h(1.35f), false);
+      strokeTapered(cx - halfW * 0.60f, cy, xf.h(0.55f), cx + halfW * 0.60f, cy, xf.h(0.55f));
       break;
     case Mouth::Flat:
-      strokeCapsule(cx - halfW * 0.82f, cy, cx + halfW * 0.82f, cy, xf.h(1.20f), false);
+      strokeTapered(cx - halfW * 0.80f, cy, xf.h(0.50f), cx + halfW * 0.80f, cy, xf.h(0.50f));
       break;
     case Mouth::Smile: {
       const float ry = xf.h(1.6f + 4.6f * c);
-      strokeArc(cx, cy - xf.h(1.0f), halfW, ry, 0.30f, 2.84f, xf.h(1.55f), false);
+      strokeArcSoft(cx, cy - xf.h(1.0f), halfW, ry, 0.30f, 2.84f, xf.h(1.90f));
       break;
     }
     case Mouth::SmallSmile: {
       const float ry = xf.h(1.0f + 2.2f * c);
-      strokeArc(cx, cy - xf.h(0.4f), halfW * 0.70f, ry, 0.45f, 2.69f, xf.h(1.40f), false);
+      strokeArcSoft(cx, cy - xf.h(0.4f), halfW * 0.70f, ry, 0.45f, 2.69f, xf.h(1.75f));
       break;
     }
     case Mouth::Frown: {
       const float ry = xf.h(1.4f + 3.8f * c);
-      strokeArc(cx, cy + ry, halfW * 0.86f, ry, 3.50f, 5.93f, xf.h(1.50f), false);
+      strokeArcSoft(cx, cy + ry, halfW * 0.86f, ry, 3.50f, 5.93f, xf.h(1.85f));
       break;
     }
     case Mouth::Open: {
-      const float ry = xf.h(1.8f + 5.4f * open);
+      const float ry = xf.h(1.7f + 5.0f * open);
       fillEllipse(cx, cy, halfW * 0.60f, ry, false);
       break;
     }
     case Mouth::Grin: {
-      const float h = xf.h(3.4f + 3.6f * open);
+      const float h = xf.h(3.0f + 3.2f * open);
       fillRoundRect(cx - halfW, cy - h * 0.5f, halfW * 2.0f, h, xf.h(2.2f), false);
       strokeCapsule(cx - halfW * 0.66f, cy - h * 0.16f, cx + halfW * 0.66f, cy - h * 0.16f,
                     xf.h(0.85f), true);
       break;
     }
     case Mouth::OShape: {
-      const float ry = xf.h(2.7f + 3.2f * open);
-      const float rx = halfW * 0.34f;
+      const float ry = xf.h(2.3f + 2.8f * open);
+      const float rx = halfW * 0.30f;
       fillEllipse(cx, cy, rx, ry, false);
       fillEllipse(cx, cy, rx - xf.w(1.5f), ry - xf.h(1.5f), true);
       break;
     }
     case Mouth::Wave: {
       const float rx = halfW * 0.46f;
-      strokeArc(cx - rx * 0.95f, cy + xf.h(1.3f), rx, xf.h(1.7f), 3.45f, 5.98f, xf.h(1.30f), false);
-      strokeArc(cx + rx * 0.95f, cy - xf.h(1.3f), rx, xf.h(1.7f), 0.35f, 2.79f, xf.h(1.30f), false);
+      strokeArcSoft(cx - rx * 0.95f, cy + xf.h(1.3f), rx, xf.h(1.7f), 3.45f, 5.98f, xf.h(1.75f));
+      strokeArcSoft(cx + rx * 0.95f, cy - xf.h(1.3f), rx, xf.h(1.7f), 0.35f, 2.79f, xf.h(1.75f));
       break;
     }
     case Mouth::Smirk: {
-      strokeArc(cx + halfW * 0.12f, cy - xf.h(1.0f), halfW * 0.78f,
-                xf.h(1.4f + 3.4f * c), 0.22f, 2.05f, xf.h(1.55f), false);
+      strokeArcSoft(cx + halfW * 0.12f, cy - xf.h(1.0f), halfW * 0.78f,
+                    xf.h(1.4f + 3.4f * c), 0.22f, 2.05f, xf.h(1.85f));
       break;
     }
     case Mouth::Count:
@@ -995,8 +1042,13 @@ void composeFrame(uint8_t* out) {
     for (int x = 0; x < W; ++x) {
       const uint16_t c = gCov[row + x];
       bool on;
-      if (c >= 15) on = true;
-      else if (c <= 1) on = false;
+      // Only the ramp is dithered: the inside of a shape is solid and the
+      // outside is empty, so the dither shows up as a grey edge and not as
+      // speckle in the middle of an eye. A wider ramp than the old 2..14 band
+      // gives the lid and mouth curves a second grey step, which is what takes
+      // the staircase off a 128x64 arc.
+      if (c >= 13) on = true;
+      else if (c <= 3) on = false;
       else on = (int)c > (int)bayer[x & 3];
       if (on) out[page + x] |= bit;
     }
@@ -1041,8 +1093,14 @@ void render(uint32_t nowMs, uint8_t* out) {
              gCur.upperLid, slant, closedHappy, heart);
   drawOneEye(xf, false, openR, halfW, gCur.pupil, gCur.gazeX, gCur.gazeY, gCur.squint,
              gCur.upperLid, slant, closedHappy, heart);
-  drawBrow(xf, true, halfW, xf.h(upperL), gCur.browRaise, gCur.browAngle);
-  drawBrow(xf, false, halfW, xf.h(upperR), gCur.browRaise, gCur.browAngle);
+  // Asymmetry is not only an eye thing: on a face that is meant to look unsure
+  // one brow rises and the other tilts, which is what reads as "does not
+  // understand" from across a room.
+  const float browAsym = clampf(gCur.asym * 1.0f, 0.0f, 1.0f);
+  drawBrow(xf, true, halfW, xf.h(upperL), gCur.browRaise + browAsym * 3.0f,
+           clampf(gCur.browAngle, -0.9f, 0.9f));
+  drawBrow(xf, false, halfW, xf.h(upperR), gCur.browRaise,
+           clampf(gCur.browAngle + browAsym, -0.9f, 0.9f));
   drawMouth(xf, gMouthStyle, gCur.mouthCurve, gCur.mouthOpen, gCur.mouthWidth);
 
   composeFrame(out);

@@ -153,6 +153,36 @@
       });
   }
 
+  function strokeTapered(x0, y0, r0, x1, y1, r1) {
+    var dx = x1 - x0, dy = y1 - y0;
+    var len = Math.sqrt(dx * dx + dy * dy);
+    if (len > 0.001) {
+      var nx = -dy / len, ny = dx / len;
+      fillPolygon([x0 + nx * r0, y0 + ny * r0, x1 + nx * r1, y1 + ny * r1,
+                   x1 - nx * r1, y1 - ny * r1, x0 - nx * r0, y0 - ny * r0], 4, false);
+    }
+    fillCircle(x0, y0, r0, false);
+    fillCircle(x1, y1, r1, false);
+  }
+
+  function strokeArcSoft(cx, cy, rx, ry, a0, a1, thickness) {
+    if (rx <= 0 || ry <= 0 || thickness <= 0) return;
+    var N = 10;
+    var rMid = thickness * 0.5;
+    var px = cx + rx * Math.cos(a0);
+    var py = cy + ry * Math.sin(a0);
+    var pr = rMid * 0.55;
+    for (var i = 1; i <= N; ++i) {
+      var t = i / N;
+      var a = a0 + (a1 - a0) * t;
+      var x = cx + rx * Math.cos(a);
+      var y = cy + ry * Math.sin(a);
+      var r = rMid * (0.55 + 0.45 * Math.sin(t * 3.14159265));
+      strokeTapered(px, py, pr, x, y, r);
+      px = x; py = y; pr = r;
+    }
+  }
+
   function strokeArc(cx, cy, rx, ry, a0, a1, thickness, erase) {
     if (rx <= 0 || ry <= 0 || thickness <= 0) return;
     var rmin = (rx < ry ? rx : ry);
@@ -652,72 +682,77 @@
     var baseY = eyeTop - xf.h(5.2) - xf.h(browRaise);
     var minY = eyeTop - xf.h(2.6);
     if (baseY > minY) baseY = minY;
-    var halfBrow = xf.w(halfW * 0.80);
-    var tilt = browAngle * xf.h(3.4);
+    var halfBrow = xf.w(halfW * 0.76);
+    var tilt = clampf(browAngle * xf.h(5.0), -xf.h(6.0), xf.h(6.0));
     var innerX = cx + (leftSide ? halfBrow : -halfBrow);
     var outerX = cx + (leftSide ? -halfBrow : halfBrow);
     var innerY = baseY - tilt;
     var outerY = baseY + tilt * 0.42;
-    var midX = (outerX + innerX) * 0.5;
-    var midY = (outerY + innerY) * 0.5 - xf.h(0.4);
-    strokeCapsule(outerX, outerY, midX, midY, xf.h(1.6), false);
-    strokeCapsule(midX, midY, innerX, innerY, xf.h(1.3), false);
+    var aX = lerpf(outerX, innerX, 0.40);
+    var aY = lerpf(outerY, innerY, 0.40) - xf.h(0.35);
+    var bX = lerpf(outerX, innerX, 0.74);
+    var bY = lerpf(outerY, innerY, 0.74) - xf.h(0.55);
+    var snap = (Math.floor(outerY) + 0.5) - outerY;
+    var y0 = outerY + snap, y1 = aY + snap, y2 = bY + snap, y3 = innerY + snap;
+    strokeTapered(outerX, y0, xf.h(0.70), aX, y1, xf.h(1.00));
+    strokeTapered(aX, y1, xf.h(1.00), bX, y2, xf.h(1.15));
+    strokeTapered(bX, y2, xf.h(1.15), innerX, y3, xf.h(0.85));
   }
 
   function drawMouth(xf, style, curve, open, widthPx) {
     var cx = xf.x(G.pivotX);
     var cy = xf.y(G.mouthCy);
-    var halfW = xf.w(widthPx * 0.62);
+    var halfW = xf.w(widthPx * 0.60);
     var c = Math.abs(curve);
     switch (style) {
       case M.NEUTRAL:
-        strokeCapsule(cx - halfW * 0.62, cy, cx + halfW * 0.62, cy, xf.h(1.35), false);
+        strokeTapered(cx - halfW * 0.60, cy, xf.h(0.55), cx + halfW * 0.60, cy, xf.h(0.55));
         break;
       case M.FLAT:
-        strokeCapsule(cx - halfW * 0.82, cy, cx + halfW * 0.82, cy, xf.h(1.20), false);
+        strokeTapered(cx - halfW * 0.80, cy, xf.h(0.50), cx + halfW * 0.80, cy, xf.h(0.50));
         break;
       case M.SMILE: {
         var ryS = xf.h(1.6 + 4.6 * c);
-        strokeArc(cx, cy - xf.h(1.0), halfW, ryS, 0.30, 2.84, xf.h(1.55), false);
+        strokeArcSoft(cx, cy - xf.h(1.0), halfW, ryS, 0.30, 2.84, xf.h(1.90));
         break;
       }
       case M.SMALL_SMILE: {
         var rySS = xf.h(1.0 + 2.2 * c);
-        strokeArc(cx, cy - xf.h(0.4), halfW * 0.70, rySS, 0.45, 2.69, xf.h(1.40), false);
+        strokeArcSoft(cx, cy - xf.h(0.4), halfW * 0.70, rySS, 0.45, 2.69, xf.h(1.75));
         break;
       }
       case M.FROWN: {
         var ryF = xf.h(1.4 + 3.8 * c);
-        strokeArc(cx, cy + ryF, halfW * 0.86, ryF, 3.50, 5.93, xf.h(1.50), false);
+        strokeArcSoft(cx, cy + ryF, halfW * 0.86, ryF, 3.50, 5.93, xf.h(1.85));
         break;
       }
       case M.OPEN: {
-        var ryO = xf.h(1.8 + 5.4 * open);
+        var ryO = xf.h(1.7 + 5.0 * open);
         fillEllipse(cx, cy, halfW * 0.60, ryO, false);
         break;
       }
       case M.GRIN: {
-        var hh = xf.h(3.4 + 3.6 * open);
+        var hh = xf.h(3.0 + 3.2 * open);
         fillRoundRect(cx - halfW, cy - hh * 0.5, halfW * 2.0, hh, xf.h(2.2), false);
         strokeCapsule(cx - halfW * 0.66, cy - hh * 0.16, cx + halfW * 0.66, cy - hh * 0.16, xf.h(0.85), true);
         break;
       }
       case M.O_SHAPE: {
-        var ryQ = xf.h(2.7 + 3.2 * open);
-        var rxQ = halfW * 0.34;
+        var ryQ = xf.h(2.3 + 2.8 * open);
+        var rxQ = halfW * 0.30;
         fillEllipse(cx, cy, rxQ, ryQ, false);
         fillEllipse(cx, cy, rxQ - xf.w(1.5), ryQ - xf.h(1.5), true);
         break;
       }
       case M.WAVE: {
         var rxW = halfW * 0.46;
-        strokeArc(cx - rxW * 0.95, cy + xf.h(1.3), rxW, xf.h(1.7), 3.45, 5.98, xf.h(1.30), false);
-        strokeArc(cx + rxW * 0.95, cy - xf.h(1.3), rxW, xf.h(1.7), 0.35, 2.79, xf.h(1.30), false);
+        strokeArcSoft(cx - rxW * 0.95, cy + xf.h(1.3), rxW, xf.h(1.7), 3.45, 5.98, xf.h(1.75));
+        strokeArcSoft(cx + rxW * 0.95, cy - xf.h(1.3), rxW, xf.h(1.7), 0.35, 2.79, xf.h(1.75));
         break;
       }
       case M.SMIRK: {
-        strokeArc(cx + halfW * 0.12, cy - xf.h(1.0), halfW * 0.78,
-          xf.h(1.4 + 3.4 * c), 0.22, 2.05, xf.h(1.55), false);
+        strokeArcSoft(cx + halfW * 0.12, cy - xf.h(1.0), halfW * 0.78,
+          xf.h(1.4 + 3.4 * c), 0.22, 2.05, xf.h(1.85));
         break;
       }
       default:
@@ -736,8 +771,8 @@
       for (var x = 0; x < W; ++x) {
         var c = cov[row + x];
         var on;
-        if (c >= 15) on = true;
-        else if (c <= 1) on = false;
+        if (c >= 13) on = true;
+        else if (c <= 3) on = false;
         else on = c > bayer[brow + (x & 3)];
         if (on) out[page + x] |= bit;
       }
@@ -778,8 +813,11 @@
       this.cur.squint, this.cur.upperLid, slant, closedHappy, heart);
     drawOneEye(xf, false, openR, halfW, this.cur.pupil, this.cur.gazeX, this.cur.gazeY,
       this.cur.squint, this.cur.upperLid, slant, closedHappy, heart);
-    drawBrow(xf, true, halfW, xf.h(upperL), this.cur.browRaise, this.cur.browAngle);
-    drawBrow(xf, false, halfW, xf.h(upperR), this.cur.browRaise, this.cur.browAngle);
+    var browAsym = clampf(this.cur.asym * 1.0, 0, 1);
+    drawBrow(xf, true, halfW, xf.h(upperL), this.cur.browRaise + browAsym * 3.0,
+      clampf(this.cur.browAngle, -0.9, 0.9));
+    drawBrow(xf, false, halfW, xf.h(upperR), this.cur.browRaise,
+      clampf(this.cur.browAngle + browAsym, -0.9, 0.9));
     drawMouth(xf, this.mouthStyle, this.cur.mouthCurve, this.cur.mouthOpen, this.cur.mouthWidth);
 
     return composeFrame(out);
