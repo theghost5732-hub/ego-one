@@ -977,7 +977,7 @@ void drawOneEye(const Xf& xf, bool leftSide, double openness, double halfW, doub
   }
   if (openness <= 0.09) {
     // Relaxed closed lid: a soft downward arc, not a straight line.
-    strokeArcSoft(cx, cy - xf.h(1.0), rx * 0.92, xf.h(2.6), 0.30, 2.84, 1.85);
+    strokeArcSoft(cx, cy - xf.h(1.0), rx * 0.92, xf.h(2.6), 0.30, 2.84, 2.25);
     return;
   }
   if (heart) {
@@ -1053,7 +1053,7 @@ void drawBrow(const Xf& xf, bool leftSide, double halfW, double eyeUpper, double
   const int N = 8;
   double px = outerX;
   double py = outerY + snap;
-  double pr = xf.h(0.75);
+  double pr = xf.h(0.90);
   for (int i = 1; i <= N; ++i) {
     const double t = (double)i / (double)N;
     const double x = lerpf(outerX, innerX, t);
@@ -1061,7 +1061,7 @@ void drawBrow(const Xf& xf, bool leftSide, double halfW, double eyeUpper, double
     // the host build and the JavaScript port agree to the last bit.
     const double arc = 4.0 * t * (1.0 - t);
     const double y = lerpf(outerY, innerY, t) - arc * bow + snap;
-    const double r = xf.h(0.75 + 0.55 * arc);
+    const double r = xf.h(0.90 + 0.45 * arc);
     strokeTapered(px, py, pr, x, y, r);
     px = x; py = y; pr = r;
   }
@@ -1074,24 +1074,24 @@ void drawMouth(const Xf& xf, Mouth style, double curve, double open, double widt
   const double c = fabs(curve);
   switch (style) {
     case Mouth::Neutral:
-      strokeTapered(cx - halfW * 0.60, cy, xf.h(0.55), cx + halfW * 0.60, cy, xf.h(0.55));
+      strokeTapered(cx - halfW * 0.60, cy, xf.h(0.85), cx + halfW * 0.60, cy, xf.h(0.85));
       break;
     case Mouth::Flat:
-      strokeTapered(cx - halfW * 0.80, cy, xf.h(0.50), cx + halfW * 0.80, cy, xf.h(0.50));
+      strokeTapered(cx - halfW * 0.80, cy, xf.h(0.80), cx + halfW * 0.80, cy, xf.h(0.80));
       break;
     case Mouth::Smile: {
       const double ry = xf.h(1.6 + 4.6 * c);
-      strokeArcSoft(cx, cy - xf.h(1.0), halfW, ry, 0.30, 2.84, xf.h(1.90));
+      strokeArcSoft(cx, cy - xf.h(1.0), halfW, ry, 0.30, 2.84, xf.h(2.30));
       break;
     }
     case Mouth::SmallSmile: {
       const double ry = xf.h(1.0 + 2.2 * c);
-      strokeArcSoft(cx, cy - xf.h(0.4), halfW * 0.70, ry, 0.45, 2.69, xf.h(1.75));
+      strokeArcSoft(cx, cy - xf.h(0.4), halfW * 0.70, ry, 0.45, 2.69, xf.h(2.15));
       break;
     }
     case Mouth::Frown: {
       const double ry = xf.h(1.4 + 3.8 * c);
-      strokeArcSoft(cx, cy + ry, halfW * 0.86, ry, 3.50, 5.93, xf.h(1.85));
+      strokeArcSoft(cx, cy + ry, halfW * 0.86, ry, 3.50, 5.93, xf.h(2.25));
       break;
     }
     case Mouth::Open: {
@@ -1115,13 +1115,13 @@ void drawMouth(const Xf& xf, Mouth style, double curve, double open, double widt
     }
     case Mouth::Wave: {
       const double rx = halfW * 0.46;
-      strokeArcSoft(cx - rx * 0.95, cy + xf.h(1.3), rx, xf.h(1.7), 3.45, 5.98, xf.h(1.75));
-      strokeArcSoft(cx + rx * 0.95, cy - xf.h(1.3), rx, xf.h(1.7), 0.35, 2.79, xf.h(1.75));
+      strokeArcSoft(cx - rx * 0.95, cy + xf.h(1.3), rx, xf.h(1.7), 3.45, 5.98, xf.h(2.15));
+      strokeArcSoft(cx + rx * 0.95, cy - xf.h(1.3), rx, xf.h(1.7), 0.35, 2.79, xf.h(2.15));
       break;
     }
     case Mouth::Smirk: {
       strokeArcSoft(cx + halfW * 0.12, cy - xf.h(1.0), halfW * 0.78,
-                    xf.h(1.4 + 3.4 * c), 0.22, 2.05, xf.h(1.85));
+                    xf.h(1.4 + 3.4 * c), 0.22, 2.05, xf.h(2.25));
       break;
     }
     case Mouth::Count:
@@ -1140,8 +1140,8 @@ void composeFrame(uint8_t* out) {
     for (int x = 0; x < W; ++x) {
       const int tone = ((int)gCov[row + x] * 64) / SSN;   // 0..64
       bool on;
-      if (tone >= 56) on = true;          // solid interior
-      else if (tone <= 6) on = false;     // no stray dots in the empty field
+      if (tone >= 40) on = true;          // solid interior
+      else if (tone <= 12) on = false;    // no stray dots in the empty field
       else on = tone > (int)bayer[x & 7];
       if (on) out[page + x] |= bit;
     }

@@ -709,7 +709,7 @@
       return;
     }
     if (openness <= 0.09) {
-      strokeArcSoft(cx, cy - xf.h(1.0), rx * 0.92, xf.h(2.6), 0.30, 2.84, 1.85);
+      strokeArcSoft(cx, cy - xf.h(1.0), rx * 0.92, xf.h(2.6), 0.30, 2.84, 2.25);
       return;
     }
     if (heart) {
@@ -772,13 +772,13 @@
     var snap = (Math.floor(outerY) + 0.5) - outerY;
     var bow = xf.h(1.15);
     var N = 8;
-    var px = outerX, py = outerY + snap, pr = xf.h(0.75);
+    var px = outerX, py = outerY + snap, pr = xf.h(0.90);
     for (var i = 1; i <= N; ++i) {
       var tt = i / N;
       var x = lerpf(outerX, innerX, tt);
       var arc = 4 * tt * (1 - tt);
       var y = lerpf(outerY, innerY, tt) - arc * bow + snap;
-      var r = xf.h(0.75 + 0.55 * arc);
+      var r = xf.h(0.90 + 0.45 * arc);
       strokeTapered(px, py, pr, x, y, r);
       px = x; py = y; pr = r;
     }
@@ -791,24 +791,24 @@
     var c = Math.abs(curve);
     switch (style) {
       case M.NEUTRAL:
-        strokeTapered(cx - halfW * 0.60, cy, xf.h(0.55), cx + halfW * 0.60, cy, xf.h(0.55));
+        strokeTapered(cx - halfW * 0.60, cy, xf.h(0.85), cx + halfW * 0.60, cy, xf.h(0.85));
         break;
       case M.FLAT:
-        strokeTapered(cx - halfW * 0.80, cy, xf.h(0.50), cx + halfW * 0.80, cy, xf.h(0.50));
+        strokeTapered(cx - halfW * 0.80, cy, xf.h(0.80), cx + halfW * 0.80, cy, xf.h(0.80));
         break;
       case M.SMILE: {
         var ryS = xf.h(1.6 + 4.6 * c);
-        strokeArcSoft(cx, cy - xf.h(1.0), halfW, ryS, 0.30, 2.84, xf.h(1.90));
+        strokeArcSoft(cx, cy - xf.h(1.0), halfW, ryS, 0.30, 2.84, xf.h(2.30));
         break;
       }
       case M.SMALL_SMILE: {
         var rySS = xf.h(1.0 + 2.2 * c);
-        strokeArcSoft(cx, cy - xf.h(0.4), halfW * 0.70, rySS, 0.45, 2.69, xf.h(1.75));
+        strokeArcSoft(cx, cy - xf.h(0.4), halfW * 0.70, rySS, 0.45, 2.69, xf.h(2.15));
         break;
       }
       case M.FROWN: {
         var ryF = xf.h(1.4 + 3.8 * c);
-        strokeArcSoft(cx, cy + ryF, halfW * 0.86, ryF, 3.50, 5.93, xf.h(1.85));
+        strokeArcSoft(cx, cy + ryF, halfW * 0.86, ryF, 3.50, 5.93, xf.h(2.25));
         break;
       }
       case M.OPEN: {
@@ -831,13 +831,13 @@
       }
       case M.WAVE: {
         var rxW = halfW * 0.46;
-        strokeArcSoft(cx - rxW * 0.95, cy + xf.h(1.3), rxW, xf.h(1.7), 3.45, 5.98, xf.h(1.75));
-        strokeArcSoft(cx + rxW * 0.95, cy - xf.h(1.3), rxW, xf.h(1.7), 0.35, 2.79, xf.h(1.75));
+        strokeArcSoft(cx - rxW * 0.95, cy + xf.h(1.3), rxW, xf.h(1.7), 3.45, 5.98, xf.h(2.15));
+        strokeArcSoft(cx + rxW * 0.95, cy - xf.h(1.3), rxW, xf.h(1.7), 0.35, 2.79, xf.h(2.15));
         break;
       }
       case M.SMIRK: {
         strokeArcSoft(cx + halfW * 0.12, cy - xf.h(1.0), halfW * 0.78,
-          xf.h(1.4 + 3.4 * c), 0.22, 2.05, xf.h(1.85));
+          xf.h(1.4 + 3.4 * c), 0.22, 2.05, xf.h(2.25));
         break;
       }
       default:
@@ -856,8 +856,8 @@
       for (var x = 0; x < W; ++x) {
         var tone = Math.floor((cov[row + x] * 64) / SSN);
         var on;
-        if (tone >= 56) on = true;
-        else if (tone <= 6) on = false;
+        if (tone >= 40) on = true;
+        else if (tone <= 12) on = false;
         else on = tone > bayer[brow + (x & 7)];
         if (on) out[page + x] |= bit;
       }
