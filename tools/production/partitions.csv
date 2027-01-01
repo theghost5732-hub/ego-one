@@ -1,0 +1,10 @@
+# partitions.csv — 4 MB flash, encrypted where it matters.
+#
+# Name,     Type, SubType,  Offset,   Size,     Flags
+nvs,        data, nvs,      0x9000,   0x4000,   encrypted
+otadata,    data, ota,      0xd000,   0x2000,   encrypted
+phy_init,   data, phy,      0xf000,   0x1000,
+nvs_keys,   data, nvs_keys, 0x10000,  0x1000,   encrypted
+app0,       app,  ota_0,    0x20000,  0x180000,
+app1,       app,  ota_1,    0x1A0000, 0x180000,
+spiffs,     data, spiffs,   0x320000, 0x0E0000,

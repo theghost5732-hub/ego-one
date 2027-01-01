@@ -100,6 +100,8 @@
 #include <math.h>
 #include <driver/i2s.h>
 #include <esp_wifi.h>
+#include <esp_flash_encrypt.h>
+#include <esp_secure_boot.h>
 #include <freertos/FreeRTOS.h>
 #include "ego_core.h"
 #include "ego_ota.h"
@@ -1132,6 +1134,24 @@ void processHostCommand(const char* command) {
     audioHostIp = IPAddress();
     audioHostPort = UDP_PORT;
     Serial.println("OK audio host released");
+  } else if (strcmp(command, "SECURE") == 0) {
+    // EGO-SEC-002: what the chip actually has switched on, not what the build
+    // hoped for. The Arduino core cannot enable flash encryption or NVS
+    // encryption (see docs/production-hardening.md), so on a stock build these
+    // read false and the token in NVS is readable from a flash dump. A device
+    // built from the ESP-IDF path reports true here.
+    char json[192];
+    snprintf(json, sizeof(json),
+             "{\"flash_enc\":%s,\"secure_boot\":%s,\"nvs_enc\":\"not available on the Arduino core\","
+             "\"nvs_secrets_encrypted\":%s,\"advice\":\"%s\"}",
+             esp_flash_encryption_enabled() ? "true" : "false",
+             esp_secure_boot_enabled() ? "true" : "false",
+             esp_flash_encryption_enabled() ? "true" : "false",
+             esp_flash_encryption_enabled()
+                 ? "production build"
+                 : "build with ESP-IDF flash encryption before a device leaves the bench");
+    Serial.print("[SECURE] ");
+    Serial.println(json);
   } else if (strncmp(command, "AUDIO OPEN ", 11) == 0) {
     // EGO-SEC-001: open the encrypted microphone session. The host proves it
     // holds the pairing token by sending this inside an AUTH2 envelope; the
@@ -1352,6 +1372,7 @@ void processHostCommand(const char* command) {
     Serial.println("FACTORY RESET | FACTORY RESET CONFIRM (erases everything, serial only)");
   Serial.println("AUDIOHOST <IPv4> <port> | AUDIOHOST RELEASE | AUDIO START | AUDIO STOP");
   Serial.println("AUDIO OPEN <32 hex> (opens the encrypted microphone session) | AUDIOBENCH [n]");
+  Serial.println("SECURE (reports flash encryption, secure boot and NVS encryption state)");
     Serial.println("TTS START | TTS END | TTS ABORT (speaker UDP port 4211)");
     Serial.println("SECURITY ON/OFF/STATUS/RESET | SECURITY THRESHOLD <1-100>");
   Serial.println("ROUTER LIST|ADD <id> <model> <key 0/1> <avail 0/1>|SELECT <id> [model]|ASK <text>|DELTA <text>|DONE|ERROR [msg]|FAILOVER|STATUS");
@@ -2573,6 +2594,8 @@ static void egoDispatch(const ego::Command& cmd) {
     writer.key("ip"); writer.string(WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString().c_str() : "");
     writer.key("mic"); writer.boolean(audioCaptureEnabled);
     writer.key("spk"); writer.boolean(speakerStreamActive);
+    writer.key("flash_enc"); writer.boolean(esp_flash_encryption_enabled());
+    writer.key("secure_boot"); writer.boolean(esp_secure_boot_enabled());
     writer.key("audio_session"); writer.boolean(audioSession.ready());
     writer.key("audio_rejected"); writer.number((long)audioFramesRejected);
     const uint8_t percent = egoBatteryPercent();

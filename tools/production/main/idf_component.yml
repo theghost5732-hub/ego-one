@@ -1,0 +1,4 @@
+# The Arduino core, as a managed component, so the sketch keeps building with
+# Arduino APIs while the project gets ESP-IDF's security configuration.
+dependencies:
+  espressif/arduino-esp32: "2.0.17"

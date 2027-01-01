@@ -1,0 +1,54 @@
+# sdkconfig.defaults — the security settings a production EGO One needs.
+#
+# These are ESP-IDF options. The Arduino core 2.0.17 that builds this firmware
+# today CANNOT apply them (its prebuilt bootloader is compiled without flash
+# encryption support, and Preferences has no NVS encryption path), which is why
+# a shipping unit has to be built through ESP-IDF with the sketch compiled as a
+# component. docs/production-hardening.md explains the whole flow and what it
+# costs. Every option here is checked by tests/test_production_config.py, so a
+# setting cannot be dropped silently.
+
+# --- flash encryption -------------------------------------------------------
+# The flash encryption key lives in eFuse; the first boot encrypts the
+# partitions flagged `encrypted` in partitions.csv.
+CONFIG_SECURE_FLASH_ENC_ENABLED=y
+# DEVELOPMENT allows a plaintext re-flash (bring-up). RELEASE does not, and is
+# what leaves the bench. Burn FLASH_CRYPT_CNT only after a full verification
+# pass in development mode.
+CONFIG_SECURE_FLASH_ENCRYPTION_MODE_DEVELOPMENT=y
+# CONFIG_SECURE_FLASH_ENCRYPTION_MODE_RELEASE=y
+CONFIG_SECURE_FLASH_ENC_ENABLED_SUPPORTED=y
+# Do not let a plaintext partition table sit next to an encrypted one.
+CONFIG_SECURE_FLASH_CHECK_ENC_EN_IN_APP=y
+
+# --- NVS encryption --------------------------------------------------------
+# The pairing token, the Wi-Fi password and the replay floors live in NVS.
+# With this on and an nvs_keys partition, the NVS partition is encrypted with a
+# key that itself sits in an encrypted partition.
+CONFIG_NVS_ENCRYPTION=y
+CONFIG_NVS_ASSERT_ERROR_CHECK=n
+
+# --- secure boot -----------------------------------------------------------
+# v2 (RSA-PSS) where the IDF version supports it on the ESP32; v1 otherwise.
+# The signing key is generated offline and never lives in this repository.
+CONFIG_SECURE_BOOT=y
+CONFIG_SECURE_BOOT_V2_ENABLED=y
+CONFIG_SECURE_SIGNED_APPS_RSA_SCHEME=y
+CONFIG_SECURE_BOOT_BUILD_SIGNED_BINARIES=y
+CONFIG_SECURE_BOOT_INSECURE=n
+CONFIG_SECURE_BOOT_SIGNING_KEY="../keys/ego-one-secure-boot-v2.pem"
+# A reflashable bootloader lets a signed bootloader be replaced; it is the
+# escape hatch when a signing key is lost, and it needs its own eFuse bit.
+CONFIG_SECURE_BOOTLOADER_REFLASHABLE=n
+
+# --- partition table -------------------------------------------------------
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+CONFIG_PARTITION_TABLE_FILENAME="partitions.csv"
+
+# --- the rest of the build -------------------------------------------------
+# 4 MB module: the default app partition is too small for the face engine plus
+# TLS, so the table below gives the app 1.5 MB.
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_ESP32_DEFAULT_CPU_FREQ_240=y
+CONFIG_LOG_DEFAULT_LEVEL_WARN=y
