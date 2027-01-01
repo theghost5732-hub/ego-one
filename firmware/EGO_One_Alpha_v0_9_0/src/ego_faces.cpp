@@ -318,6 +318,11 @@ const Preset kPresets[] = {
   {"serious",      66,23,  0, 0, -3,-4, 2,1, 0,  0,0,14, 0, 0, Mouth::Flat},
   {"silly",        92,25, -5,-2,  5, 3, 1,0, 3,  5,2,14, 6, 0, Mouth::OShape},
   {"laughing",     26,28,  0, 1,  6, 2, 0,0, 3,  8,4,22, 0, FlagClosedHappy, Mouth::Grin},
+  // ---- the car (see ego::obd::CarState): the device reacts to what it reads
+  {"car_ok",       78,26,  0,-1,  3, 1, 2,0, 2,  6,0,17, 0, 0, Mouth::Smile},
+  {"car_alert",    94,24, -3, 1,  7, 5, 3,1,-1, -6,0,16, 3, 0, Mouth::Frown},
+  {"car_stale",    70,22, -6,-1,  2, 8, 0,0, 0,  1,2,14, 8, 0, Mouth::Wave},
+  {"car_mil",     100,31,  0, 0, -6,-5, 0,0, 6, -3,3,16, 0, 0, Mouth::Open},
   {"wink_left",    78,27,  0, 0,  4, 1, 1,0, 2,  6,1,16, 0, FlagWinkLeft, Mouth::Smile},
   {"wink_right",   78,27,  0, 0,  4, 1, 1,0, 2,  6,1,16, 0, FlagWinkRight, Mouth::Smile}
 };

@@ -82,7 +82,12 @@ static void renderAt(uint32_t now) {
 
 static void testLibrary() {
   CHECK(faces::expressionCount() == faces::kExpressionCount);
-  CHECK(faces::kExpressionCount == 50);
+  CHECK(faces::kExpressionCount == 54);
+  // The four the car uses have to exist by name: the firmware asks for them.
+  const char* carFaces[] = {"car_ok", "car_alert", "car_stale", "car_mil"};
+  for (size_t i = 0; i < sizeof(carFaces) / sizeof(carFaces[0]); ++i) {
+    CHECK(faces::findExpression(carFaces[i]) >= 0);
+  }
   std::vector<std::string> names;
   for (uint8_t i = 0; i < faces::expressionCount(); ++i) {
     const char* name = faces::expressionName(i);

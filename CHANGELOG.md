@@ -2,6 +2,17 @@
 
 ## Unreleased — after 1.6.0
 
+- **The robot feels the car.** Four new faces (`car_ok`, `car_alert`,
+  `car_stale`, `car_mil`) and the firmware logic that picks one, in the device,
+  not in the dashboard: with the adapter streaming, the robot reads its own
+  values, MIL and staleness and changes its expression by itself. A value out of
+  range gives `car_alert`, a fault lamp gives `car_mil`, a car that stopped
+  answering gives `car_stale`, and everything in range gives `car_ok`. The
+  decision is `ego::obd::evaluate()`, a pure function the host tests cover; the
+  sketch only applies it, with a 1.2 s hold so one noisy sample cannot make the
+  face flicker, and it hands the face back to the state machine when OBD stops or
+  the device sleeps.
+
 - **The face engine has tests for the first time.** `tests/test_faces.cpp` drives
   the same `src/ego_faces.cpp` the firmware compiles: all 50 presets render a
   face, no two presets draw the same frame, the same seed and clock give the same

@@ -565,6 +565,67 @@ static void testStateNames() {
   CHECK(strcmp(ego::obd::stateName(200), "unknown") == 0);
 }
 
+// ---------------------------------------------------- the car verdict
+// The device changes its face from this, so it has to be right about the four
+// cases: nothing read, fine, a value out of range, a dead car, a fault lamp.
+
+static void testVerdict() {
+  ego::obd::Sample samples[4];
+  samples[0] = {0x0C, 1726.0f, 100};    // rpm, in range
+  samples[1] = {0x05, 83.0f, 200};      // coolant, in range
+  samples[2] = {0x42, 14.2f, 300};      // battery, in range
+  const size_t count = 3;
+
+  ego::obd::CarVerdict v = ego::obd::evaluate(nullptr, 0, false, false, 10000);
+  CHECK(v.state == ego::obd::CarState::Unknown);
+  v = ego::obd::evaluate(samples, count, false, false, 10000);
+  CHECK(v.state == ego::obd::CarState::Ok);
+  CHECK(!v.hasPid);
+
+  // A cold engine is in range (60-110); an overheating one is not.
+  samples[1].value = 118.0f;
+  v = ego::obd::evaluate(samples, count, false, false, 10000);
+  CHECK(v.state == ego::obd::CarState::Alert);
+  CHECK(v.hasPid && v.pid == 0x05);
+  CHECK(v.value > 117.9f && v.value < 118.1f);
+
+  // A weak battery too.
+  samples[1].value = 83.0f;
+  samples[2].value = 10.6f;
+  v = ego::obd::evaluate(samples, count, false, false, 10000);
+  CHECK(v.state == ego::obd::CarState::Alert);
+  CHECK(v.hasPid && v.pid == 0x42);
+
+  // The lamp wins over a range alert: it is the car telling us it knows.
+  v = ego::obd::evaluate(samples, count, true, true, 10000);
+  CHECK(v.state == ego::obd::CarState::Mil);
+  // A lamp that is known to be off changes nothing.
+  v = ego::obd::evaluate(samples, count, true, false, 10000);
+  CHECK(v.state == ego::obd::CarState::Alert);
+
+  // Everything old: the car stopped answering, which is not "fine".
+  samples[2].value = 14.2f;
+  v = ego::obd::evaluate(samples, count, false, false, 50);
+  CHECK(v.state == ego::obd::CarState::Stale);
+  // And a stale lamp does not outrank a dead link either.
+  v = ego::obd::evaluate(samples, count, true, true, 50);
+  CHECK(v.state == ego::obd::CarState::Stale);
+
+  // One fresh sample is enough to say something, even if the others are old.
+  samples[2].ageMs = 0;
+  v = ego::obd::evaluate(samples, count, false, false, 50);
+  CHECK(v.state == ego::obd::CarState::Ok);
+
+  // A PID the table does not know is ignored rather than judged.
+  ego::obd::Sample unknown[1] = {{0x99, 999.0f, 0}};
+  v = ego::obd::evaluate(unknown, 1, false, false, 10000);
+  CHECK(v.state == ego::obd::CarState::Stale);
+
+  CHECK(strcmp(ego::obd::carStateName(ego::obd::CarState::Ok), "ok") == 0);
+  CHECK(strcmp(ego::obd::carStateName(ego::obd::CarState::Mil), "mil") == 0);
+  CHECK(strcmp(ego::obd::carStateName((ego::obd::CarState)200), "unknown") == 0);
+}
+
 int main() {
   testPidTable();
   testDecodePid();
@@ -581,6 +642,7 @@ int main() {
   testClearNeedsPermission();
   testStopAndRestart();
   testStateNames();
+  testVerdict();
   printf("obd: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

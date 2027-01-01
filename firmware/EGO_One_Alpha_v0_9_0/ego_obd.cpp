@@ -245,6 +245,62 @@ bool isAllowedCommand(const char* command) {
   }
 }
 
+const char* carStateName(CarState state) {
+  switch (state) {
+    case CarState::Unknown: return "unknown";
+    case CarState::Ok: return "ok";
+    case CarState::Alert: return "alert";
+    case CarState::Stale: return "stale";
+    case CarState::Mil: return "mil";
+    default: return "unknown";
+  }
+}
+
+CarVerdict evaluate(const Sample* samples, size_t count, bool milKnown, bool mil,
+                    uint32_t staleAfterMs) {
+  CarVerdict verdict;
+  verdict.state = CarState::Unknown;
+  verdict.hasPid = false;
+  verdict.pid = 0;
+  verdict.value = 0.0f;
+  if (samples == nullptr || count == 0) return verdict;
+
+  size_t fresh = 0;
+  const PidSpec* worst = nullptr;
+  const Sample* worstSample = nullptr;
+  for (size_t i = 0; i < count; ++i) {
+    if (samples[i].ageMs > staleAfterMs) continue;
+    const PidSpec* spec = pidSpec(samples[i].pid);
+    if (spec == nullptr) continue;
+    ++fresh;
+    if (samples[i].value < spec->low || samples[i].value > spec->high) {
+      if (worst == nullptr) {
+        worst = spec;
+        worstSample = &samples[i];
+      }
+    }
+  }
+
+  // Nothing fresh: the car is not answering, and that is not "fine".
+  if (fresh == 0) {
+    verdict.state = CarState::Stale;
+    return verdict;
+  }
+  if (milKnown && mil) {
+    verdict.state = CarState::Mil;
+    return verdict;
+  }
+  if (worst != nullptr) {
+    verdict.state = CarState::Alert;
+    verdict.hasPid = true;
+    verdict.pid = worstSample->pid;
+    verdict.value = worstSample->value;
+    return verdict;
+  }
+  verdict.state = CarState::Ok;
+  return verdict;
+}
+
 const char* stateName(uint8_t state) {
   switch ((State)state) {
     case State::Off: return "off";

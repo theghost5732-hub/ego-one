@@ -101,3 +101,25 @@ differently. They are for "look at this", not for a diagnosis.
   mode 09. The parser already skips the `0:`/`1:` continuation labels without
   choking, but the firmware does not ask for a VIN.
 * A real car. See the note at the top.
+
+## The face reacts to the car
+
+With `OBD POLL ON` running, the robot decides for itself what the car is doing and
+shows it:
+
+| What it sees | Face | When |
+| --- | --- | --- |
+| every fresh value inside its range, lamp off | `car_ok` | at least one value less than 10 s old, nothing out of range |
+| a fresh value outside its range | `car_alert` | the first offending PID is printed as `[CAR] alert on coolant_temp=118.0C` |
+| the fault lamp is on | `car_mil` | outranks a range alert: the car has already decided |
+| nothing fresh for 10 s | `car_stale` | the adapter stopped answering |
+
+The decision lives in `ego::obd::evaluate()` (`ego_obd.h`), a pure function over
+the samples the firmware holds, so `tests/test_obd.cpp` covers it without a car,
+an adapter or a display. A new state has to hold for 1.2 s before the face moves,
+so a single noisy reading cannot make it flicker, and the check runs at most
+twice a second from `loop()`. When OBD stops, or the device is asleep, the face
+goes back to whatever the device state says.
+
+Nothing here writes to the car: it is the same read path as `OBD POLL`, and the
+face is the only thing that changes.

@@ -600,6 +600,91 @@ static void egoObdStart(uint8_t rxPin, uint8_t txPin) {
 
 // The whole car side runs from here, from loop(), and never blocks: the module
 // sends one command at a time and gives up at its own deadline.
+// ---- the face reacts to the car ----
+// The device itself changes its expression from what it reads: a value out of
+// range, a dead link, a fault lamp, or everything fine. The decision is
+// ego::obd::evaluate(), which the host tests cover; this only applies it, with a
+// hold so a single noisy sample cannot make the face flicker, and a restore so
+// the state machine gets its face back when the car goes away.
+extern bool deviceAsleep;   // declared further down, next to the runtime state
+static ego::obd::CarState obdFaceState = ego::obd::CarState::Unknown;
+static ego::obd::CarState obdFacePending = ego::obd::CarState::Unknown;
+static uint32_t obdFacePendingSince = 0;
+static uint32_t obdFaceCheckedAt = 0;
+static bool obdFaceOverridden = false;
+#define EGO_CAR_FACE_HOLD_MS 1200
+#define EGO_CAR_FACE_RECHECK_MS 500
+#define EGO_CAR_STALE_MS 10000
+
+static const char* egoCarFaceName(ego::obd::CarState state) {
+  switch (state) {
+    case ego::obd::CarState::Ok: return "car_ok";
+    case ego::obd::CarState::Alert: return "car_alert";
+    case ego::obd::CarState::Stale: return "car_stale";
+    case ego::obd::CarState::Mil: return "car_mil";
+    default: return nullptr;
+  }
+}
+
+static ego::faces::Mood egoCarFaceMood(ego::obd::CarState state) {
+  switch (state) {
+    case ego::obd::CarState::Ok: return ego::faces::Mood::Idle;
+    case ego::obd::CarState::Alert: return ego::faces::Mood::Focus;
+    case ego::obd::CarState::Mil: return ego::faces::Mood::Error;
+    case ego::obd::CarState::Stale: return ego::faces::Mood::Thinking;
+    default: return ego::faces::Mood::Idle;
+  }
+}
+
+static void egoCarFaceTick(uint32_t now) {
+  if (!obdStarted || !obdStreaming || deviceAsleep) {
+    if (obdFaceOverridden) {
+      obdFaceOverridden = false;
+      obdFaceState = ego::obd::CarState::Unknown;
+      obdFacePending = ego::obd::CarState::Unknown;
+      egoApplyStateFace();
+    }
+    return;
+  }
+  if (obdFaceCheckedAt != 0 && (uint32_t)(now - obdFaceCheckedAt) < EGO_CAR_FACE_RECHECK_MS) return;
+  obdFaceCheckedAt = now;
+
+  ego::obd::Sample samples[EGO_OBD_MAX_VALUES];
+  size_t count = 0;
+  for (size_t i = 0; i < ego::obd::pidCount() && i < EGO_OBD_MAX_VALUES; ++i) {
+    if (!obdValueValid[i]) continue;
+    samples[count].pid = ego::obd::pidAt(i)->pid;
+    samples[count].value = obdValues[i];
+    samples[count].ageMs = (uint32_t)(now - obdValueAt[i]);
+    ++count;
+  }
+  const ego::obd::CarVerdict verdict = ego::obd::evaluate(
+      samples, count, obdMilKnown, obdMil, EGO_CAR_STALE_MS);
+
+  if (verdict.state != obdFacePending) {
+    obdFacePending = verdict.state;
+    obdFacePendingSince = now;
+    return;   // it has to hold before the face moves
+  }
+  if (verdict.state == obdFaceState) return;
+  if (obdFacePendingSince != 0 && (uint32_t)(now - obdFacePendingSince) < EGO_CAR_FACE_HOLD_MS) return;
+
+  const char* name = egoCarFaceName(verdict.state);
+  if (name == nullptr) return;
+  ego::faces::setMood(egoCarFaceMood(verdict.state));
+  ego::faces::setIntensity(100);
+  setExpressionByName(name);
+  obdFaceState = verdict.state;
+  obdFaceOverridden = true;
+  if (verdict.hasPid) {
+    const ego::obd::PidSpec* spec = ego::obd::pidSpec(verdict.pid);
+    Serial.printf("[CAR] %s on %s=%.1f%s\n", ego::obd::carStateName(verdict.state),
+                  spec ? spec->name : "?", verdict.value, spec ? spec->unit : "");
+  } else {
+    Serial.printf("[CAR] %s\n", ego::obd::carStateName(verdict.state));
+  }
+}
+
 static void egoObdTick(uint32_t now) {
   if (!obdStarted) return;
   obdAdapter.tick(now);
@@ -762,12 +847,9 @@ static constexpr uint8_t EGO_PERSONA_COUNT = 3;
 static const char* EGO_PERSONAS[EGO_PERSONA_COUNT] = {"calm", "playful", "focused"};
 
 // ---------------------------- State Manager -------------------------------
-void setState(EgoState nextState) {
-  if (currentState == nextState) return;
-  currentState = nextState;
-  Serial.print("[STATE] ");
-  Serial.println(stateName(currentState));
-
+// The face for a device state. Pulled out of setState so the car layer can hand
+// the face back when it stops overriding it.
+static void egoApplyStateFace() {
   ego::faces::setMood(faceMoodForState(currentState));
   switch (currentState) {
     case EgoState::IDLE:        ego::faces::setIntensity(82); setExpressionByName("calm"); break;
@@ -780,6 +862,14 @@ void setState(EgoState nextState) {
     case EgoState::ERROR_STATE: ego::faces::setIntensity(100); setExpressionByName("worried"); break;
     case EgoState::BOOTING:     ego::faces::setIntensity(100); setExpressionByName("curious"); break;
   }
+}
+
+void setState(EgoState nextState) {
+  if (currentState == nextState) return;
+  currentState = nextState;
+  Serial.print("[STATE] ");
+  Serial.println(stateName(currentState));
+  egoApplyStateFace();
 }
 
 // ----------------------------- Face Engine --------------------------------
@@ -3610,6 +3700,7 @@ void loop() {
   handleSerialCommands();
   egoFeatureTick(now);
   egoObdTick(now);
+  egoCarFaceTick(now);
   egoOtaRollbackTick(now);
   egoMqttTick(now);
   egoWsTick(now);

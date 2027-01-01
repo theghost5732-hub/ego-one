@@ -4,7 +4,8 @@
   Procedural face renderer for the 128x64 1-bit OLED.
 
   The engine owns:
-    * the expression library (50 presets, richer than the v0.9.0 table)
+    * the expression library (54 presets, richer than the v0.9.0 table, including
+    four for the car: car_ok, car_alert, car_stale, car_mil)
     * the animation layer (springs, irregular blink scheduler, saccades,
       idle micro-motion, squash/stretch, breathing)
     * the rasterizer (4x4 supersampled coverage + ordered dithering, so
@@ -27,7 +28,7 @@ namespace faces {
 constexpr uint8_t  kWidth          = 128;
 constexpr uint8_t  kHeight         = 64;
 constexpr uint16_t kFrameBytes     = (uint16_t)kWidth * (uint16_t)kHeight / 8u;
-constexpr uint8_t  kExpressionCount = 50;
+constexpr uint8_t  kExpressionCount = 54;
 constexpr const char* kEngineVersion = "1.0.0";
 
 // Coarse activity hint. It only changes timing: blink cadence, idle motion.

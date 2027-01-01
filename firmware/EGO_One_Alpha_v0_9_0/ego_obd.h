@@ -106,6 +106,39 @@ struct Reading {
   bool valid;
 };
 
+// What the device thinks of the car right now. The sketch maps this onto a face,
+// but the decision itself lives here so it can be tested without a car, a display
+// or an adapter.
+enum class CarState : uint8_t {
+  Unknown = 0,   // nothing read yet
+  Ok,            // at least one fresh value, everything in range, no lamp
+  Alert,         // a fresh value is outside its range
+  Stale,         // the car stopped answering
+  Mil            // the fault lamp is on
+};
+
+const char* carStateName(CarState state);
+
+// One fresh-enough sample: the value and how old it is.
+struct Sample {
+  uint8_t pid;
+  float value;
+  uint32_t ageMs;
+};
+
+// `samples` holds the values the device has, `count` of them. A sample older
+// than staleAfterMs does not count as fresh. The lamp wins over a range alert,
+// and a stale car is reported as stale rather than "fine".
+struct CarVerdict {
+  CarState state;
+  bool hasPid;   // true when `pid` names the reading that caused it
+  uint8_t pid;
+  float value;
+};
+
+CarVerdict evaluate(const Sample* samples, size_t count, bool milKnown, bool mil,
+                    uint32_t staleAfterMs);
+
 class Elm327 {
  public:
   Elm327();
