@@ -31,6 +31,13 @@
   // ---------------------------------------------------------------- helpers
   function clampf(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
   function lerpf(a, b, t) { return a + (b - a) * t; }
+  // Same 1/4096 state grid as the firmware, same rounding: round half away
+  // from zero. Both sides draw from identical numbers after one frame.
+  var STATE_GRID = 4096;
+  function qstate(v) {
+    var x = v * STATE_GRID;
+    return (x >= 0 ? Math.floor(x + 0.5) : Math.ceil(x - 0.5)) / STATE_GRID;
+  }
   function smooth01(t) {
     t = clampf(t, 0, 1);
     return t * t * (3 - 2 * t);
@@ -641,6 +648,29 @@
     c.eyeWidth = clampf(c.eyeWidth, 13, 33);
     c.asym = clampf(c.asym, 0, 1);
     c.lidOpen = clampf(c.lidOpen * (1 - this.blinkAmount), 0, 1);
+
+    c.lidOpen = qstate(c.lidOpen);
+    c.eyeWidth = qstate(c.eyeWidth);
+    c.gazeX = qstate(c.gazeX);
+    c.gazeY = qstate(c.gazeY);
+    c.browRaise = qstate(c.browRaise);
+    c.browAngle = qstate(c.browAngle);
+    c.squint = qstate(c.squint);
+    c.upperLid = qstate(c.upperLid);
+    c.pupil = qstate(c.pupil);
+    c.mouthCurve = qstate(c.mouthCurve);
+    c.mouthOpen = qstate(c.mouthOpen);
+    c.mouthWidth = qstate(c.mouthWidth);
+    c.asym = qstate(c.asym);
+    this.squash = qstate(this.squash);
+    this.bob = qstate(this.bob);
+    this.wanderX = qstate(this.wanderX);
+    this.wanderY = qstate(this.wanderY);
+    this.microX = qstate(this.microX);
+    this.microY = qstate(this.microY);
+    this.squintBlip = qstate(this.squintBlip);
+    this.browBlip = qstate(this.browBlip);
+    this.blinkAmount = qstate(this.blinkAmount);
 
     var style = this.presets[this.expression].mouth;
     if (this.mood === 'Speaking' && this.speechLevel > 55) style = M.OPEN;

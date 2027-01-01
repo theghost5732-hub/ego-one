@@ -61,7 +61,7 @@ def need(pattern: str, source: str, what: str, flags=0):
 
 
 def _float_const(source: str, name: str) -> float:
-    m = need(rf"constexpr float {name}\s*=\s*([-0-9.]+)f?", source, name)
+    m = need(rf"constexpr (?:float|double) {name}\s*=\s*([-0-9.]+)f?", source, name)
     return float(m.group(1))
 
 

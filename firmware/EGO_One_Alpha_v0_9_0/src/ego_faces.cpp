@@ -52,6 +52,17 @@ inline double clampf(double v, double lo, double hi) {
   return v < lo ? lo : (v > hi ? hi : v);
 }
 inline double lerpf(double a, double b, double t) { return a + (b - a) * t; }
+
+// The state a frame is drawn from is snapped to a 1/4096 grid. The firmware and
+// the dashboard port integrate the same springs, but not bit-identically: a
+// difference of 1e-9 in a lid angle is nothing to the eye and a whole pixel to
+// the dither. Quantising the state, not every operation, makes the two agree by
+// construction: after one frame both sides hold the same numbers.
+constexpr double kStateGrid = 4096.0;
+inline double qstate(double v) {
+  const double x = v * kStateGrid;
+  return (x >= 0.0 ? floor(x + 0.5) : ceil(x - 0.5)) / kStateGrid;
+}
 inline double smooth01(double t) {
   t = clampf(t, 0.0, 1.0);
   return t * t * (3.0 - 2.0 * t);
@@ -880,6 +891,30 @@ void update(uint32_t nowMs) {
   gCur.asym       = clampf(gCur.asym, 0.0, 1.0);
   gCur.lidOpen    = clampf(gCur.lidOpen * (1.0 - gBlinkAmount), 0.0, 1.0);
 
+  // ---- snap the state both engines will draw from -------------------------
+  gCur.lidOpen = qstate(gCur.lidOpen);
+  gCur.eyeWidth = qstate(gCur.eyeWidth);
+  gCur.gazeX = qstate(gCur.gazeX);
+  gCur.gazeY = qstate(gCur.gazeY);
+  gCur.browRaise = qstate(gCur.browRaise);
+  gCur.browAngle = qstate(gCur.browAngle);
+  gCur.squint = qstate(gCur.squint);
+  gCur.upperLid = qstate(gCur.upperLid);
+  gCur.pupil = qstate(gCur.pupil);
+  gCur.mouthCurve = qstate(gCur.mouthCurve);
+  gCur.mouthOpen = qstate(gCur.mouthOpen);
+  gCur.mouthWidth = qstate(gCur.mouthWidth);
+  gCur.asym = qstate(gCur.asym);
+  gSquash = qstate(gSquash);
+  gBob = qstate(gBob);
+  gWanderX = qstate(gWanderX);
+  gWanderY = qstate(gWanderY);
+  gMicroX = qstate(gMicroX);
+  gMicroY = qstate(gMicroY);
+  gSquintBlip = qstate(gSquintBlip);
+  gBrowBlip = qstate(gBrowBlip);
+  gBlinkAmount = qstate(gBlinkAmount);
+
   // ---- mouth style --------------------------------------------------------
   Mouth style = kPresets[gExpression].mouth;
   if (gMood == Mood::Speaking && gSpeechLevel > 55) style = Mouth::Open;
@@ -1105,8 +1140,8 @@ void composeFrame(uint8_t* out) {
     for (int x = 0; x < W; ++x) {
       const int tone = ((int)gCov[row + x] * 64) / SSN;   // 0..64
       bool on;
-      if (tone >= 50) on = true;          // solid interior
-      else if (tone <= 14) on = false;    // no stray dots in the empty field
+      if (tone >= 56) on = true;          // solid interior
+      else if (tone <= 6) on = false;     // no stray dots in the empty field
       else on = tone > (int)bayer[x & 7];
       if (on) out[page + x] |= bit;
     }
