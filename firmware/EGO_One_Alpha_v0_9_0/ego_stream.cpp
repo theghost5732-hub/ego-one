@@ -27,10 +27,14 @@ uint16_t readU16Little(const uint8_t* in) {
   return (uint16_t)((uint16_t)in[0] | ((uint16_t)in[1] << 8));
 }
 
-// The message the tag covers: counter || payload. The counter is inside the
-// hash so a frame cannot be moved to a different position in the stream.
-void computeTag(const uint8_t key[kKeyLength], uint32_t counter, const void* payload,
-                size_t length, uint8_t out[kTagLength]) {
+// The message the tag covers: counter || header || payload. The counter is
+// inside the hash so a frame cannot be moved to a different position in the
+// stream, and the header is inside it because a speaker packet's sequence and
+// count used to sit outside the tag: anyone who captured a valid packet could
+// renumber it without breaking the tag. (Round two of the review, finding 1.)
+void computeTag(const uint8_t key[kKeyLength], uint32_t counter, const void* header,
+                size_t headerLength, const void* payload, size_t length,
+                uint8_t out[kTagLength]) {
   uint8_t counterBytes[4];
   putU32Big(counterBytes, counter);
   // HMAC-SHA256, streaming: the 1 KB payload is never copied.
@@ -40,6 +44,7 @@ void computeTag(const uint8_t key[kKeyLength], uint32_t counter, const void* pay
   for (size_t i = 0; i < 64; ++i) pad[i] = (i < kKeyLength) ? (uint8_t)(key[i] ^ 0x36) : 0x36;
   inner.update(pad, sizeof(pad));
   inner.update(counterBytes, sizeof(counterBytes));
+  if (header != nullptr && headerLength > 0) inner.update(header, headerLength);
   inner.update(payload, length);
   uint8_t innerDigest[32];
   inner.finish(innerDigest);
@@ -67,7 +72,7 @@ void deriveKey(const char* hexToken, uint32_t bootId, uint8_t key[kKeyLength]) {
 
 void tag(const uint8_t key[kKeyLength], uint32_t counter, const void* payload,
          size_t length, uint8_t out[kTagLength]) {
-  computeTag(key, counter, payload, length, out);
+  computeTag(key, counter, nullptr, 0, payload, length, out);
 }
 
 void ReplayWindow::reset() {
@@ -126,7 +131,7 @@ bool Verifier::openMedia(const uint8_t* packet, size_t length, uint8_t* typeOut,
   const uint32_t counter = readU32Big(packet + kMediaCounterOffset);
   const uint8_t* payload = packet + kMediaPayloadOffset;
   uint8_t expected[kTagLength];
-  computeTag(key_, counter, payload, kMediaPayload, expected);
+  computeTag(key_, counter, packet, 1, payload, kMediaPayload, expected);
   if (!ego::constantTimeEqual(expected, packet + kMediaPayloadOffset + kMediaPayload,
                               kTagLength)) {
     return false;
@@ -153,7 +158,7 @@ bool Verifier::openSpeaker(const uint8_t* packet, size_t length, uint16_t* seque
   const uint32_t counter = readU32Big(packet + kSpeakerCounterOffset);
   const uint8_t* samples = packet + kSpeakerSamplesOffset;
   uint8_t expected[kTagLength];
-  computeTag(key_, counter, samples, count, expected);
+  computeTag(key_, counter, packet + 4, 4, samples, count, expected);
   if (!ego::constantTimeEqual(expected, samples + count, kTagLength)) return false;
   if (!speaker_.accept(counter)) return false;
   if (sequenceOut) *sequenceOut = sequence;
@@ -167,7 +172,7 @@ void sealMedia(const uint8_t key[kKeyLength], uint8_t type, uint32_t counter,
   out[0] = type;
   putU32Big(out + kMediaCounterOffset, counter);
   if (payload != nullptr) memcpy(out + kMediaPayloadOffset, payload, kMediaPayload);
-  computeTag(key, counter, out + kMediaPayloadOffset, kMediaPayload,
+  computeTag(key, counter, out, 1, out + kMediaPayloadOffset, kMediaPayload,
              out + kMediaPayloadOffset + kMediaPayload);
 }
 
@@ -187,7 +192,7 @@ size_t sealSpeaker(const uint8_t key[kKeyLength], uint16_t sequence, uint16_t co
   out[7] = (uint8_t)(count >> 8);
   putU32Big(out + kSpeakerCounterOffset, counter);
   if (samples != nullptr) memcpy(out + kSpeakerSamplesOffset, samples, count);
-  computeTag(key, counter, out + kSpeakerSamplesOffset, count,
+  computeTag(key, counter, out + 4, 4, out + kSpeakerSamplesOffset, count,
              out + kSpeakerSamplesOffset + count);
   return length;
 }

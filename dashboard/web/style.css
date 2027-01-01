@@ -1,6 +1,27 @@
 /* EGO One — control dashboard
    Black and champagne gold. Sharp edges, hairline rules, mono data.
-   No frameworks, no webfonts: everything ships in this folder and works offline. */
+   No frameworks. One webfont, bundled: Cairo (SIL OFL 1.1, fonts/OFL.txt) for the
+   Arabic UI, so the dashboard reads properly on a screen that has no internet.
+   Data and numbers stay in the system mono face. */
+
+/* Cairo, two woff2 subsets served from this folder. */
+@font-face {
+  font-family: 'Cairo';
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: swap;
+  src: url('fonts/cairo-arabic.woff2') format('woff2');
+  unicode-range: U+0600-06FF, U+0750-077F, U+08A0-08FF, U+200C-200E,
+                 U+2010-2011, U+FB50-FDFF, U+FE70-FEFF;
+}
+@font-face {
+  font-family: 'Cairo';
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: swap;
+  src: url('fonts/cairo-latin.woff2') format('woff2');
+  unicode-range: U+0000-00FF, U+2000-206F, U+2122, U+2212;
+}
 
 :root {
   --ink: #07060a;
@@ -20,7 +41,7 @@
   --warn: #d8a34a;
   --bad: #c9604f;
   --font-display: "Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua", Georgia, serif;
-  --font-ui: "Segoe UI", "Noto Kufi Arabic", "Noto Naskh Arabic", Tahoma, Arial, sans-serif;
+  --font-ui: "Cairo", "Segoe UI", "Noto Kufi Arabic", "Noto Naskh Arabic", Tahoma, Arial, sans-serif;
   --font-mono: ui-monospace, "SF Mono", "Cascadia Mono", "JetBrains Mono", Menlo, Consolas, monospace;
   --radius: 3px;
   --ease: cubic-bezier(.22, .61, .36, 1);

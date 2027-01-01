@@ -107,6 +107,9 @@ class MockRobot:
                 pass
 
     def _stream_tag(self, counter, payload):
+        # counter || header || payload, where the header is the frame type for a
+        # media frame and "sequence || count" for a speaker packet. Same rule as
+        # firmware/ego_stream.cpp after review round two.
         key = hmac.new(self.token.encode(), self.boot_id.to_bytes(4, "big"),
                        hashlib.sha256).digest()
         return hmac.new(key, counter.to_bytes(4, "big") + bytes(payload),
@@ -135,7 +138,7 @@ class MockRobot:
                 counter = int.from_bytes(data[1:5], "big")
                 bitmap = data[5:5 + 1024]
                 tag = data[5 + 1024:]
-                expected = self._stream_tag(counter, bitmap)
+                expected = self._stream_tag(counter, bytes([frame_type]) + bitmap)
                 if self.token and hmac.compare_digest(tag, expected) and counter > self._media_counter:
                     self._media_counter = counter
                     self.media_frames.append((frame_type, bitmap))

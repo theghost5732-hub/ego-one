@@ -322,15 +322,19 @@ def seal_media_frame(key, frame_type, counter, xbm):
         raise ValueError("media frame must be exactly 1024 bytes")
     counter_bytes = int(counter).to_bytes(4, "big")
     body = bytes([frame_type & 0xFF]) + counter_bytes + bytes(xbm)
-    return body + stream_tag(key, counter, xbm)
+    # The tag covers the frame type as well as the pixels (review round two).
+    return body + stream_tag(key, counter, bytes([frame_type & 0xFF]) + bytes(xbm))
 
 
 def seal_speaker_frame(key, sequence, counter, samples):
     if not samples or len(samples) > 320:
         raise ValueError("speaker frame must carry 1..320 samples")
-    header = b"EGT1" + int(sequence & 0xFFFF).to_bytes(2, "little") + \
-        len(samples).to_bytes(2, "little") + int(counter).to_bytes(4, "big")
-    return header + bytes(samples) + stream_tag(key, counter, samples)
+    # The tag covers the sequence and the count as well as the samples: a
+    # captured packet must not be renumberable (review round two, finding 1).
+    sequence_count = int(sequence & 0xFFFF).to_bytes(2, "little") + \
+        len(samples).to_bytes(2, "little")
+    header = b"EGT1" + sequence_count + int(counter).to_bytes(4, "big")
+    return header + bytes(samples) + stream_tag(key, counter, sequence_count + bytes(samples))
 
 
 MAX_LOG = 400

@@ -2,6 +2,23 @@
 
 ## Unreleased — the next release (1.5.3)
 
+**Review round two: two integrity gaps found and closed, and one canonical-form
+fix.** `tests/attack_round2.cpp` is the suite that found them (1,221 checks).
+
+- **A captured audio packet could be renumbered.** The speaker tag covered the
+  counter and the samples but not the `sequence` and `count` in the header, so
+  anyone who captured a valid packet could change its sequence number without
+  breaking the tag. The tag now covers the header as well:
+  `HMAC(key, counter || sequence || count || samples)`. **The wire format
+  changed**, so the firmware and the dashboard bridge must be updated together;
+  an older bridge's speaker frames are refused as bad tags.
+- **A captured display frame could be relabelled.** The media tag did not cover
+  the frame type byte, so the renderer could be flipped on a captured frame.
+  The tag now covers it: `HMAC(key, counter || type || pixels)`.
+- **The client id was accepted in uppercase.** `AUTH2 ABCDEF ...` was valid even
+  though the protocol says lowercase hex, which made two spellings of one
+  client id. Only lowercase is accepted now; both shipped hosts send lowercase.
+
 - **OBD-II: the device can read a car.** `OBD START` opens an ELM327-compatible
   adapter on a UART (GPIO 16/17 by default, overridable at runtime), runs the AT
   setup, and `OBD POLL ON` reads the live PIDs round robin, four per second,

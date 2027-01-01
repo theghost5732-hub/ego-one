@@ -194,3 +194,20 @@ not ask.
 Everything goes through the normal `AUTH2` envelope. Clearing codes needs two
 commands within 60 s, and is recorded in the security event log as `obd_clear`.
 `docs/obd.md` is the reference.
+
+## Stream tags cover the header (1.5.3, breaking for host audio and display)
+
+The tag on a sealed frame is now
+
+```
+media:   HMAC-SHA256(key, counter(4, BE) || type(1) || pixels(1024))[0..7]
+speaker: HMAC-SHA256(key, counter(4, BE) || sequence(2, LE) || count(2, LE) || samples)[0..7]
+```
+
+Before this, the frame type and the speaker sequence sat outside the tag, so a
+captured packet could be relabelled or renumbered without breaking it. A host
+built for 1.5.2 computes the old tag and its frames are refused; update the
+bridge with the firmware. `dashboard/server/ego_bridge.py` and
+`dashboard/tools/mock_robot.py` implement the new rule, and
+`tests/attack_round2.cpp` checks that a flipped byte anywhere in a frame is
+refused.
