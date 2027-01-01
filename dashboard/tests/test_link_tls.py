@@ -114,14 +114,21 @@ class LinkServerTest(unittest.TestCase):
             tls.recv(64)
 
     def test_plain_tcp_is_not_accepted(self):
+        # A plain TCP client is not a TLS client: the handshake fails and the
+        # server closes. TLS alert bytes on the way out are expected; a command
+        # answer (PONG, OK, JSON) is not.
         raw = socket.create_connection(("127.0.0.1", self.server.port), timeout=5)
         raw.sendall(b"AUTH2 b1 1 " + b"0" * 64 + b" PING\n")
         raw.settimeout(3)
-        with self.assertRaises((ConnectionError, OSError, ssl.SSLError)):
-            data = raw.recv(64)
-            if data:
-                self.fail("the server answered a plaintext command")
-        raw.close()
+        payload = b""
+        try:
+            payload = raw.recv(64)
+        except (ConnectionError, OSError, ssl.SSLError):
+            payload = b""
+        finally:
+            raw.close()
+        for marker in (b"PONG", b"OK ", b"\"ok\""):
+            self.assertNotIn(marker, payload)
 
     def test_overlong_line_is_dropped(self):
         tls = self.connect(client_context(self.directory))

@@ -132,8 +132,8 @@ class MockRobot:
                 continue
             except OSError:
                 break
-            if len(data) == 1037:
-                # v1.5.1: [type 1][counter 4][bitmap 1024][tag 8]
+            if len(data) == 1045:
+                # v1.7.0: [type 1][counter 4][bitmap 1024][tag 16] (EGO-SEC-007)
                 frame_type = data[0]
                 counter = int.from_bytes(data[1:5], "big")
                 bitmap = data[5:5 + 1024]
@@ -148,9 +148,9 @@ class MockRobot:
                     self.media_rejected += 1
                     self._note("MEDIA rejected: bad tag or replay")
                 continue
-            if len(data) == 1025:
+            if len(data) in (1025, 1037):
                 self.media_rejected += 1
-                self._note("MEDIA rejected: untagged 1.4.0 frame")
+                self._note("MEDIA rejected: untagged 1.4.0 frame or an 8-byte v1.6.0 tag")
                 continue
             line = data.decode("utf-8", "replace").strip()
             self._note(line)
