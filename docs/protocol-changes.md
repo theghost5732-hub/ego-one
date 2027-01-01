@@ -185,3 +185,12 @@ other command. `STATUS` gained `audit_events` and `audit_tampered`.
 
 Nothing here is required for a host to keep working: an older bridge simply does
 not ask.
+
+## OBD (1.5.3, additive)
+
+`OBD STATUS` returns one line of JSON; `OBD START`, `OBD POLL ON|OFF`, `OBD DTC
+[STORED|PENDING|PERMANENT]`, `OBD MONITOR`, `OBD CLEAR` / `OBD CLEAR CONFIRM` and
+`OBD STOP` drive it. `STATUS` gained an `obd` field with the adapter state.
+Everything goes through the normal `AUTH2` envelope. Clearing codes needs two
+commands within 60 s, and is recorded in the security event log as `obd_clear`.
+`docs/obd.md` is the reference.

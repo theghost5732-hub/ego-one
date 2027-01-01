@@ -2,6 +2,20 @@
 
 ## Unreleased — the next release (1.5.3)
 
+- **OBD-II: the device can read a car.** `OBD START` opens an ELM327-compatible
+  adapter on a UART (GPIO 16/17 by default, overridable at runtime), runs the AT
+  setup, and `OBD POLL ON` reads the live PIDs round robin, four per second,
+  without blocking `loop()`. `OBD DTC [STORED|PENDING|PERMANENT]` reads the fault
+  codes and prints them with a plain-language line for the common ones,
+  `OBD MONITOR` reads the MIL lamp and the stored-code count, and `OBD STATUS`
+  returns the state, counters and the last values as JSON. `STATUS` gained
+  `obd`.
+- **The car's bus is write-protected by design.** The firmware can send only an
+  explicit allow-list: AT setup lines, mode 01/02/09 and 03/07/0A reads, and
+  mode 04 (clear codes) behind `OBD CLEAR` + `OBD CLEAR CONFIRM` within 60 s.
+  `ATWM`, `ATSW`, `ATMA`, `ATSH` and `ATPP` are refused by name. `docs/obd.md`
+  has the wiring, the command list and the PID table.
+
 - **The device now keeps a tamper-evident record of what happened to it.**
   `AUDIT` prints the last 24 security events (failed and locked-out commands with
   the source address, pairing windows opened and confirmed, token rotations, OTA
