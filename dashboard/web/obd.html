@@ -18,6 +18,26 @@
   at night is worse than no screen. One toggle for daylight.
 -->
 <style>
+  /* Cairo (SIL Open Font License 1.1, see fonts/OFL.txt), self-hosted: the
+     tablet on the dash may have no internet, and a system Arabic font is not
+     good enough to read at arm's length. Two subsets, ~64 KB in total. */
+  @font-face {
+    font-family: 'Cairo';
+    font-style: normal;
+    font-weight: 400 700;
+    font-display: swap;
+    src: url('fonts/cairo-arabic.woff2') format('woff2');
+    unicode-range: U+0600-06FF, U+0750-077F, U+08A0-08FF, U+200C-200E,
+                   U+2010-2011, U+FB50-FDFF, U+FE70-FEFF;
+  }
+  @font-face {
+    font-family: 'Cairo';
+    font-style: normal;
+    font-weight: 400 700;
+    font-display: swap;
+    src: url('fonts/cairo-latin.woff2') format('woff2');
+    unicode-range: U+0000-00FF, U+2000-206F, U+2122, U+2212;
+  }
   :root {
     --bg: #0b0d10;
     --panel: #14181d;
@@ -46,7 +66,7 @@
     margin: 0;
     background: var(--bg);
     color: var(--ink);
-    font: var(--text)/1.45 "Noto Sans Arabic", "Noto Naskh Arabic", "Segoe UI",
+    font: var(--text)/1.45 "Cairo", "Noto Sans Arabic", "Segoe UI",
           "Geeza Pro", Tahoma, -apple-system, Roboto, sans-serif;
     -webkit-font-smoothing: antialiased;
   }

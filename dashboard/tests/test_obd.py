@@ -254,3 +254,19 @@ class PageCoverageTests(unittest.TestCase):
         # A fault code comes off a bus we do not control: no innerHTML anywhere.
         self.assertNotIn("innerHTML = c.", self.html)
         self.assertIn("textContent", self.html)
+
+    def test_font_is_bundled_and_not_fetched(self):
+        # The tablet on the dash may have no internet, so the Arabic face ships
+        # with the page. This also keeps a Google Fonts <link> from creeping in.
+        self.assertIn("@font-face", self.html)
+        self.assertIn("fonts/cairo-arabic.woff2", self.html)
+        self.assertIn("fonts/cairo-latin.woff2", self.html)
+        self.assertNotIn("fonts.googleapis.com", self.html)
+        self.assertNotIn("fonts.gstatic.com", self.html)
+        fonts = Path(__file__).resolve().parents[1] / "web" / "fonts"
+        for name in ("cairo-arabic.woff2", "cairo-latin.woff2"):
+            path = fonts / name
+            self.assertTrue(path.is_file(), f"{name} is missing")
+            self.assertEqual(path.read_bytes()[:4], b"wOF2", f"{name} is not woff2")
+            self.assertLess(path.stat().st_size, 80_000, f"{name} is too big")
+        self.assertTrue((fonts / "OFL.txt").is_file(), "the OFL licence must ship")

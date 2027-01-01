@@ -38,6 +38,10 @@
   translated; numbers and units stay Latin and are isolated from the sentence
   direction, because "1726 rpm" read right to left is not a number. A toggle
   switches to English for anyone else in the car, and the choice is remembered.
+  The Arabic face is **Cairo**, bundled in `dashboard/web/fonts/` as two woff2
+  subsets (Arabic and Latin, ~64 KB together, SIL Open Font License 1.1 with the
+  licence text beside them): a tablet on a dash may have no internet, and a
+  system Arabic font is not readable at arm's length.
 
 - **The device now keeps a tamper-evident record of what happened to it.**
   `AUDIT` prints the last 24 security events (failed and locked-out commands with

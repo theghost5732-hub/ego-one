@@ -189,6 +189,10 @@ a grid, an alert strip when a value leaves its range, the fault codes with their
 description, and the controls. Dark by default; the ☾/☀ button switches to a
 daylight theme and remembers the choice.
 
+The Arabic face is Cairo, self-hosted from `web/fonts/` (two woff2 subsets,
+Arabic and Latin, OFL 1.1 — the licence text is in the same folder). Nothing is
+fetched from the internet, so the page works on a tablet with no connection.
+
 The page is Arabic and right to left by default; the `EN` button switches to
 English and remembers the choice. Sensor names, alerts, buttons and fault-code
 descriptions are translated in the page, and `dashboard/tests/test_obd.py` fails
