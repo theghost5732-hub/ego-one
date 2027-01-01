@@ -59,6 +59,7 @@ enum class Event : uint8_t {
   CommandReject,
   WifiChange,
   FactoryReset,
+  ObdClear,
   Tamper,
   Count
 };

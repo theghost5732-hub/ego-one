@@ -1,5 +1,5 @@
 /*
-  EGO ONE firmware v1.5.2
+  EGO ONE firmware v1.6.0
   Single-file modular firmware, specialist workstreams integrated.
 
   v1.5.2 (hotfix after the 1.5.1 code review):
@@ -105,6 +105,7 @@
 #include "ego_ota.h"
 #include "ego_auth.h"
 #include "ego_audit.h"
+#include "ego_obd.h"
 #include "ego_pairing.h"
 #include "ego_stream.h"
 #include <HTTPClient.h>
@@ -162,7 +163,7 @@ static constexpr uint8_t PIN_I2C_SCL = 22;
 static constexpr uint8_t PIN_TOUCH   = 4;
 static constexpr uint16_t UDP_PORT   = 4210;
 static constexpr uint16_t SPEAKER_UDP_PORT = 4211;
-static constexpr char FIRMWARE_VERSION[] = "1.5.2";
+static constexpr char FIRMWARE_VERSION[] = "1.6.0";
 static constexpr size_t MEDIA_FRAME_BYTES = 1024; // 128x64 monochrome XBM
 // Audio capture is opt-in at runtime: AUDIO START / AUDIO STOP.
 static constexpr i2s_port_t MIC_I2S_PORT = I2S_NUM_1;
@@ -526,6 +527,133 @@ static void egoAuditAddress(ego::audit::Event event, const IPAddress& address) {
            address[2], address[3]);
   egoAuditRecord(event, detail);
 }
+
+// ---- OBD-II (1.5.3, unreleased) ----
+// The car side: an ELM327-compatible adapter on a UART. Nothing is opened or
+// sent until OBD START, so a board with no adapter behaves exactly as before.
+// Pins default to UART2's usual pair and can be overridden at runtime with
+// OBD START <rx> <tx>, because the adapter is wired by hand.
+#ifndef EGO_OBD_RX_PIN
+#define EGO_OBD_RX_PIN 16
+#endif
+#ifndef EGO_OBD_TX_PIN
+#define EGO_OBD_TX_PIN 17
+#endif
+#ifndef EGO_OBD_BAUD
+#define EGO_OBD_BAUD 38400
+#endif
+#define EGO_OBD_MAX_VALUES 24
+#define EGO_OBD_POLL_MS 250        // one request at a time, four per second
+#define EGO_OBD_CLEAR_WINDOW_MS 60000
+
+static ego::obd::Elm327 obdAdapter;
+static HardwareSerial& obdPort = Serial2;
+static bool obdStarted = false;
+static bool obdStreaming = false;
+static uint8_t obdRxPin = EGO_OBD_RX_PIN;
+static uint8_t obdTxPin = EGO_OBD_TX_PIN;
+static uint32_t obdNextPollAt = 0;
+static uint8_t obdPidCursor = 0;
+static bool obdMilKnown = false;
+static bool obdMil = false;
+static uint8_t obdDtcCount = 0;
+static uint32_t obdClearArmedAt = 0;
+static float obdValues[EGO_OBD_MAX_VALUES];
+static uint32_t obdValueAt[EGO_OBD_MAX_VALUES];
+static bool obdValueValid[EGO_OBD_MAX_VALUES];
+
+static int egoObdIndex(uint8_t pid) {
+  for (size_t i = 0; i < ego::obd::pidCount() && i < EGO_OBD_MAX_VALUES; ++i) {
+    if (ego::obd::pidAt(i)->pid == pid) return (int)i;
+  }
+  return -1;
+}
+
+static size_t egoObdWrite(const char* data, size_t length, void* context) {
+  (void)context;
+  if (!obdStarted) return 0;
+  return obdPort.write((const uint8_t*)data, length);
+}
+
+static size_t egoObdRead(char* out, size_t capacity, void* context) {
+  (void)context;
+  if (!obdStarted) return 0;
+  size_t count = 0;
+  while (count < capacity && obdPort.available() > 0) {
+    out[count++] = (char)obdPort.read();
+  }
+  return count;
+}
+
+static void egoObdStart(uint8_t rxPin, uint8_t txPin) {
+  obdRxPin = rxPin;
+  obdTxPin = txPin;
+  obdPort.end();
+  obdPort.begin(EGO_OBD_BAUD, SERIAL_8N1, obdRxPin, obdTxPin);
+  obdStarted = true;
+  obdStreaming = false;
+  obdMilKnown = false;
+  obdPidCursor = 0;
+  memset(obdValueValid, 0, sizeof(obdValueValid));
+  obdAdapter.begin(egoObdWrite, egoObdRead, nullptr, millis());
+}
+
+// The whole car side runs from here, from loop(), and never blocks: the module
+// sends one command at a time and gives up at its own deadline.
+static void egoObdTick(uint32_t now) {
+  if (!obdStarted) return;
+  obdAdapter.tick(now);
+
+  ego::obd::Reading reading;
+  while (obdAdapter.takeReading(&reading)) {
+    const int index = egoObdIndex(reading.pid);
+    if (index >= 0) {
+      obdValues[index] = reading.value;
+      obdValueAt[index] = now;
+      obdValueValid[index] = true;
+    }
+  }
+
+  bool mil = false;
+  uint8_t stored = 0;
+  if (obdAdapter.takeMonitorStatus(&mil, &stored)) {
+    obdMil = mil;
+    obdDtcCount = stored;
+    obdMilKnown = true;
+  }
+
+  bool cleared = false;
+  if (obdAdapter.tookClear(&cleared)) {
+    Serial.println(cleared ? "OK dtc cleared" : "ERR the car refused to clear the codes");
+  }
+
+  char codes[ego::obd::kMaxDtcs][ego::obd::kDtcCapacity];
+  const size_t dtcs = obdAdapter.takeDtcs(codes, ego::obd::kMaxDtcs);
+  for (size_t i = 0; i < dtcs; ++i) {
+    const char* text = ego::obd::describeDtc(codes[i]);
+    Serial.printf("[OBD] dtc %s%s%s\n", codes[i], text ? " - " : "", text ? text : "");
+  }
+
+  if (!obdStreaming || obdAdapter.state() != ego::obd::State::Ready) return;
+  if ((int32_t)(now - obdNextPollAt) < 0) return;
+  // Round robin over the PID table, with the monitor status every few rounds so
+  // the MIL and the stored-code count stay current.
+  if (obdPidCursor % 24 == 23) {
+    if (obdAdapter.requestMonitorStatus()) {
+      ++obdPidCursor;
+      obdNextPollAt = now + EGO_OBD_POLL_MS;
+      return;
+    }
+  }
+  for (size_t tries = 0; tries < ego::obd::pidCount(); ++tries) {
+    const ego::obd::PidSpec* spec = ego::obd::pidAt(obdPidCursor % ego::obd::pidCount());
+    ++obdPidCursor;
+    if (obdAdapter.requestPid(spec->pid)) {
+      obdNextPollAt = now + EGO_OBD_POLL_MS;
+      return;
+    }
+  }
+}
 // ---- signed OTA state (v1.2.0) ----
 // Public key only. The matching private key never enters this repository;
 // tools/ota/README.md explains how to generate a pair and replace this PEM.
@@ -798,7 +926,11 @@ void renderClock() {
 
 void renderStatus() {
   u8g2.setFont(u8g2_font_6x12_tf);
-  u8g2.drawStr(3, 12, "EGO ONE / v1.5.2");
+  // One version string in this sketch: the banner prints the constant, so a
+  // release cannot ship with a display that disagrees with STATUS and PONG.
+  char banner[24];
+  snprintf(banner, sizeof(banner), "EGO ONE / v%s", FIRMWARE_VERSION);
+  u8g2.drawStr(3, 12, banner);
   u8g2.drawHLine(3, 16, 122);
   u8g2.drawStr(3, 31, "STATE:");
   u8g2.drawStr(48, 31, stateName(currentState));
@@ -2074,11 +2206,118 @@ static void egoDispatch(const ego::Command& cmd) {
     writer.key("failures"); writer.number((long)routerState.failures());
     writer.key("fallbacks"); writer.number((long)routerState.fallbacks());
     writer.key("elapsed_ms"); writer.number((long)routerState.elapsedMs(millis()));
+    writer.key("obd");
+    writer.string(obdStarted ? ego::obd::stateName((uint8_t)obdAdapter.state()) : "off");
     writer.key("audit_events"); writer.number((long)auditLog.count());
     writer.key("audit_tampered"); writer.boolean(auditLog.tampered());
     writer.endObject();
     Serial.print("OK ");
     Serial.println(writer.ok() ? json : "{\"error\":\"status too big\"}");
+    return;
+  }
+
+  if (strcmp(name, "OBD") == 0) {
+    // Reading the car. Only OBD CLEAR CONFIRM ever writes to the bus, and it
+    // needs OBD CLEAR ARM first, within 60 s: the same two-step rule the
+    // factory reset uses, because clearing codes erases evidence.
+    const char* action = cmd.argCount > 0 ? cmd.args[0] : "STATUS";
+    if (strcmp(action, "START") == 0) {
+      long rx = obdRxPin;
+      long tx = obdTxPin;
+      if (cmd.argCount >= 3) {
+        if (!ego::parseInt(cmd.args[1], 0, 39, rx) || !ego::parseInt(cmd.args[2], 0, 39, tx)) {
+          Serial.println("ERR OBD START [rxPin txPin]");
+          return;
+        }
+      }
+      egoObdStart((uint8_t)rx, (uint8_t)tx);
+      Serial.printf("OK obd started rx=%ld tx=%ld baud=%d\n", rx, tx, EGO_OBD_BAUD);
+      return;
+    }
+    if (strcmp(action, "STOP") == 0) {
+      obdStarted = false;
+      obdStreaming = false;
+      obdAdapter.stop();
+      obdPort.end();
+      Serial.println("OK obd stopped");
+      return;
+    }
+    if (strcmp(action, "POLL") == 0) {
+      const bool on = cmd.argCount >= 2 && strcmp(cmd.args[1], "ON") == 0;
+      if (cmd.argCount < 2 || (strcmp(cmd.args[1], "ON") != 0 && strcmp(cmd.args[1], "OFF") != 0)) {
+        Serial.println("ERR OBD POLL ON|OFF");
+        return;
+      }
+      obdStreaming = on;
+      obdNextPollAt = millis();
+      Serial.printf("OK obd poll %s\n", on ? "on" : "off");
+      return;
+    }
+    if (strcmp(action, "DTC") == 0) {
+      const char* which = cmd.argCount >= 2 ? cmd.args[1] : "STORED";
+      uint8_t mode = 0x03;
+      if (strcmp(which, "PENDING") == 0) mode = 0x07;
+      else if (strcmp(which, "PERMANENT") == 0) mode = 0x0A;
+      else if (strcmp(which, "STORED") != 0) { Serial.println("ERR OBD DTC STORED|PENDING|PERMANENT"); return; }
+      Serial.println(obdAdapter.requestDtcs(mode) ? "OK reading dtcs" : "ERR obd is busy or not ready");
+      return;
+    }
+    if (strcmp(action, "MONITOR") == 0) {
+      Serial.println(obdAdapter.requestMonitorStatus() ? "OK reading monitor status" : "ERR obd is busy or not ready");
+      return;
+    }
+    if (strcmp(action, "CLEAR") == 0) {
+      if (cmd.argCount >= 2 && strcmp(cmd.args[1], "CONFIRM") == 0) {
+        if (obdClearArmedAt == 0 || (uint32_t)(millis() - obdClearArmedAt) > EGO_OBD_CLEAR_WINDOW_MS) {
+          Serial.println("ERR OBD CLEAR was not armed (send OBD CLEAR first, within 60 s)");
+          return;
+        }
+        obdClearArmedAt = 0;
+        egoAuditRecord(ego::audit::Event::ObdClear, "mode 04", true);
+        obdAdapter.allowClear(true);
+        const bool queued = obdAdapter.requestClearDtcs();
+        obdAdapter.allowClear(false);   // one request, no standing permission
+        Serial.println(queued ? "OK clearing dtcs" : "ERR obd is busy or not ready");
+        return;
+      }
+      obdClearArmedAt = millis();
+      Serial.println("WARNING: this erases the stored fault codes and the freeze frames on the car.");
+      Serial.println("It does not fix anything, and it removes the evidence a mechanic needs.");
+      Serial.println("Send OBD CLEAR CONFIRM within 60 s to do it.");
+      return;
+    }
+    if (strcmp(action, "STATUS") == 0) {
+      char json[512];
+      ego::JsonWriter writer(json, sizeof(json));
+      writer.beginObject();
+      writer.key("state"); writer.string(ego::obd::stateName((uint8_t)obdAdapter.state()));
+      writer.key("started"); writer.boolean(obdStarted);
+      writer.key("streaming"); writer.boolean(obdStreaming);
+      writer.key("answers"); writer.number((long)obdAdapter.answers());
+      writer.key("timeouts"); writer.number((long)obdAdapter.timeouts());
+      writer.key("mil");
+      if (obdMilKnown) writer.boolean(obdMil); else writer.raw("null");
+      writer.key("dtcs");
+      if (obdMilKnown) writer.number((long)obdDtcCount); else writer.raw("null");
+      writer.key("pids");
+      writer.beginArray();
+      for (size_t i = 0; i < ego::obd::pidCount() && i < EGO_OBD_MAX_VALUES; ++i) {
+        if (!obdValueValid[i]) continue;
+        const ego::obd::PidSpec* spec = ego::obd::pidAt(i);
+        writer.beginObject();
+        writer.key("p"); writer.string(spec->name);
+        writer.key("v"); writer.number((long)(obdValues[i] * 10.0f));
+        writer.key("u"); writer.string(spec->unit);
+        writer.key("age_s"); writer.number((long)((millis() - obdValueAt[i]) / 1000u));
+        writer.endObject();
+      }
+      writer.endArray();
+      writer.endObject();
+      Serial.print("OK ");
+      Serial.println(writer.ok() ? json : "{\"error\":\"obd status too big\"}");
+      return;
+    }
+    Serial.println("ERR OBD START|STOP|POLL ON|OFF|DTC|MONITOR|CLEAR|STATUS");
     return;
   }
 
@@ -2326,7 +2565,7 @@ static bool egoHandleExtended(const char* raw) {
   if (!ego::parseCommand(buffer, length, cmd)) return false;
   const char* name = cmd.name;
   static const char* const extended[] = {"ROUTER", "TIMER", "NOTIFY", "PERSONA", "MOOD",
-                                         "SLEEP", "WAKE", "BATTERY", "TOKEN", "SELFTEST", "TEST", "STATUS", "OTA", "MQTT", "WS", "MDNS", "PROVISION", "AUDIT"};
+                                         "SLEEP", "WAKE", "BATTERY", "TOKEN", "SELFTEST", "TEST", "STATUS", "OTA", "MQTT", "WS", "MDNS", "PROVISION", "AUDIT", "OBD"};
   bool handled = false;
   for (size_t i = 0; i < sizeof(extended) / sizeof(extended[0]); ++i) {
     if (strcmp(name, extended[i]) == 0) { handled = true; break; }
@@ -3370,6 +3609,7 @@ void loop() {
   const uint32_t now = millis();
   handleSerialCommands();
   egoFeatureTick(now);
+  egoObdTick(now);
   egoOtaRollbackTick(now);
   egoMqttTick(now);
   egoWsTick(now);

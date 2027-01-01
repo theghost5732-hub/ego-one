@@ -19,7 +19,7 @@ const char kAnchorLabel[] = "ego-audit-anchor-v1";
 const char* const kEventNames[] = {
     "boot",      "auth_fail", "auth_lockout",  "pairing_open", "pairing_fail",
     "pairing_ok", "token_rotate", "ota_start",  "ota_ok",       "ota_fail",
-    "command_reject", "wifi_change", "factory_reset", "tamper"};
+    "command_reject", "wifi_change", "factory_reset", "obd_clear", "tamper"};
 constexpr size_t kEventNameCount = sizeof(kEventNames) / sizeof(kEventNames[0]);
 static_assert(kEventNameCount == (size_t)Event::Count,
               "every audit event needs a name");

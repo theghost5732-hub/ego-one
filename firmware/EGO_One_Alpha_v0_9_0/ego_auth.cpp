@@ -98,6 +98,11 @@ bool parseClient(const char* text, uint32_t& out) {
   if (length == 0 || length > kMaxClientDigits) return false;
   for (size_t i = 0; i < length; ++i) {
     if (!isHex(text[i])) return false;
+    // Lowercase only. The client id is the key the replay floors are stored
+    // under ("client:nonce"), and two spellings of one client is one spelling
+    // too many: round two of the review found "ABCDEF" accepted where the
+    // protocol says lowercase hex.
+    if (text[i] >= 'A' && text[i] <= 'F') return false;
   }
   if (length > 1 && text[0] == '0') return false;
   uint32_t value = 0;

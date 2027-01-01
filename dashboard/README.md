@@ -180,3 +180,28 @@ latency, serial `INFO` parsing on the actual console, a MEDIA frame on the actua
 end, and MQTT to a real broker (a public broker was unreachable from the build
 environment: the TLS handshake completed, but it never answered the CONNECT). The APK is
 built and signed but has not been installed on a phone.
+
+## The car screen (`/obd`)
+
+`web/obd.html` is the OBD page: a tablet-sized readout of the car with the
+engine speed and road speed as the two big numbers, the rest of the live PIDs in
+a grid, an alert strip when a value leaves its range, the fault codes with their
+description, and the controls. Dark by default; the ☾/☀ button switches to a
+daylight theme and remembers the choice.
+
+The Arabic face is Cairo, self-hosted from `web/fonts/` (two woff2 subsets,
+Arabic and Latin, OFL 1.1 — the licence text is in the same folder). Nothing is
+fetched from the internet, so the page works on a tablet with no connection.
+
+The page is Arabic and right to left by default; the `EN` button switches to
+English and remembers the choice. Sensor names, alerts, buttons and fault-code
+descriptions are translated in the page, and `dashboard/tests/test_obd.py` fails
+if a PID or a fault code the firmware knows is missing its Arabic line. Numbers
+and units stay Latin, in their own `dir="ltr"` spans, so a right-to-left sentence
+cannot reorder "1726 rpm" or the range "60–110".
+
+It reads `GET /api/obd` once a second and sends `POST /api/obd/command`. The
+tables behind it come from the firmware source (`server/obd.py` parses
+`ego_obd.cpp`), so a PID the robot does not read cannot appear on the screen.
+Clearing codes takes two taps, because it is the only command that writes to the
+car.

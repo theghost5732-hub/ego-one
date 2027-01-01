@@ -1,6 +1,6 @@
 # EGO One security notes
 
-This file is the threat model for the EGO One firmware (**v1.5.2**), the host
+This file is the threat model for the EGO One firmware (**v1.6.0**), the host
 bridge and the dashboard. It says who the adversary is, what is protected, what
 is **not** protected, and what has **not been verified on hardware**.
 
@@ -140,6 +140,15 @@ that host. It has no camera, no motors and no internet account of its own.
   rather than pretending a reply exists.
   (`tests/test_firmware_regression.py`: `test_security_monitor_is_receive_only`,
   `test_no_deauth_transmitter`.)
+
+## Stream frames
+
+Display and speaker packets carry an 8-byte tag:
+`HMAC-SHA256(key, counter || header || payload)`, with the key derived from the
+pairing token and the boot id, and a sliding replay window per stream. The header
+is inside the tag, so a captured frame cannot be relabelled (display) or
+renumbered (audio) without breaking it. Review round two found both of those
+holes; `tests/attack_round2.cpp` now checks every byte position.
 
 ## The security event log
 

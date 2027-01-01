@@ -1,6 +1,64 @@
 # Changelog
 
-## Unreleased — the next release (1.5.3)
+## 1.6.0 — 2027-01-01
+
+**Review round two: two integrity gaps found and closed, and one canonical-form
+fix.** The protocol changed, so this is a minor version, not a patch. `tests/attack_round2.cpp` is the suite that found them (1,221 checks).
+
+- **A captured audio packet could be renumbered.** The speaker tag covered the
+  counter and the samples but not the `sequence` and `count` in the header, so
+  anyone who captured a valid packet could change its sequence number without
+  breaking the tag. The tag now covers the header as well:
+  `HMAC(key, counter || sequence || count || samples)`. **The wire format
+  changed**, so the firmware and the dashboard bridge must be updated together;
+  an older bridge's speaker frames are refused as bad tags.
+- **A captured display frame could be relabelled.** The media tag did not cover
+  the frame type byte, so the renderer could be flipped on a captured frame.
+  The tag now covers it: `HMAC(key, counter || type || pixels)`.
+- **The client id was accepted in uppercase.** `AUTH2 ABCDEF ...` was valid even
+  though the protocol says lowercase hex, which made two spellings of one
+  client id. Only lowercase is accepted now; both shipped hosts send lowercase.
+
+- **OBD-II: the device can read a car.** `OBD START` opens an ELM327-compatible
+  adapter on a UART (GPIO 16/17 by default, overridable at runtime), runs the AT
+  setup, and `OBD POLL ON` reads the live PIDs round robin, four per second,
+  without blocking `loop()`. `OBD DTC [STORED|PENDING|PERMANENT]` reads the fault
+  codes and prints them with a plain-language line for the common ones,
+  `OBD MONITOR` reads the MIL lamp and the stored-code count, and `OBD STATUS`
+  returns the state, counters and the last values as JSON. `STATUS` gained
+  `obd`.
+- **The car's bus is write-protected by design.** The firmware can send only an
+  explicit allow-list: AT setup lines, mode 01/02/09 and 03/07/0A reads, and
+  mode 04 (clear codes) behind `OBD CLEAR` + `OBD CLEAR CONFIRM` within 60 s.
+  `ATWM`, `ATSW`, `ATMA`, `ATSH` and `ATPP` are refused by name. `docs/obd.md`
+  has the wiring, the command list and the PID table.
+- **The bridge reads the car too.** `dashboard/server/obd.py` takes the PID and
+  DTC tables out of the firmware source rather than keeping a copy, decodes
+  `OBD STATUS` into values with units, ages and range flags, keeps a rolling
+  JSONL of the drive, and answers `GET /api/obd` and `POST /api/obd/command`
+  (including the two-step `CLEAR_ARM` / `CLEAR_CONFIRM`). An OBD reply is routed
+  away from the router telemetry, so the two JSON shapes cannot be confused.
+- **Android Auto is documented as not possible, not promised.** `android/carapp/`
+  holds the smallest Car App Library skeleton and a README that says plainly why
+  live car diagnostics is not a category the car screen supports, that sideloading
+  and developer mode do not change that, and that a desktop head unit run would
+  prove nothing. Nothing there is built or run.
+- **A screen for the car.** `/obd` (or `/obd.html`) is a page built for a tablet
+  on the dash: engine speed and road speed as the two large numbers, the rest as
+  a grid, an alert strip when a value leaves its range, the fault codes with
+  their plain-language line, and the controls (start, live on/off, read codes,
+  MIL, clear). Dark by default with a daylight toggle, no build step and no
+  framework, and every value is written with `textContent` because a fault code
+  comes off a bus we do not control. Clearing codes is two taps in the page as
+  well: arm, then confirm. The page is Arabic (Egyptian) and right to left by
+  default, with the sensor names, alerts, buttons and fault-code descriptions
+  translated; numbers and units stay Latin and are isolated from the sentence
+  direction, because "1726 rpm" read right to left is not a number. A toggle
+  switches to English for anyone else in the car, and the choice is remembered.
+  The Arabic face is **Cairo**, bundled in `dashboard/web/fonts/` as two woff2
+  subsets (Arabic and Latin, ~64 KB together, SIL Open Font License 1.1 with the
+  licence text beside them): a tablet on a dash may have no internet, and a
+  system Arabic font is not readable at arm's length.
 
 - **The device now keeps a tamper-evident record of what happened to it.**
   `AUDIT` prints the last 24 security events (failed and locked-out commands with

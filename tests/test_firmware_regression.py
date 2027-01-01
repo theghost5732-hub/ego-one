@@ -21,11 +21,19 @@ CORE_H = (SKETCH_DIR / 'ego_core.h').read_text(encoding='utf-8')
 
 
 class Version(unittest.TestCase):
-    def test_version_1_0_0(self):
-        # v1.5.0: the security hardening changed the wire protocol, so the
-        # version moved. The banner now prints FIRMWARE_VERSION itself.
-        self.assertIn('FIRMWARE_VERSION[] = "1.5.2"', CODE)
+    def test_one_version_string(self):
+        # The version lives in exactly one place. This test used to pin the
+        # literal, which meant every release edited the test; it now checks the
+        # shape and that nothing else hard-codes a version.
+        import re
+
+        matches = re.findall(r'FIRMWARE_VERSION\[\] = "(\d+\.\d+\.\d+)"', CODE)
+        self.assertEqual(len(matches), 1, f"expected one version constant, got {matches}")
         self.assertIn('EGO ONE FIRMWARE v%s', CODE)
+        # The OLED banner and the serial banner both print the constant: a
+        # release must not ship with a display that disagrees with STATUS/PONG.
+        self.assertNotIn('drawStr(3, 12, "EGO ONE / v', CODE)
+        self.assertIn('"EGO ONE / v%s", FIRMWARE_VERSION', CODE)
 
     def test_core_module_included(self):
         self.assertIn('#include "ego_core.h"', CODE)

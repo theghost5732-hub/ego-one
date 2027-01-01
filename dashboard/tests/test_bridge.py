@@ -113,7 +113,7 @@ class BridgeTest(unittest.TestCase):
         self.post("/api/ping", {})
         state = self.get("/api/state")
         self.assertTrue(state["robot"]["online"])
-        self.assertEqual(state["robot"]["pong"]["version"], "1.5.2")
+        self.assertEqual(state["robot"]["pong"]["version"], "1.6.0")
         self.assertIsNotNone(state["robot"]["rtt_ms"])
 
     def test_02_command_reaches_the_robot(self):
@@ -157,7 +157,7 @@ class BridgeTest(unittest.TestCase):
                 break
             time.sleep(0.1)
         self.assertEqual(state["telemetry"]["tier"], "serial")
-        self.assertEqual(info["firmware"], "1.5.2")
+        self.assertEqual(info["firmware"], "1.6.0")
         self.assertIn("uptime_ms", info)
         self.assertEqual(info["udp_port"], "4210")
 
@@ -177,7 +177,7 @@ class BridgeTest(unittest.TestCase):
                 break
             time.sleep(0.1)
         info = state["telemetry"]["info"]
-        self.assertEqual(info.get("fw"), "1.5.2")
+        self.assertEqual(info.get("fw"), "1.6.0")
         self.assertEqual(info.get("battery"), "unknown")
         self.assertIn(info.get("router"), ("idle", "busy", "error", "offline"))
         self.assertIsNotNone(state["telemetry"]["status_age_s"])

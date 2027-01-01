@@ -51,7 +51,11 @@ constexpr size_t kSpeakerOverhead = 4 + kTagLength;
 //                   message = the four bytes of the boot id, big endian).
 void deriveKey(const char* hexToken, uint32_t bootId, uint8_t key[kKeyLength]);
 
-// tag = HMAC-SHA256(key, counter big endian || payload)[0..7]
+// tag = HMAC-SHA256(key, counter big endian || header || payload)[0..7]
+// The header is the frame type byte for a media frame and the four bytes
+// "sequence || count" for a speaker packet. Both used to sit outside the tag,
+// which let anyone holding a captured packet flip the renderer or renumber the
+// audio without breaking it. (Review round two, finding 1.)
 void tag(const uint8_t key[kKeyLength], uint32_t counter, const void* payload,
          size_t length, uint8_t out[kTagLength]);
 
