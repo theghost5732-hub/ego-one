@@ -27,3 +27,4 @@ __pycache__/
 # generated at first run: the bridge API token and the robot token
 dashboard/config/api-token
 dashboard/config/secrets.json
+tools/bench/bench
