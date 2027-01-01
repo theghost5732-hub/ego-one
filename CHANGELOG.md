@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased — after 1.6.0
+
+- **The face engine has tests for the first time.** `tests/test_faces.cpp` drives
+  the same `src/ego_faces.cpp` the firmware compiles: all 50 presets render a
+  face, no two presets draw the same frame, the same seed and clock give the same
+  frame, `render()` writes exactly 1024 bytes and never past the buffer, a blink
+  closes and reopens the lids, a wink is asymmetric, intensity, gaze and speech
+  level move the face and settle, nonsense input is refused, and every snapshot
+  is finite and in range for every preset and every 250 ms of a three-second run.
+- **`snapshot()` reported both eyes open while one was shut.** The wink override
+  and the asymmetric preset factor live in `render()`, so a diagnostic (and the
+  new test) read a face that was not the one on the screen. The snapshot now
+  applies the same rule the renderer does.
+
 ## 1.6.0 — 2027-01-01
 
 **Review round two: two integrity gaps found and closed, and one canonical-form

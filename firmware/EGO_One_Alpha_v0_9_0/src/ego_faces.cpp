@@ -1047,8 +1047,19 @@ Snapshot snapshot() {
   Snapshot s;
   s.name = expressionName(gExpression);
   s.lidOpen = gCur.lidOpen;
-  s.lidLeft = gCur.lidOpen;
-  s.lidRight = gCur.lidOpen;
+  // What the two eyes are actually drawn with: the asymmetric preset factor and
+  // the wink override live in render(), and a snapshot that ignored them said
+  // both eyes were open while one of them was shut.
+  float left = gCur.lidOpen;
+  float right = gCur.lidOpen;
+  if (gCur.asym > 0.01f) {
+    left *= (1.0f - 0.22f * gCur.asym);
+    right *= (1.0f + 0.10f * gCur.asym);
+  }
+  if (gWinkLeft) left = 0.0f;
+  if (gWinkRight) right = 0.0f;
+  s.lidLeft = clampf(left, 0.0f, 1.0f);
+  s.lidRight = clampf(right, 0.0f, 1.0f);
   s.gazeX = gCur.gazeX;
   s.gazeY = gCur.gazeY;
   s.browRaise = gCur.browRaise;
