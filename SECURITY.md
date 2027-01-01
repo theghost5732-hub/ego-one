@@ -215,8 +215,8 @@ What this does **not** prove, so nobody trusts it further than it goes:
   This is an **open item**: a release build needs a release keystore, which
   belongs to the account owner and is not in this repository. Until then, treat
   the APK as a development artifact and install it only on your own phone. The
-  APK in `android/dist/` is rebuilt for v1.5.2 and speaks AUTH2, but it has not
-  been run against a robot.
+  APK in `android/dist/` was built from the 1.5.2 source and speaks AUTH2; it
+  has not been rebuilt for 1.6.0 and has not been run against a robot.
 - **The MQTT broker sees the command traffic.** TLS ends at the broker. Since
   v1.5.2 the payload carries a nonce and a MAC rather than the token, so the
   broker cannot impersonate the host or the robot with what it sees; it can
@@ -247,8 +247,9 @@ code did not have.
   (`AUDIOHOST` parsed the address and never stored it, so every later command
   was refused with "ERR set AUDIOHOST first"), but the fix itself is only
   covered by `tests/test_sec_static.py` S39, which reads the source.
-- **The display.** The 128x64 OLED face is exercised in the Wokwi simulation and
-  in the browser preview, not on the board in this release.
+- **The display.** The 128x64 OLED face is rendered by the dashboard preview,
+  which `dashboard/tests/face_parity.mjs` compares byte for byte against the
+  firmware's own engine. No panel has drawn it in this release.
 - **OTA and pairing.** The signed-OTA logic, the TLS root CA path and the
   pairing flow are covered by host-side tests only. No board has run an OTA or a
   pairing in this release.
@@ -279,3 +280,8 @@ working exploit. Expect an answer within a week.
   replay floor that was always read as zero after a reboot, makes the lockout
   per source address, bounds the OTA transfer, and replaces the test citations
   in this file with tests that exist.
+- **1.6.0** puts the frame header inside the display and speaker tags
+  (`HMAC(key, counter || sequence || count || samples)`), so a captured frame
+  can no longer be renumbered or relabelled; adds the `AUDIT` log, the OBD-II
+  path and the car verdict. Nothing in it changes the trust boundaries above.
+  `docs/hardware-verification.md` is the current state of what has actually run.

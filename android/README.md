@@ -1,13 +1,14 @@
 # EGO One controller (Android)
 
-> **v1.5.2: built, not yet run against a robot.**
+> **Built for 1.5.2, not rebuilt for 1.6.0, never run against a robot.**
 >
-> The app now sends `AUTH2 a1 <nonce> <hmac> <command>` and never puts the
-> pairing token on the wire. The APK in `dist/` was rebuilt from this source
-> (JDK 17, build-tools 34.0.0, platform android-35) and the compiled
-> `classes.dex` contains the AUTH2 frame with the app's client id. What has
-> **not** happened: nobody has installed it and commanded a robot. Do that once
-> before treating it as working.
+> The app sends `AUTH2 a1 <nonce> <hmac> <command>` and never puts the pairing
+> token on the wire. The APK in `dist/` was built on 2026-12-31 (JDK 17,
+> build-tools 34.0.0, platform android-35) and the compiled `classes.dex`
+> contains the AUTH2 frame with the app's client id. Two things have **not**
+> happened: it has not been rebuilt since 1.6.0 changed the display and speaker
+> frame headers, and nobody has installed it and commanded a robot. Check
+> `docs/hardware-verification.md` before treating it as working.
 >
 > The APK is still signed with the Android debug key (`build_apk.sh`), so its
 > signature proves nothing; see "What is NOT protected" in `../SECURITY.md`.

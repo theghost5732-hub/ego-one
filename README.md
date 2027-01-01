@@ -2,20 +2,24 @@
 
 Firmware for EGO One, a small ESP32 companion robot with an expressive OLED face. Part of the M19 Robotics project in Egypt.
 
-**Status: alpha.** Firmware **1.5.2** changes the command envelope: the pairing
-token is no longer sent over the network (`AUTH2 <nonce> <hmac> <command>`).
-A 1.5.1 host cannot command a 1.5.2 robot, and a 1.4.0 host can no longer draw on
-the screen or drive the speaker. Read `docs/migration-1.5.1-to-1.5.2.md` and
-`docs/migration-1.4-to-1.5.md` before flashing a device you already use, and see
-`CHANGELOG.md`. The firmware compiles, every native and Python test in the
-repository passes, and the source-level regression tests pass. The author is
-testing it on real hardware now, so expect rough edges.
+**Status: alpha.** Current release: **1.6.0**. It changed the wire format of the
+display and speaker streams (the tag now covers the frame header), so a 1.6.0
+robot needs a 1.6.0 host, and it added the OBD-II path and the tamper-evident
+`AUDIT` log. Before that, 1.5.2 removed the pairing token from the network
+entirely (`AUTH2 <nonce> <hmac> <command>`). Read
+`docs/migration-1.5.1-to-1.5.2.md` and `docs/migration-1.4-to-1.5.md` before
+flashing a device you already use, and see `CHANGELOG.md`.
 
-> **v1.5.2: the Android APK is rebuilt, not yet run on a phone.** The app now
-> sends `AUTH2 a1 <nonce> <hmac> <command>` and keeps the pairing token off the
-> wire. `android/dist/` was built from this source and the dex carries the new
-> frame, but nobody has installed it and commanded a robot: do that once before
-> treating the app as working.
+The firmware compiles, every native and Python test in the repository passes,
+and the source-level regression tests pass. **None of it has run on a physical
+board yet**: `docs/hardware-verification.md` is the row-by-row state of that,
+and it is the file to read before trusting any feature list below.
+
+> **The Android APK is a 1.5.2 build, and has never run on a phone.**
+> `android/dist/` was built on 2026-12-31 from the AUTH2 source, so it speaks
+> `AUTH2 a1 <nonce> <hmac> <command>` and keeps the pairing token off the wire,
+> but it has **not** been rebuilt for 1.6.0 and nobody has installed it and
+> commanded a robot.
 
 ## What it does (v0.9.0)
 
@@ -68,7 +72,7 @@ is the threat model and `docs/protocol-changes.md` is the migration list.
 
 ## Testing
 
-`docs/testing.md` is one table of what is covered by automated tests and what still needs a physical board. Short version: the logic, the crypto, the protocol codecs and the build are tested; the display, touch, microphone, speaker, radio, OTA and provisioning are not.
+`docs/testing.md` is one table of what is covered by automated tests and what still needs a physical board. `docs/hardware-verification.md` goes further and lists every function with its real state: on a board, host only, tests only, or not verified. Short version: the logic, the crypto, the protocol codecs and the build are tested; the display, touch, microphone, speaker, radio, OTA and provisioning have never run on a board.
 
 ## Flashing
 
