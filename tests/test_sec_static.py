@@ -99,10 +99,13 @@ class S37TokenNeverOnTheWire(unittest.TestCase):
         body = CODE[start:start + 900]
         self.assertIn('authorizeLine(command, millis(), &inner, true)', body)
 
-    def test_websocket_and_mqtt_use_auth2_only(self):
+    def test_every_network_channel_uses_auth2_only(self):
         for marker in ('[WS] command refused', '[MQTT] command refused'):
             self.assertIn(marker, CODE)
-        self.assertEqual(CODE.count('authorizeLine('), 4)
+        # UDP, MQTT, WebSocket, the TLS control link (v1.7.0) and the serial
+        # path. Only the serial one may accept the legacy envelope.
+        self.assertEqual(CODE.count('authorizeLine('), 5)
+        self.assertEqual(CODE.count('authorizeLine(command, millis(), &inner, true)'), 1)
 
     def test_bridge_sends_auth2(self):
         self.assertIn('def auth2_mac(', BRIDGE)

@@ -119,6 +119,7 @@
 #include <WiFiClientSecure.h>
 #include "ego_mqtt.h"
 #include "ego_ws.h"
+#include "ego_link.h"
 
 #if __has_include("secrets.h")
 #include "secrets.h"
@@ -149,6 +150,20 @@ static const char EGO_MQTT_ROOT_CA[] = "";
 #define EGO_WS_PATH "/robot"
 #define EGO_WS_USER ""
 #define EGO_WS_PASSWORD ""
+#endif
+
+// v1.7.0: the TLS control link (EGO-SEC-004). Commands and control travel over
+// mutual TLS to the owner's bridge instead of a plain UDP datagram. Without
+// secrets.h the link stays off and the UDP channel is what you have.
+#ifndef EGO_LINK_ENABLED
+#define EGO_LINK_ENABLED 0
+#endif
+#if !EGO_LINK_ENABLED
+#define EGO_LINK_HOST ""
+#define EGO_LINK_PORT 4243
+static const char EGO_LINK_ROOT_CA[] = "";
+static const char EGO_LINK_CLIENT_CERT[] = "";
+static const char EGO_LINK_CLIENT_KEY[] = "";
 #endif
 
 // Face engine: expressions, animation and the 1-bit rasterizer.
@@ -280,6 +295,21 @@ ego::stream::Verifier speakerStream;
 // The session is opened by the host over the authenticated command channel and
 // confirmed over UDP; the keys live only in RAM and die at the next reboot.
 ego::audio::Session audioSession;
+// TLS control link (EGO-SEC-004). WiFiClientSecure verifies the bridge against
+// EGO_LINK_ROOT_CA and presents EGO_LINK_CLIENT_CERT, so both ends know who the
+// other is. Every command still carries AUTH2 inside the tunnel.
+WiFiClientSecure linkClient;
+bool linkEnabled = false;
+bool linkConfigured = false;
+char linkHost[64] = {0};
+uint16_t linkPort = ego::link::kDefaultPort;
+ego::link::Framer linkFramer;
+ego::link::Backoff linkBackoff;
+static ego::auth::SourceLimiter linkLimiter;
+uint32_t linkConnects = 0;
+uint32_t linkFailures = 0;
+uint32_t linkCommands = 0;
+static constexpr uint32_t kLinkSource = 0xF0000001u;  // pseudo-address for the limiter
 uint8_t audioHostSalt[ego::audio::kSaltLength];
 bool audioSessionSaltPresent = false;
 uint32_t audioSessionOpenedAt = 0;
@@ -327,6 +357,8 @@ bool beginSpeaker();
 void stopSpeaker();
 void handleSpeakerPackets(uint32_t now);
 void updateSpeaker(uint32_t now);
+void updateLink(uint32_t now);
+void processLinkCommand(const char* line);
 uint32_t mediaFrameReceivedAt = 0;
 // 256, not 128: an AUTH2 envelope is 82 bytes before the command starts
 // ("AUTH2 " + 10-digit nonce + 64-hex MAC + spaces), so 128 left no room for
@@ -1099,6 +1131,50 @@ void processHostCommand(const char* command) {
     } else {
       Serial.println("ERR use PAIR START | PAIR CONFIRM <code> | PAIR STATUS");
     }
+  } else if (strncmp(command, "LINK ", 5) == 0 || strcmp(command, "LINK STATUS") == 0) {
+    // EGO-SEC-004: LINK ON <host> <port> turns the TLS control link on. There is
+    // no plaintext mode: the transport is WiFiClientSecure with a pinned CA and a
+    // client certificate, and configValid() refuses anything else.
+    ego::Command parsed;
+    char copy[128];
+    snprintf(copy, sizeof(copy), "%s", command);
+    if (!ego::parseCommand(copy, strlen(copy), parsed) || parsed.argCount < 1) {
+      Serial.println("ERR use LINK ON <host> <port> | LINK OFF | LINK STATUS");
+    } else if (strcmp(parsed.args[0], "STATUS") == 0) {
+      Serial.printf("[LINK] configured=%d enabled=%d connected=%d host=%s port=%u connects=%u failures=%u commands=%u\n",
+                    linkConfigured ? 1 : 0, linkEnabled ? 1 : 0,
+                    linkClient.connected() ? 1 : 0, linkHost, (unsigned)linkPort,
+                    (unsigned)linkConnects, (unsigned)linkFailures,
+                    (unsigned)linkCommands);
+    } else if (strcmp(parsed.args[0], "OFF") == 0) {
+      linkEnabled = false;
+      linkClient.stop();
+      linkFramer.reset();
+      Serial.println("OK link off");
+    } else if (strcmp(parsed.args[0], "ON") == 0 && parsed.argCount >= 3) {
+      unsigned long port = 0;
+      if (!ego::parseUInt(parsed.args[2], 65535, port) || port == 0 || strlen(parsed.args[1]) >= sizeof(linkHost)) {
+        Serial.println("ERR use LINK ON <host> <port>");
+      } else if (!ego::link::configValid(true, parsed.args[1], (uint16_t)port)) {
+        Serial.println("ERR link needs TLS with a real host (see docs/production-hardening.md)");
+      } else if (EGO_LINK_ROOT_CA[0] == '\0' || EGO_LINK_CLIENT_CERT[0] == '\0' ||
+                 EGO_LINK_CLIENT_KEY[0] == '\0') {
+        Serial.println("ERR no link certificates: generate them and put them in secrets.h");
+      } else {
+        strncpy(linkHost, parsed.args[1], sizeof(linkHost) - 1);
+        linkHost[sizeof(linkHost) - 1] = '\0';
+        linkPort = (uint16_t)port;
+        linkConfigured = true;
+        linkEnabled = true;
+        linkBackoff.reset();
+        Serial.print("OK link on ");
+        Serial.print(linkHost);
+        Serial.print(":");
+        Serial.println(linkPort);
+      }
+    } else {
+      Serial.println("ERR use LINK ON <host> <port> | LINK OFF | LINK STATUS");
+    }
   } else if (strncmp(command, "AUDIOHOST ", 10) == 0) {
     // Audio destination only. It no longer carries or sets a credential: the
     // pairing token is generated on the device and never accepted from a
@@ -1373,6 +1449,7 @@ void processHostCommand(const char* command) {
   Serial.println("AUDIOHOST <IPv4> <port> | AUDIOHOST RELEASE | AUDIO START | AUDIO STOP");
   Serial.println("AUDIO OPEN <32 hex> (opens the encrypted microphone session) | AUDIOBENCH [n]");
   Serial.println("SECURE (reports flash encryption, secure boot and NVS encryption state)");
+  Serial.println("LINK ON <host> <port> | LINK OFF | LINK STATUS (mutual TLS control link)");
     Serial.println("TTS START | TTS END | TTS ABORT (speaker UDP port 4211)");
     Serial.println("SECURITY ON/OFF/STATUS/RESET | SECURITY THRESHOLD <1-100>");
   Serial.println("ROUTER LIST|ADD <id> <model> <key 0/1> <avail 0/1>|SELECT <id> [model]|ASK <text>|DELTA <text>|DONE|ERROR [msg]|FAILOVER|STATUS");
@@ -2622,6 +2699,11 @@ static void egoDispatch(const ego::Command& cmd) {
     writer.endObject();
     const char* payload = writer.ok() ? json : "{\"error\":\"status too big\"}";
     Serial.print("[STATUS] "); Serial.println(payload);
+    // The TLS link gets the same JSON, so a host on the link can poll status the
+    // way the UDP dashboard does.
+    if (linkClient.connected()) {
+      linkClient.println(payload);
+    }
     // Reply to whoever asked over UDP (the dashboard polls this).
     if (udpStarted) {
       const IPAddress replyIp = udp.remoteIP();
@@ -3525,6 +3607,7 @@ void updateNetwork(uint32_t now) {
     }
     handleUdpPackets(now);
     handleSpeakerPackets(now);
+    updateLink(now);
     return;
   }
 
@@ -3552,6 +3635,99 @@ void updateNetwork(uint32_t now) {
       nextWifiAttemptAt = now + WIFI_RETRY_MS;
       Serial.println("[WIFI] retrying...");
     }
+  }
+}
+
+// ---------------------------------------------------------------- TLS link
+// EGO-SEC-004. The device is the TLS client: it connects out to the owner's
+// bridge, verifies the bridge's certificate against EGO_LINK_ROOT_CA, and
+// presents EGO_LINK_CLIENT_CERT so the bridge knows which robot it is talking
+// to. Commands inside the tunnel still carry AUTH2: TLS protects the transport,
+// the pairing token still authorizes the command.
+static void linkLineSink(const char* line, void* context) {
+  (void)context;
+  processLinkCommand(line);
+}
+
+void processLinkCommand(const char* line) {
+  if (line == nullptr || *line == '\0') return;
+  const uint32_t now = millis();
+  if (!linkLimiter.allow(kLinkSource, now)) {
+    linkClient.println("ERR locked");
+    return;
+  }
+  const char* inner = nullptr;
+  const ego::auth::Result result = lanAuth.authorizeLine(line, now, &inner, false);
+  if (result != ego::auth::Result::OK) {
+    linkLimiter.recordFailure(kLinkSource, now);
+    egoAuditAddress(ego::audit::Event::AuthFail, IPAddress((uint32_t)0));
+    unpairedCommandsDropped++;
+    linkClient.print("ERR ");
+    linkClient.println(ego::auth::resultName(result));
+    return;
+  }
+  linkLimiter.recordSuccess(kLinkSource);
+  ++acceptedSinceSave;
+  egoPersistNonceFloor(now);
+  ++linkCommands;
+  processHostCommand(inner);
+  if (strncmp(inner, "PING", 4) == 0) {
+    linkClient.print("PONG EGO_ONE ");
+    linkClient.print(FIRMWARE_VERSION);
+    linkClient.print(" ");
+    linkClient.print(WiFi.localIP());
+    linkClient.print(" BOOT=");
+    for (int shift = 28; shift >= 0; shift -= 4) {
+      linkClient.print("0123456789abcdef"[(egoBootId >> shift) & 0x0F]);
+    }
+  } else if (strncmp(inner, "STATUS", 6) != 0) {
+    // STATUS answers with the JSON above; everything else gets a short ack so
+    // the host can tell "ran" from "never arrived".
+    linkClient.print("OK ");
+    linkClient.println(inner);
+  }
+}
+
+void updateLink(uint32_t now) {
+  if (!linkEnabled || !linkConfigured) return;
+  if (WiFi.status() != WL_CONNECTED) return;
+
+  if (!linkClient.connected()) {
+    if (!linkBackoff.ready(now)) return;
+    linkClient.stop();
+    linkClient.setCACert(EGO_LINK_ROOT_CA);
+    linkClient.setCertificate(EGO_LINK_CLIENT_CERT);
+    linkClient.setPrivateKey(EGO_LINK_CLIENT_KEY);
+    linkClient.setHandshakeTimeout(8);
+    if (linkClient.connect(linkHost, linkPort)) {
+      linkBackoff.recordSuccess();
+      linkFramer.reset();
+      ++linkConnects;
+      Serial.print("[LINK] connected ");
+      Serial.print(linkHost);
+      Serial.print(":");
+      Serial.println(linkPort);
+      linkClient.print("HELLO EGO_ONE ");
+      linkClient.println(FIRMWARE_VERSION);
+    } else {
+      ++linkFailures;
+      linkBackoff.recordFailure(now);
+      linkClient.stop();
+      Serial.printf("[LINK] connect failed (%u), retrying in %u ms\n",
+                    (unsigned)linkFailures, (unsigned)linkBackoff.nextDelayMs());
+    }
+    return;
+  }
+
+  // Bounded per pass so a chatty host cannot starve the face.
+  uint8_t chunk[64];
+  for (uint8_t pass = 0; pass < 4; ++pass) {
+    size_t got = 0;
+    while (got < sizeof(chunk) && linkClient.available() > 0) {
+      chunk[got++] = (uint8_t)linkClient.read();
+    }
+    if (got == 0) break;
+    linkFramer.feed(chunk, got, linkLineSink, nullptr);
   }
 }
 

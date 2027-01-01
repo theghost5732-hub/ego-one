@@ -46,6 +46,8 @@ import urllib.request
 from collections import deque
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import link_tls
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]          # dashboard/
@@ -567,6 +569,10 @@ class Bridge:
 
         # Every /api request needs this token; it lives in a 0600 file.
         self.api_token, self.token_generated = load_api_token(getattr(args, "api_token", None))
+        # EGO-SEC-004: the TLS control link. Off unless --link is given, because
+        # it needs a CA and a server certificate that only the owner can make
+        # (dashboard/tools/gen_link_certs.py).
+        self.link = None
         extra_hosts = {str(h).strip().lower() for h in (getattr(args, "provider_host", None) or [])}
         self.allowed_provider_hosts = set(DEFAULT_PROVIDER_HOSTS) | extra_hosts
         # The Host header and Origin must name this machine, which stops DNS
@@ -1162,6 +1168,7 @@ class Bridge:
                     "ip": self.robot_ip,
                     "udp_port": self.udp_port,
                     "token_set": bool(self.token),
+                    "link": (self.link.snapshot() if self.link else {"listening": False}),
                     "online": online,
                     "last_pong_age_s": round(now - self.last_pong, 1) if self.last_pong else None,
                     "rtt_ms": self.rtt_ms,
@@ -1396,6 +1403,18 @@ class Handler(BaseHTTPRequestHandler):
             if not self._guard("POST"):
                 return
             body = self._body()
+            if path == "/api/link/send":
+                if not b.link or not b.link.connections():
+                    return self._json({"ok": False, "error": "no robot on the link"}, 409)
+                command = str(body.get("command", "")).strip()
+                if not command or len(command) > 150:
+                    return self._error("command must be 1..150 characters")
+                # Same AUTH2 envelope as the UDP path: TLS protects the transport,
+                # the pairing token still authorizes the command.
+                framed = b._frame(command) if b.token else command
+                sent = b.link.send_all(framed)
+                b.log.add("link", f"sent {command!r} to {sent} robot(s)", "info")
+                return self._json({"ok": sent > 0, "sent": sent})
             if path == "/api/command":
                 cmd = body.get("command", "")
                 transport = (body.get("transport") or "udp").lower()
@@ -1544,11 +1563,33 @@ class Handler(BaseHTTPRequestHandler):
 # ------------------------------------------------------------------------ main
 
 
+def _on_link_line(bridge, connection, line):
+    """A line arrived from a robot over the TLS link: log it, and answer PING.
+
+    The device sends unsolicited status JSON and the answers to commands sent
+    with /api/link/send. Nothing here executes the line: the device is the one
+    that authorizes commands, and the host is the one that sends them.
+    """
+    bridge.log.add("link", f"{connection.peer_name}: {line[:200]}", "info")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="EGO One host bridge + dashboard")
     ap.add_argument("--robot", help="robot IPv4 address (or use discovery in the dashboard)")
     ap.add_argument("--udp-port", type=int, default=DEFAULT_UDP_PORT)
     ap.add_argument("--speaker-udp-port", type=int, default=4211)
+    ap.add_argument("--link", action="store_true",
+                    help="also accept TLS control links from robots (needs --link-ca, "
+                         "--link-cert and --link-key; see docs/control-link.md)")
+    ap.add_argument("--link-bind", default="0.0.0.0",
+                    help="address the TLS control link listens on (default 0.0.0.0)")
+    ap.add_argument("--link-port", type=int, default=4243,
+                    help="port for the TLS control link (default 4243)")
+    ap.add_argument("--link-ca", help="CA that signs the robot certificates")
+    ap.add_argument("--link-cert", help="this bridge's TLS certificate")
+    ap.add_argument("--link-key", help="this bridge's TLS private key")
+    ap.add_argument("--link-max-clients", type=int, default=4,
+                    help="how many robots may hold a link at once (default 4)")
     ap.add_argument("--token", help="pairing token; commands are sent as 'AUTH <token> <command>'")
     ap.add_argument("--serial", help="serial port for full telemetry and Wi-Fi setup (e.g. COM5, /dev/ttyUSB0)")
     ap.add_argument("--bind", default="127.0.0.1", help="HTTP bind address (0.0.0.0 to open the dashboard to your LAN)")
@@ -1575,6 +1616,22 @@ def main(argv=None):
     if args.mqtt_host:
         bridge.start_mqtt(args.mqtt_host, args.mqtt_port, args.mqtt_user, args.mqtt_pass,
                           not args.mqtt_plain, args.mqtt_insecure, args.mqtt_ca)
+
+    if args.link:
+        if not (args.link_ca and args.link_cert and args.link_key):
+            raise SystemExit("--link needs --link-ca, --link-cert and --link-key "
+                             "(python3 dashboard/tools/gen_link_certs.py makes them)")
+        bridge.link = link_tls.LinkServer(
+            args.link_bind, args.link_port, args.link_ca, args.link_cert, args.link_key,
+            on_line=lambda connection, line: _on_link_line(bridge, connection, line),
+            on_connect=lambda connection: bridge.log.add(
+                "link", f"{connection.peer_name} connected from {connection.address[0]}", "info"),
+            on_disconnect=lambda connection: bridge.log.add(
+                "link", f"{connection.peer_name} disconnected", "info"),
+            max_connections=args.link_max_clients,
+        )
+        bridge.link.start()
+        bridge.log.add("link", f"listening on {args.link_bind}:{bridge.link.port} (mutual TLS)", "info")
 
     Handler.bridge = bridge
     httpd = ThreadingHTTPServer((args.bind, args.http_port), Handler)
