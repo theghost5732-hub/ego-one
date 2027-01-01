@@ -121,6 +121,7 @@
 #include "ego_ws.h"
 #include "ego_link.h"
 #include "ego_serial.h"
+#include "ego_nvs.h"
 
 #if __has_include("secrets.h")
 #include "secrets.h"
@@ -288,6 +289,34 @@ ego::pairing::Manager pairing;
 static ego::auth::SourceLimiter udpLimiter;
 // EGO-SEC-006: the sensitive half of the USB console needs the pairing token.
 ego::serial::Guard serialGuard;
+// EGO-SEC-008: the replay floors and the boot epoch live in two alternating
+// records, so a power cut in the middle of a write cannot roll either back.
+ego::nvs::DualSlotStore durableState;
+uint32_t egoBootEpoch = 0;
+
+static bool egoWriteDurableSlot(void* context, uint8_t slot, const uint8_t* data,
+                                size_t length) {
+  (void)context;
+  Preferences prefs;
+  if (!prefs.begin("ego-state", false)) return false;
+  const char* key = (slot == 0) ? "slotA" : "slotB";
+  const size_t written = prefs.putBytes(key, data, length);
+  prefs.end();
+  return written == length;
+}
+
+// One record holds "<epoch>|<client:nonce,...>", the same floors text
+// LanAuth::exportFloors produces.
+static void egoSaveDurableState() {
+  char floors[80];
+  const size_t floorsLength = lanAuth.exportFloors(floors, sizeof(floors));
+  char payload[ego::nvs::kPayloadMax];
+  const int length = snprintf(payload, sizeof(payload), "%lu|%s",
+                              (unsigned long)egoBootEpoch,
+                              floorsLength > 0 ? floors : "");
+  if (length <= 0 || (size_t)length >= sizeof(payload)) return;
+  durableState.save(egoWriteDurableSlot, nullptr, payload, (size_t)length);
+}
 static ego::auth::SourceLimiter wsLimiter;
 // Media and speaker frames are authenticated with a key derived from the
 // pairing token and this boot id, so an IP address is no longer an identity and
@@ -485,6 +514,16 @@ static void egoOtaRun(const char* url);
 // same code path instead of a copy of it.
 static uint32_t acceptedSinceSave = 0;
 static void egoPersistNonceFloor(uint32_t now) {
+  // v1.7.0 (EGO-SEC-008): every accepted command is saved, not every 64th. The
+  // two-slot record makes the write cheap enough and the window one command wide
+  // instead of 64. nonceSaveDue() stays in ego_auth for the tests that measure
+  // the old bound; the firmware no longer relies on it.
+  (void)now;
+  if (acceptedSinceSave == 0) return;
+  egoSaveDurableState();
+  lastNonceSaveAt = now;
+  acceptedSinceSave = 0;
+  return;
   if (!ego::auth::nonceSaveDue(acceptedSinceSave, now, lastNonceSaveAt)) return;
   char floors[96];
   const size_t length = lanAuth.exportFloors(floors, sizeof(floors));
@@ -1402,6 +1441,8 @@ void processHostCommand(const char* command) {
         for (int shift = 28; shift >= 0; shift -= 4) {
           udp.print("0123456789abcdef"[(egoBootId >> shift) & 0x0F]);
         }
+        udp.print(" EPOCH=");
+        udp.print((unsigned long)egoBootEpoch);
         udp.endPacket();
       }
     }
@@ -2706,6 +2747,7 @@ static void egoDispatch(const ego::Command& cmd) {
     writer.key("ip"); writer.string(WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString().c_str() : "");
     writer.key("mic"); writer.boolean(audioCaptureEnabled);
     writer.key("spk"); writer.boolean(speakerStreamActive);
+    writer.key("boot_epoch"); writer.number((long)egoBootEpoch);
     writer.key("flash_enc"); writer.boolean(esp_flash_encryption_enabled());
     writer.key("secure_boot"); writer.boolean(esp_secure_boot_enabled());
     writer.key("audio_session"); writer.boolean(audioSession.ready());
@@ -3865,6 +3907,41 @@ void setup() {
   const String storedFloors = preferences.getString("floors", "");
   const uint32_t storedNonce = preferences.getUInt("nonce", 0);   // v1.5.1 key
   preferences.end();
+  // EGO-SEC-008: recover the two-slot record (boot epoch + replay floors). The
+  // record is the authority when it verifies; the old "floors" string is the
+  // migration path for a device that has never written one.
+  {
+    uint8_t slotA[ego::nvs::kRecordMax];
+    uint8_t slotB[ego::nvs::kRecordMax];
+    Preferences statePrefs;
+    size_t aLength = 0;
+    size_t bLength = 0;
+    if (statePrefs.begin("ego-state", true)) {
+      aLength = statePrefs.getBytes("slotA", slotA, sizeof(slotA));
+      bLength = statePrefs.getBytes("slotB", slotB, sizeof(slotB));
+      statePrefs.end();
+    }
+    if (durableState.recover(slotA, aLength, slotB, bLength)) {
+      const char* payload = (const char*)durableState.record().payload;
+      const size_t payloadLength = durableState.record().length;
+      char text[ego::nvs::kPayloadMax + 1];
+      const size_t copy = payloadLength < sizeof(text) - 1 ? payloadLength : sizeof(text) - 1;
+      memcpy(text, payload, copy);
+      text[copy] = '\0';
+      char* bar = strchr(text, '|');
+      if (bar != nullptr) {
+        *bar = '\0';
+        const unsigned long storedEpoch = strtoul(text, nullptr, 10);
+        egoBootEpoch = (uint32_t)storedEpoch;
+        if (bar[1] != '\0' && storedFloors.length() == 0) {
+          lanAuth.importFloors(bar + 1);
+        }
+      }
+    }
+  }
+  // One boot, one epoch. It only ever goes up, so a command captured before a
+  // reboot cannot be replayed after it once the MAC binds to it.
+  ++egoBootEpoch;
   if (storedToken.length() == 32 && lanAuth.setToken(storedToken.c_str())) {
     strncpy(pairToken, storedToken.c_str(), sizeof(pairToken) - 1);
     pairToken[32] = '\0';
@@ -3879,11 +3956,13 @@ void setup() {
     // display and speaker frames from the host without re-pairing first.
     egoStreamRefresh();
     Serial.println("[AUTH] paired token restored from NVS");
+    egoSaveDurableState();
   } else {
     pairToken[0] = '\0';
     mediaStream.clear();
     speakerStream.clear();
     Serial.println("[AUTH] not paired: send PAIR START, then PAIR CONFIRM <code from the display>");
+    egoSaveDurableState();
   }
   // Security event log. Keyed by the pairing token: an edited log cannot be
   // made to verify without it. An unpaired device has no key yet, so it records
