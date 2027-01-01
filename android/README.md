@@ -73,3 +73,18 @@ panels show their "needs the bridge" state instead of pretending.
 * **Not verified:** the APK has not been installed on a real phone or emulator. There
   was no device and no KVM in the build environment, so installation, the WebView
   rendering on Android, and UDP from the phone to the robot are untested on hardware.
+
+## Signing
+
+The debug APK under `android/dist/` is signed with the Android debug key: it is
+a development artifact and proves nothing. A release build needs the real
+keystore, which lives outside this repository:
+
+    ./android/tools/make_release_keystore.sh ~/.ego-keys
+    cp android/keystore.properties.example android/keystore.properties   # then fill it in
+    cd android && ./gradlew assembleRelease
+
+`android/app/build.gradle` fails a release build that has no key configured
+rather than falling back to the debug key. The fingerprint to check with
+`apksigner verify --print-certs`, and what losing the key costs, are in
+`docs/release-signing.md`.
