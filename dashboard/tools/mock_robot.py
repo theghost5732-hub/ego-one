@@ -113,7 +113,7 @@ class MockRobot:
         key = hmac.new(self.token.encode(), self.boot_id.to_bytes(4, "big"),
                        hashlib.sha256).digest()
         return hmac.new(key, counter.to_bytes(4, "big") + bytes(payload),
-                        hashlib.sha256).digest()[:8]
+                        hashlib.sha256).digest()[:16]
 
     # ------------------------------------------------------------------- loop
     def _note(self, line):

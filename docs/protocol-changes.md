@@ -211,3 +211,35 @@ bridge with the firmware. `dashboard/server/ego_bridge.py` and
 `dashboard/tools/mock_robot.py` implement the new rule, and
 `tests/attack_round2.cpp` checks that a flipped byte anywhere in a frame is
 refused.
+
+## v1.7.0 — the tag grows to 16 bytes
+
+`ego::stream::kTagLength` is now 16 instead of 8 (EGO-SEC-007). The tag is still
+`HMAC-SHA256(key, counter || header || payload)`, still keyed from the pairing
+token and the boot id; only the truncation changed.
+
+- A media frame is 1045 bytes instead of 1037, a speaker packet carries 8 more
+  bytes (336 -> 344 for 320 samples).
+- **The CPU cost does not change.** HMAC-SHA256 produces a full 32-byte digest
+  either way; truncating to 16 instead of 8 is a `memcpy` difference, so the
+  measured 53 us per 1024-byte media frame on a PC stays the same.
+- 64 bits was a birthday bound of 2^32 frames. At 30 fps that is about four and a
+  half years of continuous traffic, but a LAN attacker only needs one forgery to
+  draw on the display or talk through the speaker, and 128 bits removes the
+  question entirely.
+- Both ends moved together: `dashboard/server/ego_bridge.py`
+  (`STREAM_TAG_BYTES`), `dashboard/tools/mock_robot.py` and the interop test. A
+  v1.6.0 host and a v1.7.0 device refuse each other's frames, which is the safe
+  direction to fail.
+
+## v1.7.0 — the microphone stream is encrypted
+
+New magic: `EGA2` (device to host) and `EGS2` (host to device), with an
+`AUDIO OPEN` / `AUDIOKEY` handshake. See `docs/security-audio.md`. A v1.6.0
+`EGA1` packet is refused: the magic differs, so an old host fails closed rather
+than streaming plaintext.
+
+## v1.7.0 — the TLS control link
+
+`LINK ON <host> <port>` opens a mutual-TLS control channel to the bridge. See
+`docs/control-link.md`. The UDP channel still works; nothing about it changed.

@@ -133,7 +133,7 @@ DEFAULT_UDP_PORT = 4210
 # The device authenticates every display frame and speaker packet with a tag
 # derived from the robot token and the boot id it advertises in PONG. An IP
 # address is not an identity, so the frame itself has to carry proof.
-STREAM_TAG_BYTES = 8
+STREAM_TAG_BYTES = 16   # v1.7.0: was 8 (EGO-SEC-007)
 MEDIA_PAYLOAD_BYTES = 1024
 
 
