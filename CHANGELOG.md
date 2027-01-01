@@ -15,6 +15,12 @@
   mode 04 (clear codes) behind `OBD CLEAR` + `OBD CLEAR CONFIRM` within 60 s.
   `ATWM`, `ATSW`, `ATMA`, `ATSH` and `ATPP` are refused by name. `docs/obd.md`
   has the wiring, the command list and the PID table.
+- **The bridge reads the car too.** `dashboard/server/obd.py` takes the PID and
+  DTC tables out of the firmware source rather than keeping a copy, decodes
+  `OBD STATUS` into values with units, ages and range flags, keeps a rolling
+  JSONL of the drive, and answers `GET /api/obd` and `POST /api/obd/command`
+  (including the two-step `CLEAR_ARM` / `CLEAR_CONFIRM`). An OBD reply is routed
+  away from the router telemetry, so the two JSON shapes cannot be confused.
 
 - **The device now keeps a tamper-evident record of what happened to it.**
   `AUDIT` prints the last 24 security events (failed and locked-out commands with

@@ -119,6 +119,12 @@ except ImportError:                                     # run from another cwd
     _sys.path.insert(0, str(Path(__file__).resolve().parent))
     from mqtt_client import MqttClient
 
+try:
+    from obd import ObdState, ObdLog, Tables, load_tables
+except ImportError:                                     # run from another cwd
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from obd import ObdState, ObdLog, Tables, load_tables
+
 DEFAULT_UDP_PORT = 4210
 
 # ---------------------------------------------------------- stream sealing
@@ -532,6 +538,16 @@ class Bridge:
         # with JSON, it lands here and shows up in the dashboard unchanged.
         self.status = {}
         self.status_at = 0.0
+        # OBD: the PID and DTC tables come out of the firmware source, so the
+        # dashboard can never describe a PID the robot does not read.
+        try:
+            self.obd_tables = load_tables()
+        except OSError:
+            # A bridge installed without the firmware source still has to start:
+            # it keeps the state, but it cannot describe a PID it cannot read.
+            self.obd_tables = Tables({}, {}, "unavailable")
+        self.obd = ObdState(self.obd_tables)
+        self.obd_log = ObdLog(CONFIG.parent / "obd.jsonl" if CONFIG else None)
         self.mqtt = None
         self.mqtt_device = None
         self.mqtt_cmd_topic = None
@@ -737,9 +753,31 @@ class Bridge:
                 self._parse_pong(text, rtt)
                 self.log.add("udp", f"← {text}  ({round(rtt*1000,1)} ms)", "rx")
                 return self.pong
-            if text.startswith("{") or text.startswith("STATUS "):
+            if text.startswith("{"):
+                if self._parse_obd_reply(text):
+                    continue
                 self._parse_status(text)
+            elif text.startswith("STATUS "):
+                self._parse_status(text)
+            elif text.startswith("OK {"):
+                self._parse_obd_reply(text[3:])
         return None
+
+    def _parse_obd_reply(self, text):
+        """Takes an OBD STATUS reply (state + pids) and keeps it out of telemetry."""
+        try:
+            data = json.loads(text)
+        except Exception:
+            return False
+        if not isinstance(data, dict):
+            return False
+        if "pids" not in data:
+            return False
+        if not self.obd.ingest_status(data):
+            return False
+        self.obd_log.record(self.obd.snapshot())
+        self.log.add("obd", f"← OBD {data.get('state')} pids={len(data.get('pids') or [])}", "rx")
+        return True
 
     def _parse_status(self, text):
         """A STATUS reply is optional in firmware v0.9.0; accept it if it appears."""
@@ -850,6 +888,15 @@ class Bridge:
             with self.lock:
                 self.info["expression"] = line.split("]", 1)[1].strip().split(" ")[0]
                 self.info_at = time.time()
+        elif line.startswith("[OBD] dtc "):
+            # "[OBD] dtc P0133 - oxygen sensor slow response, bank 1 sensor 1"
+            rest = line[len("[OBD] dtc "):].strip()
+            code = rest.split(" ", 1)[0].upper()
+            if code:
+                self.obd.ingest_dtcs([code])
+                self.log.add("obd", f"dtc {code}", "rx")
+        elif line.startswith("OK {"):
+            self._parse_obd_reply(line[3:])
 
     def _serial_info_poll(self):
         link = self.serial
@@ -1122,6 +1169,7 @@ class Bridge:
                     "status_age_s": round(now - self.status_at, 1) if self.status_at else None,
                     "info_age_s": info_age,
                 },
+                "obd": self.obd.snapshot(),
                 "mqtt": self.mqtt.state() if self.mqtt else {"enabled": False},
                 "mqtt_device": self.mqtt_device,
                 "mqtt_cmd_topic": self.mqtt_cmd_topic,
@@ -1286,6 +1334,9 @@ class Handler(BaseHTTPRequestHandler):
                         if pair.startswith("after="):
                             after = int(pair.split("=", 1)[1] or 0)
                 return self._json({"logs": b.log.tail(after), "seq": b.log.seq})
+            if path == "/api/obd":
+                return self._json({"ok": True, "obd": b.obd.snapshot(),
+                                   "history": b.obd_log.tail(240)})
             if path == "/api/mqtt/state":
                 return self._json({"ok": True, "mqtt": b.mqtt.state() if b.mqtt else {"enabled": False},
                                    "device": b.mqtt_device,
@@ -1352,6 +1403,39 @@ class Handler(BaseHTTPRequestHandler):
                     return self._error("command required")
                 topic = b.mqtt_publish_command(cmd)
                 return self._json({"ok": True, "topic": topic, "sent": cmd})
+            if path == "/api/obd/command":
+                # The same relay as /api/command, with the OBD vocabulary checked
+                # here so the UI cannot send anything the firmware would refuse.
+                action = (body.get("action") or "").strip().upper()
+                allowed = {
+                    "START": "OBD START",
+                    "STOP": "OBD STOP",
+                    "POLL_ON": "OBD POLL ON",
+                    "POLL_OFF": "OBD POLL OFF",
+                    "STATUS": "OBD STATUS",
+                    "MONITOR": "OBD MONITOR",
+                    "DTC_STORED": "OBD DTC STORED",
+                    "DTC_PENDING": "OBD DTC PENDING",
+                    "DTC_PERMANENT": "OBD DTC PERMANENT",
+                    "CLEAR_ARM": "OBD CLEAR",
+                }
+                if action == "CLEAR_CONFIRM":
+                    # Clearing codes is the only write to the car's bus. The two
+                    # steps stay two steps: the UI arms, then confirms.
+                    if not body.get("confirm"):
+                        return self._error("clear needs confirm: true", 400)
+                    command = "OBD CLEAR CONFIRM"
+                elif action in allowed:
+                    command = allowed[action]
+                else:
+                    return self._error("unknown obd action", 400)
+                transport = (body.get("transport") or "udp").lower()
+                if transport not in ("udp", "mqtt"):
+                    return self._error("transport must be udp or mqtt")
+                sent = b.send_command(command, transport=transport)
+                b.log.add("obd", f"→ {command}", "tx")
+                return self._json({"ok": True, "sent": sent, "command": command,
+                                   "transport": transport})
             if path == "/api/commands":
                 results = []
                 for cmd in body.get("commands", [])[:20]:
