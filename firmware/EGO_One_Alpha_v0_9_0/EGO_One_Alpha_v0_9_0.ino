@@ -120,6 +120,7 @@
 #include "ego_mqtt.h"
 #include "ego_ws.h"
 #include "ego_link.h"
+#include "ego_serial.h"
 
 #if __has_include("secrets.h")
 #include "secrets.h"
@@ -285,6 +286,8 @@ ego::pairing::Manager pairing;
 // on the LAN must not lock the owner out of their own robot. LanAuth's own
 // global lockout is disabled below; these three tables do the work.
 static ego::auth::SourceLimiter udpLimiter;
+// EGO-SEC-006: the sensitive half of the USB console needs the pairing token.
+ego::serial::Guard serialGuard;
 static ego::auth::SourceLimiter wsLimiter;
 // Media and speaker frames are authenticated with a key derived from the
 // pairing token and this boot id, so an IP address is no longer an identity and
@@ -1450,6 +1453,7 @@ void processHostCommand(const char* command) {
   Serial.println("AUDIO OPEN <32 hex> (opens the encrypted microphone session) | AUDIOBENCH [n]");
   Serial.println("SECURE (reports flash encryption, secure boot and NVS encryption state)");
   Serial.println("LINK ON <host> <port> | LINK OFF | LINK STATUS (mutual TLS control link)");
+  Serial.println("SERIAL AUTH <token> | SERIAL LOCK | SERIAL STATUS (unlock the sensitive console commands)");
     Serial.println("TTS START | TTS END | TTS ABORT (speaker UDP port 4211)");
     Serial.println("SECURITY ON/OFF/STATUS/RESET | SECURITY THRESHOLD <1-100>");
   Serial.println("ROUTER LIST|ADD <id> <model> <key 0/1> <avail 0/1>|SELECT <id> [model]|ASK <text>|DELTA <text>|DONE|ERROR [msg]|FAILOVER|STATUS");
@@ -1539,6 +1543,37 @@ void processUdpCommand(const char* command, const IPAddress& sender) {
 static uint32_t factoryResetArmedAt = 0;
 
 void processSerialCommand(const char* command) {
+  // EGO-SEC-006: WIFI, TOKEN, PAIRFORGET, FACTORY, AUDIOHOST, OTA, LINK, MQTT,
+  // WS and the rest of the identity-changing commands need an unlocked console.
+  // PING, STATUS, INFO, FACE and the other diagnostics stay open so a locked
+  // device can still be inspected.
+  {
+    const ego::serial::Decision decision = serialGuard.check(command, pairToken, millis());
+    if (decision == ego::serial::Decision::HANDLED) {
+      if (strncmp(command, "SERIAL AUTH", 11) == 0) {
+        Serial.printf("OK serial unlocked for %u s\n",
+                      (unsigned)(ego::serial::kWindowMs / 1000UL));
+      } else if (strncmp(command, "SERIAL STATUS", 13) == 0) {
+        Serial.printf("[SERIAL] locked=%d left_s=%u failures=%u refused=%u unlocks=%u\n",
+                      serialGuard.unlocked(millis()) ? 0 : 1,
+                      (unsigned)serialGuard.secondsLeft(millis()),
+                      (unsigned)serialGuard.failures(), (unsigned)serialGuard.refused(),
+                      (unsigned)serialGuard.unlocks());
+      } else {
+        Serial.println("OK serial locked");
+      }
+      return;
+    }
+    if (decision == ego::serial::Decision::LOCKED_OUT) {
+      Serial.println("ERR serial locked out after wrong tokens; wait 30 s");
+      return;
+    }
+    if (decision == ego::serial::Decision::NEEDS_TOKEN) {
+      Serial.println("ERR serial locked: send SERIAL AUTH <pairing token> first");
+      return;
+    }
+  }
+
   // Serial is physical access, so a pasted network envelope is accepted here as
   // a fallback for older tools: both AUTH2 and the v1.5.1 AUTH form work. This
   // is the only place the legacy form is still parsed; UDP, MQTT and WebSocket

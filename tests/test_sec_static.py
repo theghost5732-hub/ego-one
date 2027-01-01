@@ -96,8 +96,11 @@ class S37TokenNeverOnTheWire(unittest.TestCase):
 
     def test_serial_keeps_the_legacy_fallback(self):
         start = CODE.index('void processSerialCommand(const char* command) {')
-        body = CODE[start:start + 900]
+        body = CODE[start:start + 4000]
         self.assertIn('authorizeLine(command, millis(), &inner, true)', body)
+        # v1.7.0 (EGO-SEC-006): the legacy envelope only helps a console that is
+        # already unlocked; the sensitive commands need SERIAL AUTH first.
+        self.assertIn('serialGuard.check(command, pairToken, millis())', body)
 
     def test_every_network_channel_uses_auth2_only(self):
         for marker in ('[WS] command refused', '[MQTT] command refused'):
