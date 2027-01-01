@@ -1,16 +1,21 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="ar" dir="rtl">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>EGO One — car</title>
+<title>EGO One · العربية</title>
 <!--
   The dashboard's OBD screen. It is a page rather than an app on purpose: a
   tablet on the dash opens it in the browser, and the same page works on a
   phone. No build step, no dependency, no framework.
 
-  Big numbers, high contrast, dark by default (a bright screen on a windscreen
-  at night is worse than no screen), one toggle for daylight.
+  Arabic (Egyptian) is the default, right to left. The numbers and units stay
+  Latin and are isolated from the direction of the sentence, because "1726 rpm"
+  read right to left is not a number anyone should have to decode at a glance.
+  English is one tap away for anyone else in the car.
+
+  Big numbers, high contrast, dark by default: a bright screen on a windscreen
+  at night is worse than no screen. One toggle for daylight.
 -->
 <style>
   :root {
@@ -24,7 +29,7 @@
     --bad: #f87171;
     --hero: clamp(3.2rem, 11vw, 7rem);
     --big: clamp(1.6rem, 4.4vw, 2.6rem);
-    --text: clamp(0.95rem, 1.9vw, 1.15rem);
+    --text: clamp(1rem, 2vw, 1.2rem);
   }
   html[data-theme="day"] {
     --bg: #f4f6f8;
@@ -41,19 +46,22 @@
     margin: 0;
     background: var(--bg);
     color: var(--ink);
-    font: var(--text)/1.35 -apple-system, "Segoe UI", Roboto, "Noto Sans", sans-serif;
+    font: var(--text)/1.45 "Noto Sans Arabic", "Noto Naskh Arabic", "Segoe UI",
+          "Geeza Pro", Tahoma, -apple-system, Roboto, sans-serif;
     -webkit-font-smoothing: antialiased;
   }
+  /* Latin text inside an Arabic page: numbers, units and codes. */
+  .ltr { direction: ltr; unicode-bidi: isolate; font-variant-numeric: tabular-nums; }
   header {
     display: flex; align-items: center; gap: 0.75rem;
     padding: 0.75rem 1rem; border-bottom: 1px solid var(--line);
     position: sticky; top: 0; background: var(--bg); z-index: 2;
   }
-  header h1 { font-size: var(--text); font-weight: 600; margin: 0; letter-spacing: 0.02em; }
+  header h1 { font-size: var(--text); font-weight: 600; margin: 0; letter-spacing: 0.01em; }
   .spacer { flex: 1; }
   .pill {
     border: 1px solid var(--line); border-radius: 999px;
-    padding: 0.2rem 0.7rem; font-size: 0.85em; color: var(--dim);
+    padding: 0.2rem 0.7rem; font-size: 0.85em; color: var(--dim); white-space: nowrap;
   }
   .pill.ok { color: var(--accent); border-color: var(--accent); }
   .pill.bad { color: var(--bad); border-color: var(--bad); }
@@ -63,7 +71,6 @@
     padding: 0.5rem 0.9rem; cursor: pointer;
   }
   button:active { transform: translateY(1px); }
-  button.warn { color: var(--warn); border-color: var(--warn); }
   button.danger { color: var(--bad); border-color: var(--bad); }
   main { padding: 1rem; display: grid; gap: 1rem; }
 
@@ -72,18 +79,18 @@
     background: var(--panel); border: 1px solid var(--line); border-radius: 1rem;
     padding: 0.9rem 1.1rem;
   }
-  .hero .label { color: var(--dim); font-size: 0.8em; text-transform: uppercase; letter-spacing: 0.08em; }
-  .hero .value { font-size: var(--hero); font-weight: 700; line-height: 1; font-variant-numeric: tabular-nums; }
+  .hero .label { color: var(--dim); font-size: 0.85em; }
+  .hero .value { font-size: var(--hero); font-weight: 700; line-height: 1; }
   .hero .unit { color: var(--dim); font-size: 0.9em; }
 
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(9.5rem, 1fr)); gap: 0.75rem; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr)); gap: 0.75rem; }
   .cell {
     background: var(--panel); border: 1px solid var(--line); border-radius: 0.9rem;
     padding: 0.7rem 0.85rem;
   }
-  .cell .label { color: var(--dim); font-size: 0.78em; }
-  .cell .value { font-size: var(--big); font-weight: 600; font-variant-numeric: tabular-nums; }
-  .cell .value small { font-size: 0.5em; color: var(--dim); margin-left: 0.2em; }
+  .cell .label { color: var(--dim); font-size: 0.82em; }
+  .cell .value { font-size: var(--big); font-weight: 600; }
+  .cell .value small { font-size: 0.5em; color: var(--dim); margin-inline-start: 0.25em; }
   .cell.alert { border-color: var(--bad); }
   .cell.alert .value { color: var(--bad); }
   .cell.stale { opacity: 0.45; }
@@ -96,13 +103,13 @@
   }
 
   section { background: var(--panel); border: 1px solid var(--line); border-radius: 1rem; padding: 0.9rem 1rem; }
-  section h2 { margin: 0 0 0.6rem; font-size: 0.85em; text-transform: uppercase; letter-spacing: 0.08em; color: var(--dim); }
+  section h2 { margin: 0 0 0.6rem; font-size: 0.9em; color: var(--dim); font-weight: 600; }
   .codes { display: grid; gap: 0.35rem; }
-  .code { display: flex; gap: 0.7rem; align-items: baseline; }
-  .code b { font-variant-numeric: tabular-nums; letter-spacing: 0.04em; }
+  .code { display: flex; gap: 0.7rem; align-items: baseline; flex-wrap: wrap; }
+  .code b { letter-spacing: 0.04em; }
   .code span { color: var(--dim); }
   .controls { display: flex; flex-wrap: wrap; gap: 0.5rem; }
-  .hint { color: var(--dim); font-size: 0.85em; }
+  .hint { color: var(--dim); font-size: 0.88em; margin: 0.6rem 0 0; }
 
   #gate {
     position: fixed; inset: 0; background: var(--bg);
@@ -110,7 +117,8 @@
   }
   #gate input {
     font: inherit; padding: 0.7rem 0.9rem; border-radius: 0.6rem;
-    border: 1px solid var(--line); background: var(--panel); color: var(--ink); min-width: 20rem;
+    border: 1px solid var(--line); background: var(--panel); color: var(--ink);
+    min-width: 20rem; direction: ltr;
   }
   #gate .hint { max-width: 26rem; }
   [hidden] { display: none !important; }
@@ -118,18 +126,19 @@
 </head>
 <body>
 <div id="gate" hidden>
-  <strong>Bridge token</strong>
+  <strong data-i18n="gateTitle">توكن الجسر</strong>
   <input id="gateInput" type="password" autocomplete="off" placeholder="dashboard/config/api-token">
-  <button id="gateSave">Use this token</button>
-  <p class="hint">The token lives in <code>dashboard/config/api-token</code> on the machine running the bridge. It is kept in this browser only.</p>
+  <button id="gateSave" data-i18n="gateSave">استخدم التوكن</button>
+  <p class="hint" data-i18n="gateHint">التوكن موجود في dashboard/config/api-token على الجهاز اللي شغّال عليه الجسر. بيتحفظ في المتصفح ده بس.</p>
 </div>
 
 <header>
-  <h1>EGO One · car</h1>
-  <span id="link" class="pill">connecting</span>
-  <span id="mil" class="pill" hidden>MIL</span>
-  <span id="codes" class="pill" hidden>0 codes</span>
+  <h1>EGO One · <span data-i18n="title">العربية</span></h1>
+  <span id="link" class="pill">…</span>
+  <span id="mil" class="pill" hidden data-i18n="mil">لمبة الأعطال</span>
+  <span id="codes" class="pill" hidden></span>
   <span class="spacer"></span>
+  <button id="lang" title="Language">EN</button>
   <button id="theme" title="Day or night">☾</button>
 </header>
 
@@ -138,37 +147,35 @@
 
   <div class="heroes">
     <div class="hero">
-      <div class="label">engine</div>
-      <div><span id="rpm" class="value">–</span> <span class="unit">rpm</span></div>
+      <div class="label" data-i18n="engine">لفات المحرك</div>
+      <div class="ltr"><span id="rpm" class="value">–</span> <span class="unit">rpm</span></div>
     </div>
     <div class="hero">
-      <div class="label">speed</div>
-      <div><span id="speed" class="value">–</span> <span class="unit">km/h</span></div>
+      <div class="label" data-i18n="speed">السرعة</div>
+      <div class="ltr"><span id="speed" class="value">–</span> <span class="unit">km/h</span></div>
     </div>
   </div>
 
   <div id="grid" class="grid"></div>
 
   <section>
-    <h2>Fault codes</h2>
-    <div id="codeList" class="codes"><span class="hint">no codes read yet</span></div>
+    <h2 data-i18n="faultCodes">كودات الأعطال</h2>
+    <div id="codeList" class="codes"></div>
   </section>
 
   <section>
-    <h2>Controls</h2>
+    <h2 data-i18n="controls">التحكم</h2>
     <div class="controls">
-      <button data-action="START">Start adapter</button>
-      <button data-action="POLL_ON">Live on</button>
-      <button data-action="POLL_OFF">Live off</button>
-      <button data-action="DTC_STORED">Read stored</button>
-      <button data-action="DTC_PENDING">Pending</button>
-      <button data-action="DTC_PERMANENT">Permanent</button>
-      <button data-action="MONITOR">MIL status</button>
-      <button id="clear" class="danger">Clear codes…</button>
+      <button data-action="START" data-i18n="start">تشغيل الأداة</button>
+      <button data-action="POLL_ON" data-i18n="liveOn">قراءة مستمرة</button>
+      <button data-action="POLL_OFF" data-i18n="liveOff">وقف القراءة</button>
+      <button data-action="DTC_STORED" data-i18n="stored">الأعطال المخزنة</button>
+      <button data-action="DTC_PENDING" data-i18n="pending">المعلّقة</button>
+      <button data-action="DTC_PERMANENT" data-i18n="permanent">الدائمة</button>
+      <button data-action="MONITOR" data-i18n="milStatus">حالة اللمبة</button>
+      <button id="clear" class="danger" data-i18n="clear">مسح الأعطال…</button>
     </div>
-    <p class="hint" id="controlHint">
-      Clearing erases the stored codes and the freeze frames on the car. It takes two taps and it does not fix anything.
-    </p>
+    <p class="hint" data-i18n="clearHint">المسح بيمسح الكودات والبيانات اللي العربية سجّلتها. مش بيصلّح حاجة، وبياخد دوسة تانية.</p>
   </section>
 </main>
 
@@ -177,6 +184,95 @@
   'use strict';
   var TOKEN_KEY = 'ego-bridge-token';
   var THEME_KEY = 'ego-obd-theme';
+  var LANG_KEY = 'ego-obd-lang';
+
+  var STRINGS = {
+    ar: {
+      title: 'العربية',
+      gateTitle: 'توكن الجسر', gateSave: 'استخدم التوكن',
+      gateHint: 'التوكن موجود في dashboard/config/api-token على الجهاز اللي شغّال عليه الجسر. بيتحفظ في المتصفح ده بس.',
+      mil: 'لمبة الأعطال',
+      engine: 'لفات المحرك', speed: 'السرعة',
+      faultCodes: 'كودات الأعطال', controls: 'التحكم',
+      start: 'تشغيل الأداة', liveOn: 'قراءة مستمرة', liveOff: 'وقف القراءة',
+      stored: 'الأعطال المخزنة', pending: 'المعلّقة', permanent: 'الدائمة',
+      milStatus: 'حالة اللمبة', clear: 'مسح الأعطال…', clearConfirm: 'دوس تاني للمسح',
+      clearHint: 'المسح بيمسح الكودات والبيانات اللي العربية سجّلتها. مش بيصلّح حاجة، وبياخد دوسة تانية.',
+      noCodes: 'مفيش كودات', codesReported: 'العربية بتقول فيه {n} كود — دوس «الأعطال المخزنة»',
+      noValues: 'مفيش قيم لسه — دوس «قراءة مستمرة» والأداة موصولة',
+      noDescription: 'مفيش شرح للكود ده في الجدول',
+      codesBadge: '{n} كود',
+      connecting: 'بيوصل…', tokenNeeded: 'محتاج التوكن', offline: 'الجسر مش متاح',
+      silent: 'ساكت من {n} ث', live: 'مباشر', commandFailed: 'الأمر ما وصلش',
+      clearFailed: 'المسح ما اتنفذش', outsideRange: 'بره المدى',
+      states: {
+        off: 'مقفول', init: 'بيتظبط', ready: 'جاهز', awaiting: 'مستني رد',
+        backoff: 'بيحاول تاني', failed: 'فشل', unknown: 'مش معروف'
+      }
+    },
+    en: {
+      title: 'car',
+      gateTitle: 'Bridge token', gateSave: 'Use this token',
+      gateHint: 'The token lives in dashboard/config/api-token on the machine running the bridge. It is kept in this browser only.',
+      mil: 'MIL',
+      engine: 'engine', speed: 'speed',
+      faultCodes: 'Fault codes', controls: 'Controls',
+      start: 'Start adapter', liveOn: 'Live on', liveOff: 'Live off',
+      stored: 'Read stored', pending: 'Pending', permanent: 'Permanent',
+      milStatus: 'MIL status', clear: 'Clear codes…', clearConfirm: 'Tap again to erase',
+      clearHint: 'Clearing erases the stored codes and the freeze frames on the car. It takes two taps and it does not fix anything.',
+      noCodes: 'no codes', codesReported: 'the car reports {n} code(s) — press “Read stored”',
+      noValues: 'no live values yet — press “Live on” with the adapter connected',
+      noDescription: 'no description in the bridge table',
+      codesBadge: '{n} code(s)',
+      connecting: 'connecting', tokenNeeded: 'token needed', offline: 'bridge offline',
+      silent: 'silent {n}s', live: 'live', commandFailed: 'command failed',
+      clearFailed: 'clear failed', outsideRange: 'outside',
+      states: {
+        off: 'off', init: 'starting', ready: 'ready', awaiting: 'waiting',
+        backoff: 'retrying', failed: 'failed', unknown: 'unknown'
+      }
+    }
+  };
+
+  // Sensor names in the language the screen is in. The keys are the firmware's
+  // own PID names, so a PID the firmware drops simply stops appearing.
+  var PID_NAMES = {
+    ar: {
+      rpm: 'لفات المحرك', speed: 'السرعة', coolant_temp: 'حرارة المية',
+      battery: 'البطارية', engine_load: 'حمل المحرك', throttle: 'دواسة البنزين',
+      intake_temp: 'حرارة الهوا الداخل', maf: 'تدفق الهوا', fuel_level: 'البنزين',
+      short_fuel_trim_b1: 'تصحيح البنزين القصير', long_fuel_trim_b1: 'تصحيح البنزين الطويل',
+      intake_map: 'ضغط الهوا', timing_advance: 'توقيت الشرارة',
+      run_time: 'وقت التشغيل', distance_with_mil: 'مسافة العطل',
+      baro: 'الضغط الجوي', ambient_temp: 'حرارة الجو', oil_temp: 'حرارة الزيت'
+    },
+    en: {}
+  };
+
+  // The fault codes the firmware can name, in Egyptian Arabic. Anything else
+  // shows its code and says the description is not in the table.
+  var DTC_NAMES = {
+    P0100: 'حساس تدفق الهوا', P0101: 'قراءة حساس الهوا بره المدى',
+    P0102: 'إشارة حساس الهوا ضعيفة', P0110: 'حساس حرارة الهوا الداخل',
+    P0113: 'حساس حرارة الهوا عالي', P0117: 'حساس حرارة المية منخفض',
+    P0118: 'حساس حرارة المية عالي', P0120: 'حساس دواسة البنزين',
+    P0121: 'دواسة البنزين بره المدى', P0128: 'المية مش بتسخن لدرجة الترموستات',
+    P0130: 'حساس الأكسجين (بنك 1 حساس 1)', P0133: 'حساس الأكسجين بطيء في الرد',
+    P0135: 'سخّان حساس الأكسجين', P0171: 'الخليط فقير (هوا زيادة)',
+    P0172: 'الخليط غني (بنزين زيادة)', P0300: 'تهريب اشتعال في أكتر من سلندر',
+    P0301: 'تهريب اشتعال سلندر 1', P0302: 'تهريب اشتعال سلندر 2',
+    P0303: 'تهريب اشتعال سلندر 3', P0304: 'تهريب اشتعال سلندر 4',
+    P0325: 'حساس الطقطقة (Knock)', P0335: 'حساس الكرنك', P0340: 'حساس الكام',
+    P0401: 'إعادة تدوير العادم ضعيفة (EGR)', P0420: 'الكتاليزر مش شغال بكفاءة (بنك 1)',
+    P0430: 'الكتاليزر مش شغال بكفاءة (بنك 2)', P0442: 'تسريب صغير في نظام البخار',
+    P0455: 'تسريب كبير في نظام البخار', P0500: 'حساس سرعة العربية',
+    P0505: 'نظام التحكم في السلانسيه', P0562: 'فولت الكهربا منخفض',
+    P0563: 'فولت الكهربا عالي', P0700: 'نظام الفتيس',
+    U0100: 'انقطاع الاتصال بكمبيوتر المحرك', U0121: 'انقطاع الاتصال بكمبيوتر الـABS',
+    B0001: 'كود جسم — خاص بالشركة المصنعة', C0035: 'حساس سرعة عجلة أمامي شمال'
+  };
+
   var gate = document.getElementById('gate');
   var gateInput = document.getElementById('gateInput');
   var link = document.getElementById('link');
@@ -191,19 +287,62 @@
   var last = null;
   var clearArmedUntil = 0;
 
-  function token() { return localStorage.getItem(TOKEN_KEY) || ''; }
+  function lang() { return localStorage.getItem(LANG_KEY) || 'ar'; }
+  function t(key) { return (STRINGS[lang()] || STRINGS.ar)[key] || key; }
+  function fill(key, vars) {
+    var text = t(key);
+    Object.keys(vars || {}).forEach(function (name) {
+      text = text.replace('{' + name + '}', vars[name]);
+    });
+    return text;
+  }
+  function stateName(state) {
+    var states = (STRINGS[lang()] || STRINGS.ar).states || {};
+    return states[state] || state;
+  }
+  function pidName(name) {
+    var map = PID_NAMES[lang()] || {};
+    return map[name] || name.replace(/_/g, ' ');
+  }
+  function dtcText(code, fallback) {
+    if (lang() === 'ar') {
+      var arabic = DTC_NAMES[code];
+      if (arabic) return arabic;
+      return t('noDescription');
+    }
+    return fallback || t('noDescription');
+  }
+
+  function applyLanguage() {
+    var value = lang();
+    document.documentElement.lang = value;
+    document.documentElement.dir = value === 'ar' ? 'rtl' : 'ltr';
+    document.title = 'EGO One · ' + t('title');
+    document.getElementById('lang').textContent = value === 'ar' ? 'EN' : 'ع';
+    document.querySelectorAll('[data-i18n]').forEach(function (el) {
+      el.textContent = t(el.getAttribute('data-i18n'));
+    });
+    clearButton.textContent = Date.now() < clearArmedUntil ? t('clearConfirm') : t('clear');
+    if (last) render(last);
+  }
+
+  document.getElementById('lang').addEventListener('click', function () {
+    localStorage.setItem(LANG_KEY, lang() === 'ar' ? 'en' : 'ar');
+    applyLanguage();
+  });
 
   function theme(value) {
     if (value) localStorage.setItem(THEME_KEY, value);
-    document.documentElement.setAttribute('data-theme', localStorage.getItem(THEME_KEY) || 'night');
-    document.getElementById('theme').textContent = (localStorage.getItem(THEME_KEY) || 'night') === 'night' ? '☾' : '☀';
+    var current = localStorage.getItem(THEME_KEY) || 'night';
+    document.documentElement.setAttribute('data-theme', current);
+    document.getElementById('theme').textContent = current === 'night' ? '☾' : '☀';
   }
-  theme();
 
   document.getElementById('theme').addEventListener('click', function () {
     theme((localStorage.getItem(THEME_KEY) || 'night') === 'night' ? 'day' : 'night');
   });
 
+  function token() { return localStorage.getItem(TOKEN_KEY) || ''; }
   gateInput.value = token();
   document.getElementById('gateSave').addEventListener('click', function () {
     localStorage.setItem(TOKEN_KEY, gateInput.value.trim());
@@ -229,13 +368,14 @@
     box.className = 'cell' + (opts && opts.alert ? ' alert' : '') + (opts && opts.stale ? ' stale' : '');
     var label = document.createElement('div');
     label.className = 'label';
-    label.textContent = name.replace(/_/g, ' ');
+    label.textContent = pidName(name);
     var val = document.createElement('div');
-    val.className = 'value';
+    val.className = 'value ltr';
     val.textContent = value;
     if (unit) {
       var small = document.createElement('small');
       small.textContent = unit;
+      small.className = 'ltr';
       val.appendChild(small);
     }
     box.appendChild(label);
@@ -250,7 +390,7 @@
     (obd.readings || []).forEach(function (r) { readings[r.name] = r; });
 
     var rpm = readings.rpm;
-    rpmEl.textContent = rpm ? Math.round(rpm.value).toLocaleString() : '–';
+    rpmEl.textContent = rpm ? Math.round(rpm.value).toLocaleString('en-US') : '–';
     var speed = readings.speed;
     speedEl.textContent = speed ? Math.round(speed.value) : '–';
 
@@ -258,7 +398,7 @@
     milBadge.className = 'pill' + (obd.mil === true ? ' bad' : '');
     var codeCount = (obd.dtcs || []).length || obd.dtc_count || 0;
     codesBadge.hidden = !codeCount;
-    codesBadge.textContent = codeCount + (codeCount === 1 ? ' code' : ' codes');
+    codesBadge.textContent = fill('codesBadge', { n: codeCount });
     codesBadge.className = 'pill' + (codeCount ? ' bad' : '');
 
     grid.innerHTML = '';
@@ -271,7 +411,7 @@
     if (!grid.children.length) {
       var empty = document.createElement('div');
       empty.className = 'hint';
-      empty.textContent = 'no live values yet — press “Live on” with the adapter connected';
+      empty.textContent = t('noValues');
       grid.appendChild(empty);
     }
 
@@ -281,7 +421,19 @@
     list.forEach(function (a) {
       var row = document.createElement('div');
       row.className = 'alert-row';
-      row.textContent = a.text;
+      // Built from the numbers, not from the bridge's English sentence, and with
+      // the numbers in their own left-to-right spans: "118 C" and "60–110" must
+      // not be reordered by the right-to-left sentence around them.
+      row.appendChild(document.createTextNode(pidName(a.name) + ': '));
+      var reading = document.createElement('span');
+      reading.className = 'ltr';
+      reading.textContent = a.value + ' ' + a.unit;
+      row.appendChild(reading);
+      row.appendChild(document.createTextNode(' — ' + t('outsideRange') + ' '));
+      var range = document.createElement('span');
+      range.className = 'ltr';
+      range.textContent = a.low + '–' + a.high;
+      row.appendChild(range);
       alerts.appendChild(row);
     });
 
@@ -290,16 +442,17 @@
     if (!codes.length) {
       var none = document.createElement('span');
       none.className = 'hint';
-      none.textContent = codeCount ? 'the car reports ' + codeCount + ' code(s); press “Read stored”' : 'no codes';
+      none.textContent = codeCount ? fill('codesReported', { n: codeCount }) : t('noCodes');
       codeList.appendChild(none);
     }
     codes.forEach(function (c) {
       var row = document.createElement('div');
       row.className = 'code';
       var b = document.createElement('b');
+      b.className = 'ltr';
       b.textContent = c.code;
       var s = document.createElement('span');
-      s.textContent = c.text || '';
+      s.textContent = dtcText(c.code, c.text);
       row.appendChild(b);
       row.appendChild(s);
       codeList.appendChild(row);
@@ -307,9 +460,9 @@
 
     var age = obd.updated_age_s;
     var state = obd.state || 'unknown';
-    if (age === null || age === undefined) setLink(state, '');
-    else if (age > 15) setLink(state + ' · silent ' + Math.round(age) + 's', 'bad');
-    else setLink(state + (obd.streaming ? ' · live' : ''), 'ok');
+    if (age === null || age === undefined) setLink(stateName(state), '');
+    else if (age > 15) setLink(stateName(state) + ' · ' + fill('silent', { n: Math.round(age) }), 'bad');
+    else setLink(stateName(state) + (obd.streaming ? ' · ' + t('live') : ''), 'ok');
   }
 
   function refresh() {
@@ -322,7 +475,7 @@
       })
       .then(function (body) { render(body.obd); })
       .catch(function (err) {
-        setLink(err.message === 'unauthorized' ? 'token needed' : 'bridge offline', 'bad');
+        setLink(err.message === 'unauthorized' ? t('tokenNeeded') : t('offline'), 'bad');
       });
   }
 
@@ -340,7 +493,7 @@
       var action = button.getAttribute('data-action');
       button.disabled = true;
       send(action)
-        .catch(function () { setLink('command failed', 'bad'); })
+        .catch(function () { setLink(t('commandFailed'), 'bad'); })
         .then(function () {
           button.disabled = false;
           setTimeout(refresh, 400);
@@ -353,22 +506,20 @@
     var now = Date.now();
     if (now < clearArmedUntil) {
       clearArmedUntil = 0;
-      clearButton.textContent = 'Clear codes…';
-      clearButton.className = 'danger';
-      send('CLEAR_CONFIRM', { confirm: true }).catch(function () { setLink('clear failed', 'bad'); });
+      clearButton.textContent = t('clear');
+      send('CLEAR_CONFIRM', { confirm: true }).catch(function () { setLink(t('clearFailed'), 'bad'); });
       return;
     }
     clearArmedUntil = now + 10000;
-    clearButton.textContent = 'Tap again to erase';
-    clearButton.className = 'danger';
-    send('CLEAR_ARM').catch(function () { setLink('arm failed', 'bad'); });
+    clearButton.textContent = t('clearConfirm');
+    send('CLEAR_ARM').catch(function () { setLink(t('clearFailed'), 'bad'); });
     setTimeout(function () {
-      if (Date.now() >= clearArmedUntil) {
-        clearButton.textContent = 'Clear codes…';
-      }
+      if (Date.now() >= clearArmedUntil) clearButton.textContent = t('clear');
     }, 10200);
   });
 
+  theme();
+  applyLanguage();
   refresh();
   setInterval(refresh, 1000);
 })();

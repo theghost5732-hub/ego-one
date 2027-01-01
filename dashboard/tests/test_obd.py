@@ -214,3 +214,43 @@ class BridgeHookTests(unittest.TestCase):
     def test_garbage_is_not_obd(self):
         self.assertFalse(self.bridge._parse_obd_reply("not json"))
         self.assertFalse(self.bridge._parse_obd_reply("[]"))
+
+
+class PageCoverageTests(unittest.TestCase):
+    """The screen must name every PID and every code the bridge can describe.
+
+    The Arabic names live in the page, the tables live in the firmware. This is
+    the check that keeps a new PID or a new fault code from silently showing up
+    as an English identifier on an Arabic screen.
+    """
+
+    PAGE = Path(__file__).resolve().parents[1] / "web" / "obd.html"
+
+    def setUp(self):
+        import re
+
+        self.html = self.PAGE.read_text(encoding="utf-8")
+        self.tables = obd.load_tables()
+        ar_block = re.search(r"var PID_NAMES = \{\s*ar: \{(.*?)\n    \},", self.html, re.S)
+        self.assertIsNotNone(ar_block, "PID_NAMES.ar not found in obd.html")
+        self.pid_keys = set(re.findall(r"([a-z_0-9]+):\s*'", ar_block.group(1)))
+        dtc_block = re.search(r"var DTC_NAMES = \{(.*?)\n  \};", self.html, re.S)
+        self.assertIsNotNone(dtc_block, "DTC_NAMES not found in obd.html")
+        self.dtc_keys = set(re.findall(r"([PCBU][0-9A-F]{4}):\s*'", dtc_block.group(1)))
+
+    def test_every_pid_has_an_arabic_name(self):
+        missing = sorted(set(self.tables.pids) - self.pid_keys)
+        self.assertEqual(missing, [], f"no Arabic name in obd.html for {missing}")
+
+    def test_every_code_has_an_arabic_line(self):
+        missing = sorted(set(self.tables.dtcs) - self.dtc_keys)
+        self.assertEqual(missing, [], f"no Arabic description in obd.html for {missing}")
+
+    def test_page_is_arabic_by_default_and_right_to_left(self):
+        self.assertIn('<html lang="ar" dir="rtl">', self.html)
+        self.assertIn("localStorage.getItem(LANG_KEY) || 'ar'", self.html)
+
+    def test_page_writes_values_with_textcontent_only(self):
+        # A fault code comes off a bus we do not control: no innerHTML anywhere.
+        self.assertNotIn("innerHTML = c.", self.html)
+        self.assertIn("textContent", self.html)

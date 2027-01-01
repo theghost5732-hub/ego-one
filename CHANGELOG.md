@@ -33,7 +33,11 @@
   MIL, clear). Dark by default with a daylight toggle, no build step and no
   framework, and every value is written with `textContent` because a fault code
   comes off a bus we do not control. Clearing codes is two taps in the page as
-  well: arm, then confirm.
+  well: arm, then confirm. The page is Arabic (Egyptian) and right to left by
+  default, with the sensor names, alerts, buttons and fault-code descriptions
+  translated; numbers and units stay Latin and are isolated from the sentence
+  direction, because "1726 rpm" read right to left is not a number. A toggle
+  switches to English for anyone else in the car, and the choice is remembered.
 
 - **The device now keeps a tamper-evident record of what happened to it.**
   `AUDIT` prints the last 24 security events (failed and locked-out commands with
