@@ -1293,6 +1293,8 @@ class Handler(BaseHTTPRequestHandler):
     def _static(self, path):
         if path in ("/", ""):
             path = "/index.html"
+        if path in ("/obd", "/obd/"):
+            path = "/obd.html"
         rel = path.lstrip("/")
         if ".." in rel:
             self._error("bad path", 403)

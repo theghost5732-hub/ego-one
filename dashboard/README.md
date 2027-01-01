@@ -180,3 +180,17 @@ latency, serial `INFO` parsing on the actual console, a MEDIA frame on the actua
 end, and MQTT to a real broker (a public broker was unreachable from the build
 environment: the TLS handshake completed, but it never answered the CONNECT). The APK is
 built and signed but has not been installed on a phone.
+
+## The car screen (`/obd`)
+
+`web/obd.html` is the OBD page: a tablet-sized readout of the car with the
+engine speed and road speed as the two big numbers, the rest of the live PIDs in
+a grid, an alert strip when a value leaves its range, the fault codes with their
+description, and the controls. Dark by default; the ☾/☀ button switches to a
+daylight theme and remembers the choice.
+
+It reads `GET /api/obd` once a second and sends `POST /api/obd/command`. The
+tables behind it come from the firmware source (`server/obd.py` parses
+`ego_obd.cpp`), so a PID the robot does not read cannot appear on the screen.
+Clearing codes takes two taps, because it is the only command that writes to the
+car.

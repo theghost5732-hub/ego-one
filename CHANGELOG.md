@@ -21,6 +21,14 @@
   JSONL of the drive, and answers `GET /api/obd` and `POST /api/obd/command`
   (including the two-step `CLEAR_ARM` / `CLEAR_CONFIRM`). An OBD reply is routed
   away from the router telemetry, so the two JSON shapes cannot be confused.
+- **A screen for the car.** `/obd` (or `/obd.html`) is a page built for a tablet
+  on the dash: engine speed and road speed as the two large numbers, the rest as
+  a grid, an alert strip when a value leaves its range, the fault codes with
+  their plain-language line, and the controls (start, live on/off, read codes,
+  MIL, clear). Dark by default with a daylight toggle, no build step and no
+  framework, and every value is written with `textContent` because a fault code
+  comes off a bus we do not control. Clearing codes is two taps in the page as
+  well: arm, then confirm.
 
 - **The device now keeps a tamper-evident record of what happened to it.**
   `AUDIT` prints the last 24 security events (failed and locked-out commands with

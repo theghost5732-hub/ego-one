@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>EGO One — car</title>
+<!--
+  The dashboard's OBD screen. It is a page rather than an app on purpose: a
+  tablet on the dash opens it in the browser, and the same page works on a
+  phone. No build step, no dependency, no framework.
+
+  Big numbers, high contrast, dark by default (a bright screen on a windscreen
+  at night is worse than no screen), one toggle for daylight.
+-->
+<style>
+  :root {
+    --bg: #0b0d10;
+    --panel: #14181d;
+    --ink: #f2f5f8;
+    --dim: #8b98a5;
+    --line: #232a32;
+    --accent: #4ade80;
+    --warn: #fbbf24;
+    --bad: #f87171;
+    --hero: clamp(3.2rem, 11vw, 7rem);
+    --big: clamp(1.6rem, 4.4vw, 2.6rem);
+    --text: clamp(0.95rem, 1.9vw, 1.15rem);
+  }
+  html[data-theme="day"] {
+    --bg: #f4f6f8;
+    --panel: #ffffff;
+    --ink: #10151a;
+    --dim: #5b6672;
+    --line: #d7dde3;
+    --accent: #067a46;
+    --warn: #a45c00;
+    --bad: #b3261e;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font: var(--text)/1.35 -apple-system, "Segoe UI", Roboto, "Noto Sans", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  header {
+    display: flex; align-items: center; gap: 0.75rem;
+    padding: 0.75rem 1rem; border-bottom: 1px solid var(--line);
+    position: sticky; top: 0; background: var(--bg); z-index: 2;
+  }
+  header h1 { font-size: var(--text); font-weight: 600; margin: 0; letter-spacing: 0.02em; }
+  .spacer { flex: 1; }
+  .pill {
+    border: 1px solid var(--line); border-radius: 999px;
+    padding: 0.2rem 0.7rem; font-size: 0.85em; color: var(--dim);
+  }
+  .pill.ok { color: var(--accent); border-color: var(--accent); }
+  .pill.bad { color: var(--bad); border-color: var(--bad); }
+  button {
+    font: inherit; color: var(--ink); background: var(--panel);
+    border: 1px solid var(--line); border-radius: 0.6rem;
+    padding: 0.5rem 0.9rem; cursor: pointer;
+  }
+  button:active { transform: translateY(1px); }
+  button.warn { color: var(--warn); border-color: var(--warn); }
+  button.danger { color: var(--bad); border-color: var(--bad); }
+  main { padding: 1rem; display: grid; gap: 1rem; }
+
+  .heroes { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
+  .hero {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 1rem;
+    padding: 0.9rem 1.1rem;
+  }
+  .hero .label { color: var(--dim); font-size: 0.8em; text-transform: uppercase; letter-spacing: 0.08em; }
+  .hero .value { font-size: var(--hero); font-weight: 700; line-height: 1; font-variant-numeric: tabular-nums; }
+  .hero .unit { color: var(--dim); font-size: 0.9em; }
+
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(9.5rem, 1fr)); gap: 0.75rem; }
+  .cell {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 0.9rem;
+    padding: 0.7rem 0.85rem;
+  }
+  .cell .label { color: var(--dim); font-size: 0.78em; }
+  .cell .value { font-size: var(--big); font-weight: 600; font-variant-numeric: tabular-nums; }
+  .cell .value small { font-size: 0.5em; color: var(--dim); margin-left: 0.2em; }
+  .cell.alert { border-color: var(--bad); }
+  .cell.alert .value { color: var(--bad); }
+  .cell.stale { opacity: 0.45; }
+
+  .alerts { display: grid; gap: 0.4rem; }
+  .alert-row {
+    background: color-mix(in srgb, var(--bad) 14%, var(--panel));
+    border: 1px solid var(--bad); color: var(--ink);
+    border-radius: 0.8rem; padding: 0.6rem 0.9rem; font-size: 1em;
+  }
+
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 1rem; padding: 0.9rem 1rem; }
+  section h2 { margin: 0 0 0.6rem; font-size: 0.85em; text-transform: uppercase; letter-spacing: 0.08em; color: var(--dim); }
+  .codes { display: grid; gap: 0.35rem; }
+  .code { display: flex; gap: 0.7rem; align-items: baseline; }
+  .code b { font-variant-numeric: tabular-nums; letter-spacing: 0.04em; }
+  .code span { color: var(--dim); }
+  .controls { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+  .hint { color: var(--dim); font-size: 0.85em; }
+
+  #gate {
+    position: fixed; inset: 0; background: var(--bg);
+    display: grid; place-content: center; gap: 0.75rem; padding: 1.5rem; z-index: 10;
+  }
+  #gate input {
+    font: inherit; padding: 0.7rem 0.9rem; border-radius: 0.6rem;
+    border: 1px solid var(--line); background: var(--panel); color: var(--ink); min-width: 20rem;
+  }
+  #gate .hint { max-width: 26rem; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<div id="gate" hidden>
+  <strong>Bridge token</strong>
+  <input id="gateInput" type="password" autocomplete="off" placeholder="dashboard/config/api-token">
+  <button id="gateSave">Use this token</button>
+  <p class="hint">The token lives in <code>dashboard/config/api-token</code> on the machine running the bridge. It is kept in this browser only.</p>
+</div>
+
+<header>
+  <h1>EGO One · car</h1>
+  <span id="link" class="pill">connecting</span>
+  <span id="mil" class="pill" hidden>MIL</span>
+  <span id="codes" class="pill" hidden>0 codes</span>
+  <span class="spacer"></span>
+  <button id="theme" title="Day or night">☾</button>
+</header>
+
+<main>
+  <div id="alerts" class="alerts" hidden></div>
+
+  <div class="heroes">
+    <div class="hero">
+      <div class="label">engine</div>
+      <div><span id="rpm" class="value">–</span> <span class="unit">rpm</span></div>
+    </div>
+    <div class="hero">
+      <div class="label">speed</div>
+      <div><span id="speed" class="value">–</span> <span class="unit">km/h</span></div>
+    </div>
+  </div>
+
+  <div id="grid" class="grid"></div>
+
+  <section>
+    <h2>Fault codes</h2>
+    <div id="codeList" class="codes"><span class="hint">no codes read yet</span></div>
+  </section>
+
+  <section>
+    <h2>Controls</h2>
+    <div class="controls">
+      <button data-action="START">Start adapter</button>
+      <button data-action="POLL_ON">Live on</button>
+      <button data-action="POLL_OFF">Live off</button>
+      <button data-action="DTC_STORED">Read stored</button>
+      <button data-action="DTC_PENDING">Pending</button>
+      <button data-action="DTC_PERMANENT">Permanent</button>
+      <button data-action="MONITOR">MIL status</button>
+      <button id="clear" class="danger">Clear codes…</button>
+    </div>
+    <p class="hint" id="controlHint">
+      Clearing erases the stored codes and the freeze frames on the car. It takes two taps and it does not fix anything.
+    </p>
+  </section>
+</main>
+
+<script>
+(function () {
+  'use strict';
+  var TOKEN_KEY = 'ego-bridge-token';
+  var THEME_KEY = 'ego-obd-theme';
+  var gate = document.getElementById('gate');
+  var gateInput = document.getElementById('gateInput');
+  var link = document.getElementById('link');
+  var milBadge = document.getElementById('mil');
+  var codesBadge = document.getElementById('codes');
+  var alerts = document.getElementById('alerts');
+  var grid = document.getElementById('grid');
+  var codeList = document.getElementById('codeList');
+  var rpmEl = document.getElementById('rpm');
+  var speedEl = document.getElementById('speed');
+  var clearButton = document.getElementById('clear');
+  var last = null;
+  var clearArmedUntil = 0;
+
+  function token() { return localStorage.getItem(TOKEN_KEY) || ''; }
+
+  function theme(value) {
+    if (value) localStorage.setItem(THEME_KEY, value);
+    document.documentElement.setAttribute('data-theme', localStorage.getItem(THEME_KEY) || 'night');
+    document.getElementById('theme').textContent = (localStorage.getItem(THEME_KEY) || 'night') === 'night' ? '☾' : '☀';
+  }
+  theme();
+
+  document.getElementById('theme').addEventListener('click', function () {
+    theme((localStorage.getItem(THEME_KEY) || 'night') === 'night' ? 'day' : 'night');
+  });
+
+  gateInput.value = token();
+  document.getElementById('gateSave').addEventListener('click', function () {
+    localStorage.setItem(TOKEN_KEY, gateInput.value.trim());
+    gate.hidden = true;
+    refresh();
+  });
+
+  function headers(extra) {
+    var h = { 'Accept': 'application/json' };
+    if (token()) h['Authorization'] = 'Bearer ' + token();
+    return Object.assign(h, extra || {});
+  }
+
+  function setLink(text, cls) {
+    link.textContent = text;
+    link.className = 'pill' + (cls ? ' ' + cls : '');
+  }
+
+  // Everything the car says is rendered with textContent, never as HTML: a
+  // fault code comes off a bus we do not control.
+  function cell(name, value, unit, opts) {
+    var box = document.createElement('div');
+    box.className = 'cell' + (opts && opts.alert ? ' alert' : '') + (opts && opts.stale ? ' stale' : '');
+    var label = document.createElement('div');
+    label.className = 'label';
+    label.textContent = name.replace(/_/g, ' ');
+    var val = document.createElement('div');
+    val.className = 'value';
+    val.textContent = value;
+    if (unit) {
+      var small = document.createElement('small');
+      small.textContent = unit;
+      val.appendChild(small);
+    }
+    box.appendChild(label);
+    box.appendChild(val);
+    return box;
+  }
+
+  function render(obd) {
+    if (!obd) return;
+    last = obd;
+    var readings = {};
+    (obd.readings || []).forEach(function (r) { readings[r.name] = r; });
+
+    var rpm = readings.rpm;
+    rpmEl.textContent = rpm ? Math.round(rpm.value).toLocaleString() : '–';
+    var speed = readings.speed;
+    speedEl.textContent = speed ? Math.round(speed.value) : '–';
+
+    milBadge.hidden = obd.mil !== true;
+    milBadge.className = 'pill' + (obd.mil === true ? ' bad' : '');
+    var codeCount = (obd.dtcs || []).length || obd.dtc_count || 0;
+    codesBadge.hidden = !codeCount;
+    codesBadge.textContent = codeCount + (codeCount === 1 ? ' code' : ' codes');
+    codesBadge.className = 'pill' + (codeCount ? ' bad' : '');
+
+    grid.innerHTML = '';
+    Object.keys(readings).sort().forEach(function (name) {
+      if (name === 'rpm' || name === 'speed') return;
+      var r = readings[name];
+      var shown = Math.abs(r.value) >= 100 ? Math.round(r.value) : Math.round(r.value * 10) / 10;
+      grid.appendChild(cell(name, shown, r.unit, { alert: r.alert, stale: r.stale }));
+    });
+    if (!grid.children.length) {
+      var empty = document.createElement('div');
+      empty.className = 'hint';
+      empty.textContent = 'no live values yet — press “Live on” with the adapter connected';
+      grid.appendChild(empty);
+    }
+
+    var list = obd.alerts || [];
+    alerts.innerHTML = '';
+    alerts.hidden = !list.length;
+    list.forEach(function (a) {
+      var row = document.createElement('div');
+      row.className = 'alert-row';
+      row.textContent = a.text;
+      alerts.appendChild(row);
+    });
+
+    codeList.innerHTML = '';
+    var codes = obd.dtcs || [];
+    if (!codes.length) {
+      var none = document.createElement('span');
+      none.className = 'hint';
+      none.textContent = codeCount ? 'the car reports ' + codeCount + ' code(s); press “Read stored”' : 'no codes';
+      codeList.appendChild(none);
+    }
+    codes.forEach(function (c) {
+      var row = document.createElement('div');
+      row.className = 'code';
+      var b = document.createElement('b');
+      b.textContent = c.code;
+      var s = document.createElement('span');
+      s.textContent = c.text || '';
+      row.appendChild(b);
+      row.appendChild(s);
+      codeList.appendChild(row);
+    });
+
+    var age = obd.updated_age_s;
+    var state = obd.state || 'unknown';
+    if (age === null || age === undefined) setLink(state, '');
+    else if (age > 15) setLink(state + ' · silent ' + Math.round(age) + 's', 'bad');
+    else setLink(state + (obd.streaming ? ' · live' : ''), 'ok');
+  }
+
+  function refresh() {
+    if (!token()) { gate.hidden = false; return; }
+    fetch('/api/obd', { headers: headers() })
+      .then(function (res) {
+        if (res.status === 401) { gate.hidden = false; throw new Error('unauthorized'); }
+        if (!res.ok) throw new Error('http ' + res.status);
+        return res.json();
+      })
+      .then(function (body) { render(body.obd); })
+      .catch(function (err) {
+        setLink(err.message === 'unauthorized' ? 'token needed' : 'bridge offline', 'bad');
+      });
+  }
+
+  function send(action, extra) {
+    var body = Object.assign({ action: action }, extra || {});
+    return fetch('/api/obd/command', {
+      method: 'POST',
+      headers: headers({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(body)
+    }).then(function (res) { return res.json(); });
+  }
+
+  document.querySelectorAll('[data-action]').forEach(function (button) {
+    button.addEventListener('click', function () {
+      var action = button.getAttribute('data-action');
+      button.disabled = true;
+      send(action)
+        .catch(function () { setLink('command failed', 'bad'); })
+        .then(function () {
+          button.disabled = false;
+          setTimeout(refresh, 400);
+        });
+    });
+  });
+
+  // Two taps, because this is the only command that writes to the car.
+  clearButton.addEventListener('click', function () {
+    var now = Date.now();
+    if (now < clearArmedUntil) {
+      clearArmedUntil = 0;
+      clearButton.textContent = 'Clear codes…';
+      clearButton.className = 'danger';
+      send('CLEAR_CONFIRM', { confirm: true }).catch(function () { setLink('clear failed', 'bad'); });
+      return;
+    }
+    clearArmedUntil = now + 10000;
+    clearButton.textContent = 'Tap again to erase';
+    clearButton.className = 'danger';
+    send('CLEAR_ARM').catch(function () { setLink('arm failed', 'bad'); });
+    setTimeout(function () {
+      if (Date.now() >= clearArmedUntil) {
+        clearButton.textContent = 'Clear codes…';
+      }
+    }, 10200);
+  });
+
+  refresh();
+  setInterval(refresh, 1000);
+})();
+</script>
+</body>
+</html>

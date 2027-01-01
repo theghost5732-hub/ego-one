@@ -186,8 +186,8 @@ class ObdState:
                         "unit": item["unit"],
                         "low": spec["low"],
                         "high": spec["high"],
-                        "text": f"{name} reads {item['value']} {item['unit']}, "
-                        f"outside {spec['low']}-{spec['high']}",
+                        "text": f"{name.replace('_', ' ')} reads {item['value']} "
+                        f"{item['unit']}, outside {spec['low']}-{spec['high']}",
                     }
                 )
         readings.sort(key=lambda r: r["name"])
