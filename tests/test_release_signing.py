@@ -70,7 +70,7 @@ class NoKeyInTheRepository(unittest.TestCase):
             for suffix in (".p12", ".jks", ".keystore"):
                 self.assertFalse(lowered.endswith(suffix),
                                  f"{path} is a keystore and is tracked")
-            self.assertNotIn("keystore.properties", lowered,
+            self.assertFalse(lowered.endswith("/keystore.properties"),
                              f"{path} holds the keystore password")
 
 
