@@ -36,7 +36,7 @@ constexpr int H = (int)kHeight;
 
 // ------------------------- supersampled canvas ----------------------------
 constexpr int SS = 4;                 // 4x4 subsamples per pixel
-constexpr int SSN = SS * SS;          // 16
+constexpr int SSN = SS * SS;          // 16 coverage levels
 constexpr float SS_OFF[SS] = {0.125f, 0.375f, 0.625f, 0.875f};
 
 uint16_t gCov[W * H];
@@ -51,6 +51,34 @@ inline float smooth01(float t) {
 }
 
 void canvasClear() { memset(gCov, 0, sizeof(gCov)); }
+
+// Soft finish. A hard edge is all the eye can see on a 1-bit panel: this pass
+// spreads every edge over two pixels, so the ramp the dither paints is a real
+// gradient and not a step. Separable 3-tap binomial, integer only, 2 x 8192
+// taps per frame.
+uint16_t gSoft[W * H];
+
+void softPass() {
+  for (int y = 0; y < H; ++y) {
+    const int row = y * W;
+    int prev = gCov[row];
+    for (int x = 0; x < W; ++x) {
+      const int cur = gCov[row + x];
+      const int next = gCov[row + (x + 1 < W ? x + 1 : x)];
+      gSoft[row + x] = (uint16_t)((prev + 6 * cur + next + 4) >> 3);
+      prev = cur;
+    }
+  }
+  for (int x = 0; x < W; ++x) {
+    int prev = gSoft[x];
+    for (int y = 0; y < H; ++y) {
+      const int cur = gSoft[y * W + x];
+      const int next = gSoft[(y + 1 < H ? y + 1 : y) * W + x];
+      gCov[y * W + x] = (uint16_t)((prev + 6 * cur + next + 4) >> 3);
+      prev = cur;
+    }
+  }
+}
 
 inline void coverAdd(int x, int y, int n) {
   if (n <= 0) return;
@@ -856,10 +884,17 @@ constexpr float kEyeDx = 21.0f;
 constexpr float kMouthCy = 52.0f;
 constexpr float kEyeFullH = 26.0f;      // half height is 13 px at lidOpen = 1
 
-const uint8_t kBayer[16] = {0, 8, 2, 10,
-                            12, 4, 14, 6,
-                            3, 11, 1, 9,
-                            15, 7, 13, 5};
+// 8x8 Bayer matrix, 64 steps. With 6x6 supersampling and the soft pass there
+// are enough distinct coverage values for four or five visible greys on the
+// ramp; a 4x4 matrix only had room for two.
+const uint8_t kBayer8[64] = {0,  32, 8,  40, 2,  34, 10, 42,
+                             48, 16, 56, 24, 50, 18, 58, 26,
+                             12, 44, 4,  36, 14, 46, 6,  38,
+                             60, 28, 52, 20, 62, 30, 54, 22,
+                             3,  35, 11, 43, 1,  33, 9,  41,
+                             51, 19, 59, 27, 49, 17, 57, 25,
+                             15, 47, 7,  39, 13, 45, 5,  37,
+                             63, 31, 55, 23, 61, 29, 53, 21};
 
 // Squash/stretch + breathing applied about the face pivot.
 struct Xf {
@@ -947,26 +982,39 @@ void drawBrow(const Xf& xf, bool leftSide, float halfW, float eyeUpper, float br
   const float eyeTop = xf.y(kEyeCy) - eyeUpper;
   float baseY = eyeTop - xf.h(5.2f) - xf.h(browRaise);
   const float minY = eyeTop - xf.h(2.6f);
+  const float maxLift = eyeTop - xf.h(11.0f);
   if (baseY > minY) baseY = minY;
-  const float halfBrow = xf.w(halfW * 0.76f);
+  if (baseY < maxLift) baseY = maxLift;
+  const float halfBrow = xf.w(halfW * 0.64f);
   const float tilt = clampf(browAngle * xf.h(5.0f), -xf.h(6.0f), xf.h(6.0f));
   const float innerX = cx + (leftSide ? halfBrow : -halfBrow);
   const float outerX = cx + (leftSide ? -halfBrow : halfBrow);
-  const float innerY = baseY - tilt;
-  const float outerY = baseY + tilt * 0.42f;
-  // Three capsules of decreasing weight: a brow that tapers to a point at the
-  // temple instead of a uniform bar, so it reads as a stroke and not a beam.
-  const float aX = lerpf(outerX, innerX, 0.40f);
-  const float aY = lerpf(outerY, innerY, 0.40f) - xf.h(0.35f);
-  const float bX = lerpf(outerX, innerX, 0.74f);
-  const float bY = lerpf(outerY, innerY, 0.74f) - xf.h(0.55f);
-  // Snap the stroke to the half-pixel grid: a 2 px brow that lands across two
-  // rows at half coverage each is exactly what the dither paints as dashes.
+  const float innerY0 = baseY - tilt;
+  const float outerY0 = baseY + tilt * 0.42f;
+  // Neither end may drop into the eye: a tilted brow that crosses the lid reads
+  // as a scratch on the panel, not as a brow.
+  const float browFloor = eyeTop - xf.h(2.6f);
+  const float innerY = innerY0 > browFloor ? browFloor : innerY0;
+  const float outerY = outerY0 > browFloor ? browFloor : outerY0;
+  // A brow is a curve, not a bar: it bows upward over the eye and thins to a
+  // point at both ends, so the silhouette is soft instead of a straight cut.
   const float snap = (floorf(outerY) + 0.5f) - outerY;
-  const float y0 = outerY + snap, y1 = aY + snap, y2 = bY + snap, y3 = innerY + snap;
-  strokeTapered(outerX, y0, xf.h(0.70f), aX, y1, xf.h(1.00f));
-  strokeTapered(aX, y1, xf.h(1.00f), bX, y2, xf.h(1.15f));
-  strokeTapered(bX, y2, xf.h(1.15f), innerX, y3, xf.h(0.85f));
+  const float bow = xf.h(1.15f);
+  const int N = 8;
+  float px = outerX;
+  float py = outerY + snap;
+  float pr = xf.h(0.75f);
+  for (int i = 1; i <= N; ++i) {
+    const float t = (float)i / (float)N;
+    const float x = lerpf(outerX, innerX, t);
+    // A parabola, not a sine: with t = i/8 every term is exact in binary, so
+    // the host build and the JavaScript port agree to the last bit.
+    const float arc = 4.0f * t * (1.0f - t);
+    const float y = lerpf(outerY, innerY, t) - arc * bow + snap;
+    const float r = xf.h(0.75f + 0.55f * arc);
+    strokeTapered(px, py, pr, x, y, r);
+    px = x; py = y; pr = r;
+  }
 }
 
 void drawMouth(const Xf& xf, Mouth style, float curve, float open, float widthPx) {
@@ -1038,18 +1086,13 @@ void composeFrame(uint8_t* out) {
     const int page = (y >> 3) * W;
     const uint8_t bit = (uint8_t)(1u << (y & 7));
     const int row = y * W;
-    const uint8_t* bayer = kBayer + (y & 3) * 4;
+    const uint8_t* bayer = kBayer8 + (y & 7) * 8;
     for (int x = 0; x < W; ++x) {
-      const uint16_t c = gCov[row + x];
+      const int tone = ((int)gCov[row + x] * 64) / SSN;   // 0..64
       bool on;
-      // Only the ramp is dithered: the inside of a shape is solid and the
-      // outside is empty, so the dither shows up as a grey edge and not as
-      // speckle in the middle of an eye. A wider ramp than the old 2..14 band
-      // gives the lid and mouth curves a second grey step, which is what takes
-      // the staircase off a 128x64 arc.
-      if (c >= 13) on = true;
-      else if (c <= 3) on = false;
-      else on = (int)c > (int)bayer[x & 3];
+      if (tone >= 50) on = true;          // solid interior
+      else if (tone <= 14) on = false;    // no stray dots in the empty field
+      else on = tone > (int)bayer[x & 7];
       if (on) out[page + x] |= bit;
     }
   }
@@ -1097,12 +1140,13 @@ void render(uint32_t nowMs, uint8_t* out) {
   // one brow rises and the other tilts, which is what reads as "does not
   // understand" from across a room.
   const float browAsym = clampf(gCur.asym * 1.0f, 0.0f, 1.0f);
-  drawBrow(xf, true, halfW, xf.h(upperL), gCur.browRaise + browAsym * 3.0f,
+  drawBrow(xf, true, halfW, xf.h(upperL), gCur.browRaise + browAsym * 1.2f,
            clampf(gCur.browAngle, -0.9f, 0.9f));
-  drawBrow(xf, false, halfW, xf.h(upperR), gCur.browRaise,
-           clampf(gCur.browAngle + browAsym, -0.9f, 0.9f));
+  drawBrow(xf, false, halfW, xf.h(upperR), gCur.browRaise + browAsym * 1.2f,
+           clampf(gCur.browAngle + browAsym * 0.35f, -0.9f, 0.9f));
   drawMouth(xf, gMouthStyle, gCur.mouthCurve, gCur.mouthOpen, gCur.mouthWidth);
 
+  softPass();
   composeFrame(out);
 }
 

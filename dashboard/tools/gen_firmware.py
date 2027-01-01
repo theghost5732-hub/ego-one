@@ -130,10 +130,10 @@ def parse_moods(source: str) -> dict[str, str]:
 
 
 def parse_bayer(source: str) -> list[int]:
-    block = need(r"kBayer\[16\]\s*=\s*\{([^}]*)\}", source, "the Bayer matrix").group(1)
+    block = need(r"kBayer8\[64\]\s*=\s*\{([^}]*)\}", source, "the Bayer matrix").group(1)
     values = [int(v) for v in re.findall(r"\d+", block)]
-    if len(values) != 16:
-        raise SystemExit("Bayer matrix is not 16 entries")
+    if len(values) != 64:
+        raise SystemExit("Bayer matrix is not 64 entries")
     return values
 
 

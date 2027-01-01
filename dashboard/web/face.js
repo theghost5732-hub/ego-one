@@ -38,10 +38,35 @@
 
   // ---------------------------------------------------- supersampled canvas
   var cov = new Uint16Array(W * H);
-  var SSN = 16;
-  var SS_OFF = [0.125, 0.375, 0.625, 0.875];
+  var SSN = (G.ss || 4) * (G.ss || 4);
+  var SS = G.ss || 4;
+  var SS_OFF = [];
+  for (var si = 0; si < SS; ++si) SS_OFF.push((si + 0.5) / SS);
 
   function canvasClear() { cov.fill(0); }
+
+  var soft = new Uint16Array(W * H);
+  function softPass() {
+    for (var y = 0; y < H; ++y) {
+      var row = y * W;
+      var prev = cov[row];
+      for (var x = 0; x < W; ++x) {
+        var cur = cov[row + x];
+        var next = cov[row + (x + 1 < W ? x + 1 : x)];
+        soft[row + x] = (prev + 6 * cur + next + 4) >> 3;
+        prev = cur;
+      }
+    }
+    for (var x2 = 0; x2 < W; ++x2) {
+      var prev2 = soft[x2];
+      for (var y2 = 0; y2 < H; ++y2) {
+        var cur2 = soft[y2 * W + x2];
+        var next2 = soft[(y2 + 1 < H ? y2 + 1 : y2) * W + x2];
+        cov[y2 * W + x2] = (prev2 + 6 * cur2 + next2 + 4) >> 3;
+        prev2 = cur2;
+      }
+    }
+  }
   function coverAdd(x, y, n) {
     if (n <= 0) return;
     var i = y * W + x, v = cov[i] + n;
@@ -63,9 +88,9 @@
     for (var y = iy0; y <= iy1; ++y) {
       for (var x = ix0; x <= ix1; ++x) {
         var hits = 0;
-        for (var sy = 0; sy < 4; ++sy) {
+        for (var sy = 0; sy < SS; ++sy) {
           var py = y + SS_OFF[sy];
-          for (var sx = 0; sx < 4; ++sx) {
+          for (var sx = 0; sx < SS; ++sx) {
             var px = x + SS_OFF[sx];
             if (inside(px, py)) ++hits;
           }
@@ -394,6 +419,10 @@
     this.squashVel -= 0.45;
   };
 
+  // The firmware integrates in float; a double here drifts by a bit and the
+  // dither then turns that bit into whole pixels. f32 keeps the port honest.
+  var f32 = Math.fround || function (v) { return v; };
+
   FaceEngine.prototype.springTo = function (key, target, stiffness, damping, dt) {
     var acc = (target - this.cur[key]) * stiffness - this.vel[key] * damping;
     this.vel[key] += acc * dt;
@@ -681,22 +710,31 @@
     var eyeTop = xf.y(G.eyeCy) - eyeUpper;
     var baseY = eyeTop - xf.h(5.2) - xf.h(browRaise);
     var minY = eyeTop - xf.h(2.6);
+    var maxLift = eyeTop - xf.h(11.0);
     if (baseY > minY) baseY = minY;
-    var halfBrow = xf.w(halfW * 0.76);
+    if (baseY < maxLift) baseY = maxLift;
+    var halfBrow = xf.w(halfW * 0.64);
     var tilt = clampf(browAngle * xf.h(5.0), -xf.h(6.0), xf.h(6.0));
     var innerX = cx + (leftSide ? halfBrow : -halfBrow);
     var outerX = cx + (leftSide ? -halfBrow : halfBrow);
-    var innerY = baseY - tilt;
-    var outerY = baseY + tilt * 0.42;
-    var aX = lerpf(outerX, innerX, 0.40);
-    var aY = lerpf(outerY, innerY, 0.40) - xf.h(0.35);
-    var bX = lerpf(outerX, innerX, 0.74);
-    var bY = lerpf(outerY, innerY, 0.74) - xf.h(0.55);
+    var innerY0 = baseY - tilt;
+    var outerY0 = baseY + tilt * 0.42;
+    var browFloor = eyeTop - xf.h(2.6);
+    var innerY = innerY0 > browFloor ? browFloor : innerY0;
+    var outerY = outerY0 > browFloor ? browFloor : outerY0;
     var snap = (Math.floor(outerY) + 0.5) - outerY;
-    var y0 = outerY + snap, y1 = aY + snap, y2 = bY + snap, y3 = innerY + snap;
-    strokeTapered(outerX, y0, xf.h(0.70), aX, y1, xf.h(1.00));
-    strokeTapered(aX, y1, xf.h(1.00), bX, y2, xf.h(1.15));
-    strokeTapered(bX, y2, xf.h(1.15), innerX, y3, xf.h(0.85));
+    var bow = xf.h(1.15);
+    var N = 8;
+    var px = outerX, py = outerY + snap, pr = xf.h(0.75);
+    for (var i = 1; i <= N; ++i) {
+      var tt = i / N;
+      var x = lerpf(outerX, innerX, tt);
+      var arc = 4 * tt * (1 - tt);
+      var y = lerpf(outerY, innerY, tt) - arc * bow + snap;
+      var r = xf.h(0.75 + 0.55 * arc);
+      strokeTapered(px, py, pr, x, y, r);
+      px = x; py = y; pr = r;
+    }
   }
 
   function drawMouth(xf, style, curve, open, widthPx) {
@@ -767,13 +805,13 @@
       var page = (y >> 3) * W;
       var bit = 1 << (y & 7);
       var row = y * W;
-      var brow = (y & 3) * 4;
+      var brow = (y & 7) * 8;
       for (var x = 0; x < W; ++x) {
-        var c = cov[row + x];
+        var tone = Math.floor((cov[row + x] * 64) / SSN);
         var on;
-        if (c >= 13) on = true;
-        else if (c <= 3) on = false;
-        else on = c > bayer[brow + (x & 3)];
+        if (tone >= 56) on = true;
+        else if (tone <= 6) on = false;
+        else on = tone > bayer[brow + (x & 7)];
         if (on) out[page + x] |= bit;
       }
     }
@@ -814,11 +852,12 @@
     drawOneEye(xf, false, openR, halfW, this.cur.pupil, this.cur.gazeX, this.cur.gazeY,
       this.cur.squint, this.cur.upperLid, slant, closedHappy, heart);
     var browAsym = clampf(this.cur.asym * 1.0, 0, 1);
-    drawBrow(xf, true, halfW, xf.h(upperL), this.cur.browRaise + browAsym * 3.0,
+    drawBrow(xf, true, halfW, xf.h(upperL), this.cur.browRaise + browAsym * 1.2,
       clampf(this.cur.browAngle, -0.9, 0.9));
-    drawBrow(xf, false, halfW, xf.h(upperR), this.cur.browRaise,
-      clampf(this.cur.browAngle + browAsym, -0.9, 0.9));
+    drawBrow(xf, false, halfW, xf.h(upperR), this.cur.browRaise + browAsym * 1.2,
+      clampf(this.cur.browAngle + browAsym * 0.35, -0.9, 0.9));
     drawMouth(xf, this.mouthStyle, this.cur.mouthCurve, this.cur.mouthOpen, this.cur.mouthWidth);
+    softPass();
 
     return composeFrame(out);
   };
