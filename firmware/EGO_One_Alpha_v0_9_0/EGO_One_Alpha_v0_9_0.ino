@@ -108,6 +108,7 @@
 #include "ego_obd.h"
 #include "ego_pairing.h"
 #include "ego_stream.h"
+#include "ego_audio.h"
 #include <HTTPClient.h>
 #include <Update.h>
 #include <esp_ota_ops.h>
@@ -273,6 +274,15 @@ static ego::auth::SourceLimiter wsLimiter;
 // a frame captured before a reboot does not verify after it.
 ego::stream::Verifier mediaStream;
 ego::stream::Verifier speakerStream;
+// v1.7.0: the microphone stream is encrypted, not only tagged (EGO-SEC-001).
+// The session is opened by the host over the authenticated command channel and
+// confirmed over UDP; the keys live only in RAM and die at the next reboot.
+ego::audio::Session audioSession;
+uint8_t audioHostSalt[ego::audio::kSaltLength];
+bool audioSessionSaltPresent = false;
+uint32_t audioSessionOpenedAt = 0;
+uint32_t audioFramesRejected = 0;
+uint8_t audioSealedFrame[ego::audio::kMaxFrameLength];
 uint32_t egoBootId = 0;
 // The last accepted nonce is saved at most every 30 s, so a captured frame
 // cannot be replayed after a reboot (see docs/protocol-changes.md).
@@ -1122,11 +1132,83 @@ void processHostCommand(const char* command) {
     audioHostIp = IPAddress();
     audioHostPort = UDP_PORT;
     Serial.println("OK audio host released");
+  } else if (strncmp(command, "AUDIO OPEN ", 11) == 0) {
+    // EGO-SEC-001: open the encrypted microphone session. The host proves it
+    // holds the pairing token by sending this inside an AUTH2 envelope; the
+    // device proves the same by answering with a confirm MAC over the two
+    // salts. Nothing here trusts the source address.
+    if (pairToken[0] == '\0' || !lanAuth.paired()) {
+      Serial.println("ERR pair the device first");
+    } else if (speakerStreamActive) {
+      Serial.println("ERR cannot open an audio session during playback");
+    } else if (audioHostIp == IPAddress()) {
+      Serial.println("ERR set AUDIOHOST first");
+    } else {
+      const char* saltHex = command + 11;
+      uint8_t hostSalt[ego::audio::kSaltLength];
+      if (strlen(saltHex) != ego::audio::kSaltLength * 2 ||
+          !ego::auth::decodeHex(saltHex, hostSalt, sizeof(hostSalt))) {
+        Serial.println("ERR use AUDIO OPEN <32 hex chars>");
+      } else {
+        uint8_t deviceSalt[ego::audio::kSaltLength];
+        ego::audio::fillSalt(deviceSalt, esp_random);
+        if (!audioSession.beginDevice(pairToken, egoBootId, hostSalt, deviceSalt)) {
+          Serial.println("ERR audio session could not start");
+        } else {
+          memcpy(audioHostSalt, hostSalt, sizeof(audioHostSalt));
+          audioSessionSaltPresent = true;
+          audioSessionOpenedAt = millis();
+          uint8_t confirm[ego::audio::kConfirmLength];
+          audioSession.confirmTag(confirm);
+          char deviceSaltHex[ego::audio::kSaltLength * 2 + 1];
+          char confirmHex[ego::audio::kConfirmLength * 2 + 1];
+          ego::auth::encodeHex(deviceSalt, sizeof(deviceSalt), deviceSaltHex);
+          ego::auth::encodeHex(confirm, sizeof(confirm), confirmHex);
+          char reply[96];
+          snprintf(reply, sizeof(reply), "AUDIOKEY %s %s", deviceSaltHex, confirmHex);
+          // The reply is unauthenticated by design: it carries no secret, and
+          // the host cannot be fooled by a forged one because the confirm MAC
+          // only verifies under the key the host derived from the token.
+          if (udp.beginPacket(audioHostIp, audioHostPort)) {
+            udp.write((const uint8_t*)reply, strlen(reply));
+            udp.endPacket();
+          }
+          Serial.print("OK ");
+          Serial.println(reply);
+        }
+      }
+    }
+  } else if (strcmp(command, "AUDIOBENCH") == 0 || strncmp(command, "AUDIOBENCH ", 11) == 0) {
+    // On-device cost of sealing one 10 ms microphone frame, in microseconds.
+    // The PC number in docs/security-audio.md is not the ESP32 number; this is.
+    if (!audioSession.ready()) {
+      Serial.println("ERR open an audio session first (AUDIO OPEN)");
+    } else {
+      long rounds = 200;
+      ego::Command parsed;
+      char copy[32];
+      snprintf(copy, sizeof(copy), "%s", command);
+      if (ego::parseCommand(copy, strlen(copy), parsed) && parsed.argCount >= 1) {
+        long requested = 0;
+        if (ego::parseInt(parsed.args[0], 1, 2000, requested)) rounds = requested;
+      }
+      const uint32_t start = micros();
+      const double perFrame = ego::audio::benchmarkMicSealUs(audioSession, (int)rounds);
+      const uint32_t elapsed = micros() - start;
+      (void)elapsed;
+      char json[128];
+      snprintf(json, sizeof(json),
+               "{\"frames\":%ld,\"us_per_frame\":%.2f,\"us_per_second_of_audio\":%.0f}",
+               rounds, perFrame, perFrame * 100.0);
+      Serial.print("[AUDIOBENCH] ");
+      Serial.println(json);
+    }
   } else if (strcmp(command, "AUDIO START") == 0) {
     if (securityMonitorEnabled) stopSecurityMonitor("microphone capture starting");
     if (speakerStreamActive) Serial.println("ERR speaker is still active");
     else if (WiFi.status() != WL_CONNECTED) Serial.println("ERR Wi-Fi is not connected");
     else if (audioHostIp == IPAddress()) Serial.println("ERR set AUDIOHOST first");
+    else if (!audioSession.ready()) Serial.println("ERR open an encrypted session first (AUDIO OPEN)");
     else if (!beginMicrophone()) Serial.println("ERR microphone initialization failed");
     else {
       // ESP-IDF legacy i2s_driver_install() starts the peripheral automatically.
@@ -1269,6 +1351,7 @@ void processHostCommand(const char* command) {
     Serial.println("WIFI <ssid>|<password> | WIFI CLEAR | INFO | PING");
     Serial.println("FACTORY RESET | FACTORY RESET CONFIRM (erases everything, serial only)");
   Serial.println("AUDIOHOST <IPv4> <port> | AUDIOHOST RELEASE | AUDIO START | AUDIO STOP");
+  Serial.println("AUDIO OPEN <32 hex> (opens the encrypted microphone session) | AUDIOBENCH [n]");
     Serial.println("TTS START | TTS END | TTS ABORT (speaker UDP port 4211)");
     Serial.println("SECURITY ON/OFF/STATUS/RESET | SECURITY THRESHOLD <1-100>");
   Serial.println("ROUTER LIST|ADD <id> <model> <key 0/1> <avail 0/1>|SELECT <id> [model]|ASK <text>|DELTA <text>|DONE|ERROR [msg]|FAILOVER|STATUS");
@@ -2490,6 +2573,8 @@ static void egoDispatch(const ego::Command& cmd) {
     writer.key("ip"); writer.string(WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString().c_str() : "");
     writer.key("mic"); writer.boolean(audioCaptureEnabled);
     writer.key("spk"); writer.boolean(speakerStreamActive);
+    writer.key("audio_session"); writer.boolean(audioSession.ready());
+    writer.key("audio_rejected"); writer.number((long)audioFramesRejected);
     const uint8_t percent = egoBatteryPercent();
     writer.key("battery");
     if (percent == 255) writer.string("unknown"); else writer.number((long)percent);
