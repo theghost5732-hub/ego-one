@@ -29,11 +29,12 @@ jobs:
           g++ $FLAGS -o /tmp/test_ws tests/test_ws.cpp $FW/ego_ws.cpp $FW/ego_core.cpp
           g++ $FLAGS -o /tmp/test_status tests/test_status_json.cpp $FW/ego_core.cpp
           g++ $FLAGS -o /tmp/test_audit tests/test_audit.cpp $FW/ego_audit.cpp $FW/ego_core.cpp
+          g++ $FLAGS -o /tmp/test_obd tests/test_obd.cpp $FW/ego_obd.cpp
       - name: Run every native test
         run: |
           set -e
           for test in test_core test_auth test_pairing sec_tests attack_hardening \
-                      test_stream test_ota test_mqtt test_ws test_status test_audit; do
+                      test_stream test_ota test_mqtt test_ws test_status test_audit test_obd; do
             echo "=== $test"
             /tmp/$test
           done
