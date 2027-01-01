@@ -40,6 +40,19 @@
   var cov = new Uint16Array(W * H);
   var SSN = (G.ss || 4) * (G.ss || 4);
   var SS = G.ss || 4;
+
+  // Fixed point, 1/64 px, exactly like the firmware: integer inside tests in
+  // both implementations, and every product stays under 2^53 so these doubles
+  // are exact integers. Rounding is half-to-even, which is what lrintf does.
+  var FX = 64;
+  function fxi(v) {
+    var x = v * FX;
+    var f = Math.floor(x), d = x - f;
+    if (d > 0.5) return f + 1;
+    if (d < 0.5) return f;
+    return (f % 2 === 0) ? f : f + 1;
+  }
+  function fxSample(cell, sub) { return cell * FX + ((2 * sub + 1) * FX) / (2 * SS); }
   var SS_OFF = [];
   for (var si = 0; si < SS; ++si) SS_OFF.push((si + 0.5) / SS);
 
@@ -89,10 +102,9 @@
       for (var x = ix0; x <= ix1; ++x) {
         var hits = 0;
         for (var sy = 0; sy < SS; ++sy) {
-          var py = y + SS_OFF[sy];
+          var py = fxSample(y, sy);
           for (var sx = 0; sx < SS; ++sx) {
-            var px = x + SS_OFF[sx];
-            if (inside(px, py)) ++hits;
+            if (inside(fxSample(x, sx), py)) ++hits;
           }
         }
         if (erase) coverSub(x, y, hits); else coverAdd(x, y, hits);
@@ -102,36 +114,48 @@
 
   // ------------------------------------------------------------- primitives
   function fillEllipse(cx, cy, rx, ry, erase) {
+    
     if (rx <= 0 || ry <= 0) return;
-    var rx2 = rx * rx, ry2 = ry * ry;
-    rasterBounds(cx - rx, cy - ry, cx + rx, cy + ry, erase, function (px, py) {
-      var dx = px - cx, dy = py - cy;
-      return (dx * dx) / rx2 + (dy * dy) / ry2 <= 1;
+    var cxq = fxi(cx), cyq = fxi(cy);
+    var rxq = fxi(rx), ryq = fxi(ry);
+    if (rxq <= 0 || ryq <= 0) return;
+    var rx2 = rxq * rxq, ry2 = ryq * ryq, lim = rx2 * ry2;
+    rasterBounds((cxq - rxq) / FX, (cyq - ryq) / FX, (cxq + rxq) / FX, (cyq + ryq) / FX,
+      erase, function (px, py) {
+      var dx = px - cxq, dy = py - cyq;
+      return dx * dx * ry2 + dy * dy * rx2 <= lim;
     });
   }
 
   function fillLens(cx, cy, rx, upperR, lowerR, erase) {
+    
     if (rx <= 0) return;
     var top = upperR > 0.01 ? upperR : 0.01;
     var bot = lowerR > 0.01 ? lowerR : 0.01;
-    var rx2 = rx * rx;
-    rasterBounds(cx - rx, cy - top, cx + rx, cy + bot, erase, function (px, py) {
-      var dx = px - cx, dy = py - cy;
-      var ry = dy < 0 ? top : bot;
-      return (dx * dx) / rx2 + (dy * dy) / (ry * ry) <= 1;
+    var cxq = fxi(cx), cyq = fxi(cy);
+    var rxq = fxi(rx), topq = fxi(top), botq = fxi(bot);
+    if (rxq <= 0 || topq <= 0 || botq <= 0) return;
+    var rx2 = rxq * rxq;
+    rasterBounds((cxq - rxq) / FX, (cyq - topq) / FX, (cxq + rxq) / FX, (cyq + botq) / FX,
+      erase, function (px, py) {
+      var dx = px - cxq, dy = py - cyq;
+      var ry = dy < 0 ? topq : botq;
+      return dx * dx * ry * ry + dy * dy * rx2 <= rx2 * ry * ry;
     });
   }
 
   function fillCircle(cx, cy, r, erase) { fillEllipse(cx, cy, r, r, erase); }
 
   function fillRoundRect(x, y, w, h, r, erase) {
+    
     if (w <= 0 || h <= 0) return;
     var rr = clampf(r, 0, 0.5 * (w < h ? w : h));
-    var cx0 = x + rr, cx1 = x + w - rr;
-    var cy0 = y + rr, cy1 = y + h - rr;
-    var rr2 = rr * rr;
-    rasterBounds(x, y, x + w, y + h, erase, function (px, py) {
-      if (px < x || px > x + w || py < y || py > y + h) return false;
+    var xq = fxi(x), yq = fxi(y), wq = fxi(w), hq = fxi(h), rrq = fxi(rr);
+    var cx0 = xq + rrq, cx1 = xq + wq - rrq;
+    var cy0 = yq + rrq, cy1 = yq + hq - rrq;
+    var rr2 = rrq * rrq;
+    rasterBounds(xq / FX, yq / FX, (xq + wq) / FX, (yq + hq) / FX, erase, function (px, py) {
+      if (px < xq || px > xq + wq || py < yq || py > yq + hq) return false;
       var qx = px < cx0 ? (cx0 - px) : (px > cx1 ? (px - cx1) : 0);
       var qy = py < cy0 ? (cy0 - py) : (py > cy1 ? (py - cy1) : 0);
       return qx * qx + qy * qy <= rr2;
@@ -139,7 +163,7 @@
   }
 
   function fillPolygon(pts, count, erase) {
-    if (count < 3) return;
+    if (count < 3 || count > 16) return;
     var minX = pts[0], maxX = pts[0], minY = pts[1], maxY = pts[1];
     for (var i = 1; i < count; ++i) {
       var px = pts[2 * i], py = pts[2 * i + 1];
@@ -148,13 +172,16 @@
       if (py < minY) minY = py;
       if (py > maxY) maxY = py;
     }
+    var xs = [], ys = [];
+    for (var k = 0; k < count; ++k) { xs.push(fxi(pts[2 * k])); ys.push(fxi(pts[2 * k + 1])); }
     rasterBounds(minX, minY, maxX, maxY, erase, function (qx, qy) {
       var inside = false;
       for (var a = 0, b = count - 1; a < count; b = a++) {
-        var xi = pts[2 * a], yi = pts[2 * a + 1];
-        var xj = pts[2 * b], yj = pts[2 * b + 1];
-        if (((yi > qy) !== (yj > qy)) && (qx < (xj - xi) * (qy - yi) / (yj - yi) + xi)) {
-          inside = !inside;
+        var xi = xs[a], yi = ys[a], xj = xs[b], yj = ys[b];
+        if ((yi > qy) !== (yj > qy)) {
+          var lhs = (qx - xi) * (yj - yi);
+          var rhs = (qy - yi) * (xj - xi);
+          if (yj > yi ? lhs < rhs : lhs > rhs) inside = !inside;
         }
       }
       return inside;
@@ -162,23 +189,29 @@
   }
 
   function strokeCapsule(x0, y0, x1, y1, r, erase) {
+    
     if (r <= 0) return;
-    var dx = x1 - x0, dy = y1 - y0;
-    var len2 = dx * dx + dy * dy;
-    rasterBounds(Math.min(x0, x1) - r, Math.min(y0, y1) - r,
-      Math.max(x0, x1) + r, Math.max(y0, y1) + r, erase, function (px, py) {
-        var t = 0;
-        if (len2 > 0.0001) {
-          t = ((px - x0) * dx + (py - y0) * dy) / len2;
-          t = clampf(t, 0, 1);
+    var x0q = fxi(x0), y0q = fxi(y0), x1q = fxi(x1), y1q = fxi(y1), rq = fxi(r);
+    var dx = x1q - x0q, dy = y1q - y0q;
+    var len2 = dx * dx + dy * dy, r2 = rq * rq;
+    var bx0 = Math.min(x0q, x1q) - rq, by0 = Math.min(y0q, y1q) - rq;
+    var bx1 = Math.max(x0q, x1q) + rq, by1 = Math.max(y0q, y1q) + rq;
+    rasterBounds(bx0 / FX, by0 / FX, bx1 / FX, by1 / FX, erase, function (px, py) {
+        var vx = px - x0q, vy = py - y0q;
+        var vv = vx * vx + vy * vy;
+        if (len2 <= 0) return vv <= r2;
+        var dot = vx * dx + vy * dy;
+        if (dot <= 0) return vv <= r2;
+        if (dot >= len2) {
+          var wx = px - x1q, wy = py - y1q;
+          return wx * wx + wy * wy <= r2;
         }
-        var qx = px - (x0 + dx * t);
-        var qy = py - (y0 + dy * t);
-        return qx * qx + qy * qy <= r * r;
+        return vv * len2 - dot * dot <= r2 * len2;
       });
   }
 
   function strokeTapered(x0, y0, r0, x1, y1, r1) {
+    
     var dx = x1 - x0, dy = y1 - y0;
     var len = Math.sqrt(dx * dx + dy * dy);
     if (len > 0.001) {
@@ -191,6 +224,7 @@
   }
 
   function strokeArcSoft(cx, cy, rx, ry, a0, a1, thickness) {
+     thickness = f32(thickness);
     if (rx <= 0 || ry <= 0 || thickness <= 0) return;
     var N = 10;
     var rMid = thickness * 0.5;
@@ -202,27 +236,10 @@
       var a = a0 + (a1 - a0) * t;
       var x = cx + rx * Math.cos(a);
       var y = cy + ry * Math.sin(a);
-      var r = rMid * (0.55 + 0.45 * Math.sin(t * 3.14159265));
+      var r = rMid * (0.55 + 0.45 * (4 * t * (1 - t)));
       strokeTapered(px, py, pr, x, y, r);
       px = x; py = y; pr = r;
     }
-  }
-
-  function strokeArc(cx, cy, rx, ry, a0, a1, thickness, erase) {
-    if (rx <= 0 || ry <= 0 || thickness <= 0) return;
-    var rmin = (rx < ry ? rx : ry);
-    var norm = thickness / rmin;
-    var lo = (a0 < a1 ? a0 : a1), hi = (a0 < a1 ? a1 : a0);
-    var ex = (rx > ry ? rx : ry) + thickness;
-    rasterBounds(cx - ex, cy - ex, cx + ex, cy + ex, erase, function (px, py) {
-      var ux = (px - cx) / rx;
-      var uy = (py - cy) / ry;
-      var e = Math.sqrt(ux * ux + uy * uy);
-      if (e < 1 - norm || e > 1 + norm) return false;
-      var a = Math.atan2(uy, ux);
-      if (a < 0) a += 6.28318530718;
-      return a >= lo && a <= hi;
-    });
   }
 
   function fillHeart(cx, cy, r, erase) {
@@ -662,7 +679,7 @@
       return;
     }
     if (openness <= 0.09) {
-      strokeArc(cx, cy - xf.h(1.0), rx * 0.92, xf.h(2.6), 0.30, 2.84, 1.85, false);
+      strokeArcSoft(cx, cy - xf.h(1.0), rx * 0.92, xf.h(2.6), 0.30, 2.84, 1.85);
       return;
     }
     if (heart) {
@@ -858,6 +875,7 @@
       clampf(this.cur.browAngle + browAsym * 0.35, -0.9, 0.9));
     drawMouth(xf, this.mouthStyle, this.cur.mouthCurve, this.cur.mouthOpen, this.cur.mouthWidth);
     softPass();
+    if (global.EGO_DBG) { for (var yy = 52; yy <= 54; ++yy) { var ln = 'COVB ' + yy + ':'; for (var xx = 55; xx <= 75; ++xx) ln += ' ' + cov[yy * W + xx]; console.log(ln); } }
 
     return composeFrame(out);
   };
