@@ -37,7 +37,14 @@ constexpr int H = (int)kHeight;
 // ------------------------- supersampled canvas ----------------------------
 constexpr int SS = 4;                 // 4x4 subsamples per pixel
 constexpr int SSN = SS * SS;          // 16 coverage levels
-constexpr float SS_OFF[SS] = {0.125f, 0.375f, 0.625f, 0.875f};
+// Fixed point, 1/64 px. Every shape parameter is converted once per shape and
+// every "is this point inside" test is integer arithmetic, so the firmware and
+// the dashboard's JavaScript port compute the same bits instead of agreeing
+// most of the time. 1/64 keeps the largest product in any test under 2^53, so
+// the JS side stays exact in doubles.
+constexpr int32_t FX = 64;
+inline int32_t fxi(float v) { return (int32_t)lrintf(v * (float)FX); }
+inline int32_t fxSample(int cell, int sub) { return cell * FX + ((2 * sub + 1) * FX) / (2 * SS); }
 
 uint16_t gCov[W * H];
 
@@ -107,10 +114,9 @@ void rasterBounds(float x0, float y0, float x1, float y1, bool erase, Fn inside)
     for (int x = ix0; x <= ix1; ++x) {
       int hits = 0;
       for (int sy = 0; sy < SS; ++sy) {
-        const float py = (float)y + SS_OFF[sy];
+        const int32_t py = fxSample(y, sy);
         for (int sx = 0; sx < SS; ++sx) {
-          const float px = (float)x + SS_OFF[sx];
-          if (inside(px, py)) ++hits;
+          if (inside(fxSample(x, sx), py)) ++hits;
         }
       }
       if (erase) coverSub(x, y, hits);
@@ -122,11 +128,15 @@ void rasterBounds(float x0, float y0, float x1, float y1, bool erase, Fn inside)
 // ------------------------------ primitives --------------------------------
 void fillEllipse(float cx, float cy, float rx, float ry, bool erase) {
   if (rx <= 0.0f || ry <= 0.0f) return;
-  const float rx2 = rx * rx, ry2 = ry * ry;
+  const int32_t cxq = fxi(cx), cyq = fxi(cy);
+  const int64_t rxq = fxi(rx), ryq = fxi(ry);
+  if (rxq <= 0 || ryq <= 0) return;
+  const int64_t rx2 = rxq * rxq, ry2 = ryq * ryq;
+  const int64_t lim = rx2 * ry2;
   rasterBounds(cx - rx, cy - ry, cx + rx, cy + ry, erase,
-               [=](float px, float py) {
-                 const float dx = px - cx, dy = py - cy;
-                 return (dx * dx) / rx2 + (dy * dy) / ry2 <= 1.0f;
+               [=](int32_t px, int32_t py) {
+                 const int64_t dx = (int64_t)px - cxq, dy = (int64_t)py - cyq;
+                 return dx * dx * ry2 + dy * dy * rx2 <= lim;
                });
 }
 
@@ -136,13 +146,16 @@ void fillLens(float cx, float cy, float rx, float upperR, float lowerR, bool era
   if (rx <= 0.0f) return;
   const float top = upperR > 0.01f ? upperR : 0.01f;
   const float bot = lowerR > 0.01f ? lowerR : 0.01f;
-  const float rx2 = rx * rx;
+  const int32_t cxq = fxi(cx), cyq = fxi(cy);
+  const int64_t rxq = fxi(rx);
+  const int64_t topq = fxi(top), botq = fxi(bot);
+  if (rxq <= 0 || topq <= 0 || botq <= 0) return;
+  const int64_t rx2 = rxq * rxq;
   rasterBounds(cx - rx, cy - top, cx + rx, cy + bot, erase,
-               [=](float px, float py) {
-                 const float dx = px - cx;
-                 const float dy = py - cy;
-                 const float ry = (dy < 0.0f) ? top : bot;
-                 return (dx * dx) / rx2 + (dy * dy) / (ry * ry) <= 1.0f;
+               [=](int32_t px, int32_t py) {
+                 const int64_t dx = (int64_t)px - cxq, dy = (int64_t)py - cyq;
+                 const int64_t ry = (dy < 0) ? topq : botq;
+                 return dx * dx * ry * ry + dy * dy * rx2 <= rx2 * ry * ry;
                });
 }
 
@@ -151,19 +164,22 @@ void fillCircle(float cx, float cy, float r, bool erase) { fillEllipse(cx, cy, r
 void fillRoundRect(float x, float y, float w, float h, float r, bool erase) {
   if (w <= 0.0f || h <= 0.0f) return;
   const float rr = clampf(r, 0.0f, 0.5f * (w < h ? w : h));
-  const float cx0 = x + rr, cx1 = x + w - rr;
-  const float cy0 = y + rr, cy1 = y + h - rr;
-  const float rr2 = rr * rr;
-  rasterBounds(x, y, x + w, y + h, erase, [=](float px, float py) {
-    if (px < x || px > x + w || py < y || py > y + h) return false;
-    const float qx = px < cx0 ? (cx0 - px) : (px > cx1 ? (px - cx1) : 0.0f);
-    const float qy = py < cy0 ? (cy0 - py) : (py > cy1 ? (py - cy1) : 0.0f);
+  const int32_t xq = fxi(x), yq = fxi(y);
+  const int32_t wq = fxi(w), hq = fxi(h);
+  const int64_t rrq = fxi(rr);
+  const int32_t cx0 = xq + (int32_t)rrq, cx1 = xq + wq - (int32_t)rrq;
+  const int32_t cy0 = yq + (int32_t)rrq, cy1 = yq + hq - (int32_t)rrq;
+  const int64_t rr2 = rrq * rrq;
+  rasterBounds(x, y, x + w, y + h, erase, [=](int32_t px, int32_t py) {
+    if (px < xq || px > xq + wq || py < yq || py > yq + hq) return false;
+    const int64_t qx = px < cx0 ? (int64_t)(cx0 - px) : (px > cx1 ? (int64_t)(px - cx1) : 0);
+    const int64_t qy = py < cy0 ? (int64_t)(cy0 - py) : (py > cy1 ? (int64_t)(py - cy1) : 0);
     return qx * qx + qy * qy <= rr2;
   });
 }
 
 void fillPolygon(const float* pts, int count, bool erase) {
-  if (count < 3) return;
+  if (count < 3 || count > 16) return;
   float minX = pts[0], maxX = pts[0], minY = pts[1], maxY = pts[1];
   for (int i = 1; i < count; ++i) {
     const float px = pts[2 * i], py = pts[2 * i + 1];
@@ -172,14 +188,19 @@ void fillPolygon(const float* pts, int count, bool erase) {
     if (py < minY) minY = py;
     if (py > maxY) maxY = py;
   }
-  rasterBounds(minX, minY, maxX, maxY, erase, [=](float px, float py) {
+  int32_t xs[16], ys[16];
+  for (int i = 0; i < count; ++i) {
+    xs[i] = fxi(pts[2 * i]);
+    ys[i] = fxi(pts[2 * i + 1]);
+  }
+  rasterBounds(minX, minY, maxX, maxY, erase, [=](int32_t px, int32_t py) {
     bool in = false;
     for (int i = 0, j = count - 1; i < count; j = i++) {
-      const float xi = pts[2 * i], yi = pts[2 * i + 1];
-      const float xj = pts[2 * j], yj = pts[2 * j + 1];
-      if (((yi > py) != (yj > py)) &&
-          (px < (xj - xi) * (py - yi) / (yj - yi) + xi)) {
-        in = !in;
+      const int32_t xi = xs[i], yi = ys[i], xj = xs[j], yj = ys[j];
+      if ((yi > py) != (yj > py)) {
+        const int64_t lhs = ((int64_t)px - xi) * ((int64_t)yj - yi);
+        const int64_t rhs = ((int64_t)py - yi) * ((int64_t)xj - xi);
+        if (yj > yi ? lhs < rhs : lhs > rhs) in = !in;
       }
     }
     return in;
@@ -189,19 +210,24 @@ void fillPolygon(const float* pts, int count, bool erase) {
 // Capsule: everything within r of the segment. Fill-only use in practice.
 void strokeCapsule(float x0, float y0, float x1, float y1, float r, bool erase) {
   if (r <= 0.0f) return;
-  const float dx = x1 - x0, dy = y1 - y0;
-  const float len2 = dx * dx + dy * dy;
+  const int32_t x0q = fxi(x0), y0q = fxi(y0), x1q = fxi(x1), y1q = fxi(y1);
+  const int64_t rq = fxi(r);
+  const int64_t dx = (int64_t)x1q - x0q, dy = (int64_t)y1q - y0q;
+  const int64_t len2 = dx * dx + dy * dy;
+  const int64_t r2 = rq * rq;
   rasterBounds((x0 < x1 ? x0 : x1) - r, (y0 < y1 ? y0 : y1) - r,
                (x0 > x1 ? x0 : x1) + r, (y0 > y1 ? y0 : y1) + r, erase,
-               [=](float px, float py) {
-                 float t = 0.0f;
-                 if (len2 > 0.0001f) {
-                   t = ((px - x0) * dx + (py - y0) * dy) / len2;
-                   t = clampf(t, 0.0f, 1.0f);
+               [=](int32_t px, int32_t py) {
+                 const int64_t vx = (int64_t)px - x0q, vy = (int64_t)py - y0q;
+                 const int64_t vv = vx * vx + vy * vy;
+                 if (len2 <= 0) return vv <= r2;
+                 const int64_t dot = vx * dx + vy * dy;
+                 if (dot <= 0) return vv <= r2;
+                 if (dot >= len2) {
+                   const int64_t wx = (int64_t)px - x1q, wy = (int64_t)py - y1q;
+                   return wx * wx + wy * wy <= r2;
                  }
-                 const float qx = px - (x0 + dx * t);
-                 const float qy = py - (y0 + dy * t);
-                 return qx * qx + qy * qy <= r * r;
+                 return vv * len2 - dot * dot <= r2 * len2;
                });
 }
 
@@ -226,43 +252,24 @@ void strokeTapered(float x0, float y0, float r0, float x1, float y1, float r1) {
 // tolerance is normalised by the smaller radius, so on a wide shallow arc it
 // comes out several pixels thick in the middle: this walks the arc instead and
 // strokes it segment by segment, which keeps the line one weight all the way.
-void strokeArcSoft(float cx, float cy, float rx, float ry, float a0, float a1,
+void strokeArcSoft(float cx, float cy, float rx, float ry, double a0, double a1,
                    float thickness) {
   if (rx <= 0.0f || ry <= 0.0f || thickness <= 0.0f) return;
   const int N = 10;
   const float rMid = thickness * 0.5f;
-  float px = cx + rx * cosf(a0);
-  float py = cy + ry * sinf(a0);
+  float px = cx + rx * (float)cos(a0);
+  float py = cy + ry * (float)sin(a0);
   float pr = rMid * 0.55f;
   for (int i = 1; i <= N; ++i) {
-    const float t = (float)i / (float)N;
-    const float a = a0 + (a1 - a0) * t;
-    const float x = cx + rx * cosf(a);
-    const float y = cy + ry * sinf(a);
-    const float r = rMid * (0.55f + 0.45f * sinf(t * 3.14159265f));
+    const double t = (double)i / (double)N;
+    const double a = a0 + (a1 - a0) * t;
+    const float x = cx + rx * (float)cos(a);
+    const float y = cy + ry * (float)sin(a);
+    // Parabola instead of a sine for the taper: 4t(1-t) is exact in binary.
+    const float r = rMid * (0.55f + 0.45f * (float)(4.0 * t * (1.0 - t)));
     strokeTapered(px, py, pr, x, y, r);
     px = x; py = y; pr = r;
   }
-}
-
-// Stroke along an elliptical arc. a0/a1 in radians, point = centre +
-// (rx*cos a, ry*sin a); with y pointing down, sin > 0 is below the centre.
-void strokeArc(float cx, float cy, float rx, float ry, float a0, float a1,
-               float thickness, bool erase) {
-  if (rx <= 0.0f || ry <= 0.0f || thickness <= 0.0f) return;
-  const float rmin = (rx < ry ? rx : ry);
-  const float norm = thickness / rmin;   // radial tolerance, normalized
-  const float lo = (a0 < a1 ? a0 : a1), hi = (a0 < a1 ? a1 : a0);
-  const float ex = (rx > ry ? rx : ry) + thickness;
-  rasterBounds(cx - ex, cy - ex, cx + ex, cy + ex, erase, [=](float px, float py) {
-    const float ux = (px - cx) / rx;
-    const float uy = (py - cy) / ry;
-    const float e = sqrtf(ux * ux + uy * uy);
-    if (e < 1.0f - norm || e > 1.0f + norm) return false;
-    float a = atan2f(uy, ux);
-    if (a < 0.0f) a += 6.28318530718f;
-    return a >= lo && a <= hi;
-  });
 }
 
 void fillHeart(float cx, float cy, float r, bool erase) {
@@ -927,7 +934,7 @@ void drawOneEye(const Xf& xf, bool leftSide, float openness, float halfW, float 
   }
   if (openness <= 0.09f) {
     // Relaxed closed lid: a soft downward arc, not a straight line.
-    strokeArc(cx, cy - xf.h(1.0f), rx * 0.92f, xf.h(2.6f), 0.30f, 2.84f, 1.85f, false);
+    strokeArcSoft(cx, cy - xf.h(1.0f), rx * 0.92f, xf.h(2.6f), 0.30, 2.84, 1.85f);
     return;
   }
   if (heart) {
@@ -1031,17 +1038,17 @@ void drawMouth(const Xf& xf, Mouth style, float curve, float open, float widthPx
       break;
     case Mouth::Smile: {
       const float ry = xf.h(1.6f + 4.6f * c);
-      strokeArcSoft(cx, cy - xf.h(1.0f), halfW, ry, 0.30f, 2.84f, xf.h(1.90f));
+      strokeArcSoft(cx, cy - xf.h(1.0f), halfW, ry, 0.30, 2.84, xf.h(1.90f));
       break;
     }
     case Mouth::SmallSmile: {
       const float ry = xf.h(1.0f + 2.2f * c);
-      strokeArcSoft(cx, cy - xf.h(0.4f), halfW * 0.70f, ry, 0.45f, 2.69f, xf.h(1.75f));
+      strokeArcSoft(cx, cy - xf.h(0.4f), halfW * 0.70f, ry, 0.45, 2.69, xf.h(1.75f));
       break;
     }
     case Mouth::Frown: {
       const float ry = xf.h(1.4f + 3.8f * c);
-      strokeArcSoft(cx, cy + ry, halfW * 0.86f, ry, 3.50f, 5.93f, xf.h(1.85f));
+      strokeArcSoft(cx, cy + ry, halfW * 0.86f, ry, 3.50, 5.93, xf.h(1.85f));
       break;
     }
     case Mouth::Open: {
@@ -1065,13 +1072,13 @@ void drawMouth(const Xf& xf, Mouth style, float curve, float open, float widthPx
     }
     case Mouth::Wave: {
       const float rx = halfW * 0.46f;
-      strokeArcSoft(cx - rx * 0.95f, cy + xf.h(1.3f), rx, xf.h(1.7f), 3.45f, 5.98f, xf.h(1.75f));
-      strokeArcSoft(cx + rx * 0.95f, cy - xf.h(1.3f), rx, xf.h(1.7f), 0.35f, 2.79f, xf.h(1.75f));
+      strokeArcSoft(cx - rx * 0.95f, cy + xf.h(1.3f), rx, xf.h(1.7f), 3.45, 5.98, xf.h(1.75f));
+      strokeArcSoft(cx + rx * 0.95f, cy - xf.h(1.3f), rx, xf.h(1.7f), 0.35, 2.79, xf.h(1.75f));
       break;
     }
     case Mouth::Smirk: {
       strokeArcSoft(cx + halfW * 0.12f, cy - xf.h(1.0f), halfW * 0.78f,
-                    xf.h(1.4f + 3.4f * c), 0.22f, 2.05f, xf.h(1.85f));
+                    xf.h(1.4f + 3.4f * c), 0.22, 2.05, xf.h(1.85f));
       break;
     }
     case Mouth::Count:
