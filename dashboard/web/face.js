@@ -875,7 +875,6 @@
       clampf(this.cur.browAngle + browAsym * 0.35, -0.9, 0.9));
     drawMouth(xf, this.mouthStyle, this.cur.mouthCurve, this.cur.mouthOpen, this.cur.mouthWidth);
     softPass();
-    if (global.EGO_DBG) { for (var yy = 52; yy <= 54; ++yy) { var ln = 'COVB ' + yy + ':'; for (var xx = 55; xx <= 75; ++xx) ln += ' ' + cov[yy * W + xx]; console.log(ln); } }
 
     return composeFrame(out);
   };
