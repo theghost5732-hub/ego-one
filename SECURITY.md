@@ -141,6 +141,34 @@ that host. It has no camera, no motors and no internet account of its own.
   (`tests/test_firmware_regression.py`: `test_security_monitor_is_receive_only`,
   `test_no_deauth_transmitter`.)
 
+## The security event log
+
+The firmware keeps the last 24 security events in a ring: refused and
+locked-out commands (with the source address), pairing windows opened and
+confirmed, token rotations, OTA starts and outcomes, Wi-Fi changes, factory
+resets and boots. `AUDIT` prints them as JSON; `STATUS` reports `audit_events`
+and `audit_tampered`.
+
+Each entry is chained to the one before it with HMAC-SHA256 keyed by the pairing
+token, and the chain is anchored on a value derived from the same token. The log
+holds no secrets, so anyone holding the token can read it, but only a holder of
+the token can produce a chain that verifies. Editing an entry, swapping two,
+inserting one, or writing a whole log under a key you chose all fail to verify,
+and `AUDIT` names the first entry that does not add up.
+
+What this does **not** prove, so nobody trusts it further than it goes:
+
+- **Deleting entries from the end** leaves a shorter chain that still verifies.
+  The total is kept in a second NVS key, so the device reports a gap on the next
+  boot, but not while it is running.
+- **A token rotation starts a new chain**, because the old links cannot be
+  recomputed without the old token. The rotation itself is the first entry of the
+  new chain.
+- **`t` is seconds since boot, not wall-clock time.** There is no RTC, and the
+  device does not trust network time.
+- **It is a record, not a defence.** It tells the owner what happened after the
+  fact; it does not stop the attempt.
+
 ## What is NOT protected
 
 - **Wi-Fi credentials and the pairing token in NVS are not encrypted by

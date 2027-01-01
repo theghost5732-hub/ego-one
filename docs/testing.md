@@ -17,6 +17,7 @@ One table, no adjectives. If a row says "unit tested", a command below runs it a
 | OTA release tool | `tools/ota/sign.py` signs a real image with a key made at test time; the manifest field order, the SHA-256, the 512-character signature and the bound digest (image + version + device) are checked with openssl, and a relabelled version, a foreign device id or a tampered image all fail; the signing key must match the one compiled into the sketch | `tests/test_ota_tool.py` — 8 tests |
 | MQTT codec | CONNECT/PUBLISH/SUBSCRIBE round trips, 8 malformed packet shapes refused, CONNACK return codes, backoff to its cap, 200k fuzz inputs | `tests/test_mqtt.cpp` — 15,133 checks |
 | WebSocket codec | SHA-1 vectors, the RFC 6455 accept example, masked frame round trip, fragmented/oversized/truncated frames refused, 200k fuzz inputs | `tests/test_ws.cpp` — 14,964 checks |
+| Security event log | an event cannot be written before a key is set; the ring keeps the newest 24 and still counts everything; an edited, swapped or forged entry is detected and its index reported; a long detail is truncated, not overflowed; the NVS blob round-trips and a rolled-back one is refused; a counter mismatch is reported as a gap; the JSON render escapes a quote | `tests/test_audit.cpp` — 241 checks |
 | STATUS payload | worst-case JSON fits the firmware buffer (422 of 512 bytes) so a new field cannot break the reply | `tests/test_status_json.cpp` |
 | Firmware source | version, no `setInsecure`/`strcpy`/`strcat`/`sprintf`/`gets`, no credentials in the repo, pairing token from `esp_random`, AUTH2 required on UDP/MQTT/WS, OTA aborts before commit, provisioning requires the token, non-blocking loop, 50 presets, face engine present | `python3 -m unittest discover -s tests` + `firmware/EGO_One_Alpha_v0_9_0/test_firmware_regression.py` (60 + 35 tests) |
 | Static security checks | S20 bounded parsing, S36 OTA root CA, S37 the token is on no wire (firmware, bridge, Android), S38 every file SECURITY.md cites exists, S39 AUDIOHOST stores the address, S40 the nonce is read before `Preferences` closes, S41 the OTA loop is bounded | `tests/test_sec_static.py` (part of the 60 above) |
@@ -63,6 +64,7 @@ g++ -std=c++11 -fsanitize=address,undefined -o /tmp/test_ota  tests/test_ota.cpp
 g++ -std=c++11 -fsanitize=address,undefined -o /tmp/test_mqtt tests/test_mqtt.cpp firmware/EGO_One_Alpha_v0_9_0/ego_mqtt.cpp && /tmp/test_mqtt
 g++ -std=c++11 -fsanitize=address,undefined -o /tmp/test_ws   tests/test_ws.cpp   firmware/EGO_One_Alpha_v0_9_0/ego_ws.cpp   firmware/EGO_One_Alpha_v0_9_0/ego_core.cpp && /tmp/test_ws
 g++ -std=c++11 -fsanitize=address,undefined -o /tmp/test_status tests/test_status_json.cpp firmware/EGO_One_Alpha_v0_9_0/ego_core.cpp && /tmp/test_status
+g++ -std=c++11 -fsanitize=address,undefined -o /tmp/test_audit tests/test_audit.cpp firmware/EGO_One_Alpha_v0_9_0/ego_audit.cpp firmware/EGO_One_Alpha_v0_9_0/ego_core.cpp && /tmp/test_audit
 
 # Python suites
 python3 -m unittest discover -s tests -p 'test_*.py'

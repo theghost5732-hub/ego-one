@@ -104,6 +104,7 @@
 #include "ego_core.h"
 #include "ego_ota.h"
 #include "ego_auth.h"
+#include "ego_audit.h"
 #include "ego_pairing.h"
 #include "ego_stream.h"
 #include <HTTPClient.h>
@@ -488,6 +489,43 @@ ego::TimerStore timerStore;
 ego::MoodEngine moodEngine;
 ego::GestureDetector gestureDetector;
 ego::SessionState hostSession;
+// ---- security event log (1.5.3, unreleased) ----
+// A tamper-evident ring of what happened to the device, chained with the pairing
+// token (see ego_audit.h). It lives in NVS under "ego-audit": "log" is the blob
+// and "seq" the total ever recorded, so entries removed behind the device's back
+// show up as a gap on the next boot.
+ego::audit::Log auditLog;
+static uint32_t auditLastSaveAt = 0;
+
+static void egoAuditPersist() {
+  uint8_t blob[ego::audit::kBlobSize];
+  const size_t length = auditLog.save(blob, sizeof(blob));
+  if (length == 0) return;
+  preferences.begin("ego-audit", false);
+  preferences.putBytes("log", blob, length);
+  preferences.putUInt("seq", auditLog.recorded());
+  preferences.end();
+  auditLastSaveAt = millis();
+}
+
+// Records an event and persists it. Writes are throttled to one NVS write per
+// 10 s unless `urgent`, so a flood of refused commands cannot wear the flash:
+// the entries are kept in RAM either way and the next urgent event saves them.
+static void egoAuditRecord(ego::audit::Event event, const char* detail,
+                           bool urgent = false) {
+  if (!auditLog.record(event, millis() / 1000u, detail)) return;
+  if (urgent || auditLastSaveAt == 0 ||
+      (uint32_t)(millis() - auditLastSaveAt) > 10000u) {
+    egoAuditPersist();
+  }
+}
+
+static void egoAuditAddress(ego::audit::Event event, const IPAddress& address) {
+  char detail[ego::audit::kDetailCapacity];
+  snprintf(detail, sizeof(detail), "%u.%u.%u.%u", address[0], address[1],
+           address[2], address[3]);
+  egoAuditRecord(event, detail);
+}
 // ---- signed OTA state (v1.2.0) ----
 // Public key only. The matching private key never enters this repository;
 // tools/ota/README.md explains how to generate a pair and replace this PEM.
@@ -578,6 +616,9 @@ static bool egoRotateToken() {
   acceptedSinceSave = 0;
   pairing.restore(pairToken);
   egoStreamRefresh();
+  // Re-key the audit chain and make the rotation its first entry.
+  auditLog.setKey(pairToken);
+  egoAuditRecord(ego::audit::Event::TokenRotate, "rotated over serial", true);
   udpLimiter.clear();
   wsLimiter.clear();
   return true;
@@ -881,6 +922,7 @@ void processHostCommand(const char* command) {
       } else if (pairing.begin(millis(), esp_random)) {
         Serial.printf("[PAIR] code %s valid for %u s\n", pairing.code(),
                       (unsigned)(ego::pairing::kWindowMs / 1000));
+        egoAuditRecord(ego::audit::Event::PairingOpen, "code on display", true);
       } else {
         Serial.println("ERR pairing could not start");
       }
@@ -896,8 +938,14 @@ void processHostCommand(const char* command) {
         preferences.putString("token", pairToken);
         preferences.end();
         egoStreamRefresh();
+        // The token is the chain key, so the log starts again from it: links
+        // made under the old key cannot be recomputed without it.
+        auditLog.setKey(pairToken);
+        egoAuditRecord(ego::audit::Event::PairingOk, "token generated", true);
         Serial.println("OK paired");
       } else {
+        egoAuditRecord(ego::audit::Event::PairingFail,
+                       ego::pairing::resultName(result));
         Serial.printf("ERR pair %s\n", ego::pairing::resultName(result));
       }
     } else if (strcmp(sub, "STATUS") == 0) {
@@ -1154,6 +1202,7 @@ void processUdpCommand(const char* command, const IPAddress& sender) {
   const uint32_t now = millis();
   if (!udpLimiter.allow(source, now)) {
     unpairedCommandsDropped++;
+    egoAuditAddress(ego::audit::Event::AuthLockout, sender);
     return;
   }
 
@@ -1167,6 +1216,7 @@ void processUdpCommand(const char* command, const IPAddress& sender) {
     return;
   }
   udpLimiter.recordFailure(source, now);
+  egoAuditAddress(ego::audit::Event::AuthFail, sender);
   unpairedCommandsDropped++;
   Serial.printf("[NET] command refused (%s)\n", ego::auth::resultName(result));
 }
@@ -1206,6 +1256,11 @@ void processSerialCommand(const char* command) {
       return;
     }
     Serial.println("[FACTORY] erasing Wi-Fi credentials, pairing token and preferences");
+    egoAuditRecord(ego::audit::Event::FactoryReset, "serial confirm", true);
+    preferences.begin("ego-audit", false);
+    preferences.remove("log");
+    preferences.remove("seq");
+    preferences.end();
     stopSecurityMonitor("factory reset");
     preferences.begin("ego-net", false);
     preferences.clear();
@@ -1234,6 +1289,7 @@ void processSerialCommand(const char* command) {
     // Serial only. This throws the credential away and the device goes back to
     // needing a code from its own display; it must never be reachable over the
     // network, which is why it lives here and not in processHostCommand.
+    egoAuditRecord(ego::audit::Event::TokenRotate, "forgotten over serial", true);
     lanAuth.clearToken();
     lanAuth.setNonceFloor(0);
     mediaStream.clear();
@@ -1263,6 +1319,7 @@ void processSerialCommand(const char* command) {
       udpStarted = false; speakerUdpStarted = false; wifiStarted = false;
       stopMicrophone(); stopSpeaker();
       WiFi.disconnect(true, true);
+      egoAuditRecord(ego::audit::Event::WifiChange, "cleared", true);
       Serial.println("OK Wi-Fi credentials cleared; network control disabled");
       return;
     }
@@ -1282,6 +1339,7 @@ void processSerialCommand(const char* command) {
     preferences.putString("pass", password);
     preferences.end();
     Serial.println("OK Wi-Fi saved; connecting");
+    egoAuditRecord(ego::audit::Event::WifiChange, "saved", true);
     startWifiFromSavedCredentials();
     return;
   }
@@ -1998,7 +2056,7 @@ static void egoDispatch(const ego::Command& cmd) {
       return;
     }
     // STATUS
-    char json[320];
+    char json[512];
     ego::JsonWriter writer(json, sizeof(json));
     writer.beginObject();
     writer.key("status");
@@ -2016,9 +2074,32 @@ static void egoDispatch(const ego::Command& cmd) {
     writer.key("failures"); writer.number((long)routerState.failures());
     writer.key("fallbacks"); writer.number((long)routerState.fallbacks());
     writer.key("elapsed_ms"); writer.number((long)routerState.elapsedMs(millis()));
+    writer.key("audit_events"); writer.number((long)auditLog.count());
+    writer.key("audit_tampered"); writer.boolean(auditLog.tampered());
     writer.endObject();
     Serial.print("OK ");
     Serial.println(writer.ok() ? json : "{\"error\":\"status too big\"}");
+    return;
+  }
+
+  if (strcmp(name, "AUDIT") == 0) {
+    // The log holds no secrets (event names, uptime seconds, an address), but
+    // it does say when this device was attacked, so it needs the token like any
+    // other command. Over USB serial it is already behind physical access.
+    const char* action = cmd.argCount > 0 ? cmd.args[0] : "SHOW";
+    if (strcmp(action, "CLEAR") == 0) {
+      auditLog.clear();
+      egoAuditPersist();
+      Serial.println("OK audit cleared");
+      return;
+    }
+    char json[768];
+    if (!auditLog.render(json, sizeof(json))) {
+      Serial.println("ERR audit log too big to render");
+      return;
+    }
+    Serial.print("OK ");
+    Serial.println(json);
     return;
   }
 
@@ -2245,7 +2326,7 @@ static bool egoHandleExtended(const char* raw) {
   if (!ego::parseCommand(buffer, length, cmd)) return false;
   const char* name = cmd.name;
   static const char* const extended[] = {"ROUTER", "TIMER", "NOTIFY", "PERSONA", "MOOD",
-                                         "SLEEP", "WAKE", "BATTERY", "TOKEN", "SELFTEST", "TEST", "STATUS", "OTA", "MQTT", "WS", "MDNS", "PROVISION"};
+                                         "SLEEP", "WAKE", "BATTERY", "TOKEN", "SELFTEST", "TEST", "STATUS", "OTA", "MQTT", "WS", "MDNS", "PROVISION", "AUDIT"};
   bool handled = false;
   for (size_t i = 0; i < sizeof(extended) / sizeof(extended[0]); ++i) {
     if (strcmp(name, extended[i]) == 0) { handled = true; break; }
@@ -2378,6 +2459,7 @@ static void egoOtaRun(const char* url) {
   }
 
   otaJob.begin(manifest, FIRMWARE_VERSION, egoDeviceId());
+  egoAuditRecord(ego::audit::Event::OtaStart, manifest.version, true);
   otaLastState = ego::ota::State::RECEIVING;
   WiFiClient* stream = http.getStreamPtr();
   uint8_t buffer[1024];
@@ -2427,6 +2509,7 @@ static void egoOtaRun(const char* url) {
   if (aborted) {
     Update.abort();
     otaLastState = otaJob.state();
+    egoAuditRecord(ego::audit::Event::OtaFail, "transfer aborted", true);
     return;
   }
 
@@ -2437,6 +2520,7 @@ static void egoOtaRun(const char* url) {
     Update.abort();
     Serial.print("[OTA] rejected: ");
     Serial.println(ego::ota::stateName(result));
+    egoAuditRecord(ego::audit::Event::OtaFail, ego::ota::stateName(result), true);
     return;
   }
   if (!Update.end(true)) {
@@ -2451,6 +2535,7 @@ static void egoOtaRun(const char* url) {
   preferences.putUChar("pending", 1);
   preferences.end();
   ego::ota::rollbackBegin(otaRollback, millis(), OTA_ROLLBACK_WINDOW_MS);
+  egoAuditRecord(ego::audit::Event::OtaOk, manifest.version, true);
   Serial.printf("[OTA] %s verified and written; rebooting in 2 s (send OTA CONFIRM after reboot)\n",
                 manifest.version);
   delay(2000);
@@ -3241,6 +3326,31 @@ void setup() {
     mediaStream.clear();
     speakerStream.clear();
     Serial.println("[AUTH] not paired: send PAIR START, then PAIR CONFIRM <code from the display>");
+  }
+  // Security event log. Keyed by the pairing token: an edited log cannot be
+  // made to verify without it. An unpaired device has no key yet, so it records
+  // nothing until it pairs (PAIR CONFIRM re-keys and starts the chain).
+  auditLog.setKey(pairToken);
+  if (pairToken[0] != '\0') {
+    preferences.begin("ego-audit", true);
+    const size_t storedLength = preferences.getBytesLength("log");
+    const uint32_t storedSeq = preferences.getUInt("seq", ego::audit::kNoCounter);
+    uint8_t auditBlob[ego::audit::kBlobSize];
+    bool auditLoaded = false;
+    if (storedLength == sizeof(auditBlob)) {
+      preferences.getBytes("log", auditBlob, sizeof(auditBlob));
+      auditLoaded = auditLog.load(auditBlob, sizeof(auditBlob));
+    }
+    preferences.end();
+    if (auditLoaded) {
+      auditLog.setExpectedRecorded(storedSeq);
+      if (auditLog.tampered()) {
+        Serial.println("[AUDIT] the stored event log does not verify: entries were changed or removed");
+      }
+    } else if (storedLength > 0) {
+      Serial.println("[AUDIT] stored event log unreadable; starting a new one");
+    }
+    egoAuditRecord(ego::audit::Event::Boot, FIRMWARE_VERSION, true);
   }
   egoOtaBootCheck(millis());
   egoMqttInitTopics();

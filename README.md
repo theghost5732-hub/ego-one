@@ -46,7 +46,7 @@ is the threat model and `docs/protocol-changes.md` is the migration list.
 - `SECURITY.md` is the threat model: who the adversary is, what is protected, and what is **not** (NVS is not encrypted without a flash-encryption build, serial is a trusted channel, the LAN link is not TLS).
 - Pairing: the device generates a 32-hex-character token from the hardware RNG on first boot and stores it in NVS. Since v1.5.2 the token never crosses the network: a control command is `AUTH2 <nonce> <hmac> <command>` with `hmac = HMAC-SHA256(token, nonce || ' ' || command)`, compared in constant time. Failed attempts lock that source address with exponential backoff; the owner's address is not affected.
 - Command parsing goes through `ego_core.cpp`: bounded lines (192 bytes), at most 8 arguments, strict integer parsing, no `strcpy`/`strcat`/`sprintf`/`gets`, no `sscanf` on network input.
-- New commands: `ROUTER ...` (model router), `TIMER`, `NOTIFY`, `PERSONA`, `MOOD`, `SLEEP`, `WAKE`, `BATTERY`, `TOKEN ROTATE`, `STATUS` (one-line JSON telemetry), `SELFTEST`, `TEST` (on-device tests).
+- New commands: `ROUTER ...` (model router), `TIMER`, `NOTIFY`, `PERSONA`, `MOOD`, `SLEEP`, `WAKE`, `BATTERY`, `TOKEN ROTATE`, `STATUS` (one-line JSON telemetry), `AUDIT` (tamper-evident security event log), `SELFTEST`, `TEST` (on-device tests).
 - `docs/router.md` documents the router protocol, the host bridge, and how to add a provider without touching the firmware.
 - Tests: nine native suites under `tests/` (with ASan/UBSan), the Python source and static security checks, and the bridge suites under `dashboard/tests/`. CI in `.github/workflows/build.yml` builds every one of them, then compiles the sketch for ESP32 core 2.0.17.
 

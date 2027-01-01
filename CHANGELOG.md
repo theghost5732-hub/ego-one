@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased — the next release (1.5.3)
+
+- **The device now keeps a tamper-evident record of what happened to it.**
+  `AUDIT` prints the last 24 security events (failed and locked-out commands with
+  the source address, pairing windows opened and confirmed, token rotations, OTA
+  starts and outcomes, Wi-Fi changes, factory resets, boots). Each entry is
+  chained to the one before it with HMAC-SHA256 keyed by the pairing token, so a
+  log that was edited, reordered or forged by someone without the token fails to
+  verify, and `AUDIT` names the first entry that does not add up. The ring is
+  saved in NVS with a separate counter, so entries removed behind the device's
+  back show up as a gap on the next boot. NVS writes are throttled to one per
+  10 s except for urgent events, so a flood of refused commands cannot wear the
+  flash. `STATUS` gained `audit_events` and `audit_tampered`.
+  `SECURITY.md` states exactly what the chain does not prove.
+
 ## 1.5.2 — 2026-12-31
 
 A hotfix release after the owner read the code behind 1.5.1. Three defects were

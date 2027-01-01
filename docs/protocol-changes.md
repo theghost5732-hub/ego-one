@@ -166,3 +166,22 @@ speaker  "EGT1"[seq 2 LE][count 2 LE][counter 4 BE][samples count][tag 8]
   other host has to implement the two lines above.
 * Nothing changes for a device with no pairing token: it accepts no stream at
   all, which is the intended state before pairing.
+
+## AUDIT (1.5.3, additive)
+
+`AUDIT` returns one line of JSON:
+
+```
+OK {"entries":3,"recorded":3,"keyed":true,"tampered":false,
+    "events":[{"e":"boot","t":2,"d":"1.5.2"},
+              {"e":"auth_fail","t":31,"d":"192.168.1.7"},
+              {"e":"auth_lockout","t":31,"d":"192.168.1.7"}]}
+```
+
+`entries` is how many are held (at most 24, oldest dropped), `recorded` how many
+have ever been written, `t` is seconds since boot. `AUDIT CLEAR` empties the log.
+Both go through the normal `AUTH2` envelope, so a host needs the token like any
+other command. `STATUS` gained `audit_events` and `audit_tampered`.
+
+Nothing here is required for a host to keep working: an older bridge simply does
+not ask.
