@@ -21,6 +21,11 @@
   JSONL of the drive, and answers `GET /api/obd` and `POST /api/obd/command`
   (including the two-step `CLEAR_ARM` / `CLEAR_CONFIRM`). An OBD reply is routed
   away from the router telemetry, so the two JSON shapes cannot be confused.
+- **Android Auto is documented as not possible, not promised.** `android/carapp/`
+  holds the smallest Car App Library skeleton and a README that says plainly why
+  live car diagnostics is not a category the car screen supports, that sideloading
+  and developer mode do not change that, and that a desktop head unit run would
+  prove nothing. Nothing there is built or run.
 - **A screen for the car.** `/obd` (or `/obd.html`) is a page built for a tablet
   on the dash: engine speed and road speed as the two large numbers, the rest as
   a grid, an alert strip when a value leaves its range, the fault codes with
