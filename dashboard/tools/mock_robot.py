@@ -27,7 +27,7 @@ import sys
 import threading
 import time
 
-VERSION = "1.5.1"
+VERSION = "1.5.2"
 FACES = [
     "neutral", "happy", "very_happy", "excited", "delighted", "curious", "very_curious",
     "thinking", "deep_thinking", "listening", "attentive", "speaking", "whispering",
@@ -48,6 +48,7 @@ class MockRobot:
     def __init__(self, port=4210, token=None, host="127.0.0.1", verbose=False, log_path=None):
         self.port = port
         self.token = token or ""
+        self.last_nonce = {}       # client id -> highest AUTH2 nonce, like the device
         self.host = host
         self.verbose = verbose
         self.log_path = log_path
@@ -156,23 +157,39 @@ class MockRobot:
 
     def _handle(self, line, addr):
         authenticated = False
-        if self.token and line.startswith("AUTH "):
-            # v1.5.1: AUTH <token> <nonce> <command>
-            fields = line[5:].split(" ", 2)
-            if fields[0] != self.token:
-                self._note("ERR token mismatch")
+        if line.startswith("AUTH2 "):
+            # v1.5.2: AUTH2 <client> <nonce> <hmac> <command>; no token on the wire.
+            fields = line[6:].split(" ", 3)
+            if len(fields) < 4 or not fields[1].isdigit():
+                self._note("ERR malformed AUTH2")
                 return None
-            if len(fields) < 3 or not fields[1].isdigit():
-                self._note("ERR missing nonce")
+            client, nonce, mac, command = fields[0], fields[1], fields[2], fields[3]
+            if not client or len(client) > 8 or any(c not in "0123456789abcdef" for c in client):
+                self._note("ERR bad client id")
                 return None
-            line = fields[2]
+            if nonce != str(int(nonce)) or len(nonce) > 10:
+                self._note("ERR non-canonical nonce")
+                return None
+            if self.token:
+                expected = hmac.new(self.token.encode(),
+                                    (client + " " + nonce + " " + command).encode(),
+                                    hashlib.sha256).hexdigest()
+                if not hmac.compare_digest(mac, expected):
+                    self._note("ERR bad MAC")
+                    return None
+                floor = self.last_nonce.get(client, -1)
+                if int(nonce) <= floor:
+                    self._note("ERR replay")
+                    return None
+                self.last_nonce[client] = int(nonce)
+            line = command
             authenticated = True
         elif line.startswith("AUTH "):
-            # No token configured: accept the envelope and use the command.
-            fields = line[5:].split(" ", 2)
-            if len(fields) >= 3:
-                line = fields[2]
-                authenticated = True
+            # v1.5.1 envelope. The firmware refuses this on the network; the mock
+            # keeps parsing it only so a test can prove the bridge no longer
+            # sends it.
+            self._note("ERR legacy AUTH envelope (removed in v1.5.2)")
+            return None
         if authenticated or not self.token:
             self.parsed_commands.append(line)
         if line == "STATUS":

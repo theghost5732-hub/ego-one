@@ -1,5 +1,12 @@
 # Polyglot apps: Rust, MicroPython and C
 
+> **Archived in v1.5.2.** The three ports described below were removed from
+> `main` at the owner's request: keeping the face engine in four languages cost
+> time and served no product goal. They are preserved, unchanged, on the
+> `archive/polyglot` branch (the tree of v1.5.1). This document is kept as the
+> record of what they were and what they proved; the paths it mentions exist
+> only on that branch.
+
 Three ports of EGO One's face engine and wire protocol, next to the Arduino
 firmware in `firmware/`. They exist to answer one question: is the behaviour the
 firmware encodes actually *the* behaviour, or an accident of one C++ sketch?

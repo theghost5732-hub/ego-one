@@ -15,7 +15,7 @@
 // Wrong codes are limited to three per window. A new request replaces the old
 // one, so a stranger cannot keep a window open.
 //
-// Portable C++11, no Arduino dependency: tests/test_auth.cpp runs this file.
+// Portable C++11, no Arduino dependency: tests/test_pairing.cpp runs this file.
 //
 // MIT, copyright Mohamed Rabia. Part of M19 Robotics.
 #ifndef EGO_PAIRING_H

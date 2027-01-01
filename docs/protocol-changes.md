@@ -1,5 +1,12 @@
 # Protocol changes in v1.5.0 (breaking)
 
+> **Superseded in part by v1.5.2.** The `AUTH <token> <nonce> <command>`
+> envelope described below was replaced by
+> `AUTH2 <nonce> <hmac> <command>`: the token is no longer sent at all. Read
+> `docs/migration-1.5.1-to-1.5.2.md` for the current form. Everything else here
+> (pairing on the display, signed OTA v2, the bridge token, the replay floor)
+> still applies.
+
 The security review of 2026-12-31 changed the wire protocol in four places and
 the host bridge in three. Nothing here is optional: a host built for v1.4.0
 cannot command a v1.5.0 device, and the dashboard will not answer without its
@@ -159,3 +166,22 @@ speaker  "EGT1"[seq 2 LE][count 2 LE][counter 4 BE][samples count][tag 8]
   other host has to implement the two lines above.
 * Nothing changes for a device with no pairing token: it accepts no stream at
   all, which is the intended state before pairing.
+
+## AUDIT (1.5.3, additive)
+
+`AUDIT` returns one line of JSON:
+
+```
+OK {"entries":3,"recorded":3,"keyed":true,"tampered":false,
+    "events":[{"e":"boot","t":2,"d":"1.5.2"},
+              {"e":"auth_fail","t":31,"d":"192.168.1.7"},
+              {"e":"auth_lockout","t":31,"d":"192.168.1.7"}]}
+```
+
+`entries` is how many are held (at most 24, oldest dropped), `recorded` how many
+have ever been written, `t` is seconds since boot. `AUDIT CLEAR` empties the log.
+Both go through the normal `AUTH2` envelope, so a host needs the token like any
+other command. `STATUS` gained `audit_events` and `audit_tampered`.
+
+Nothing here is required for a host to keep working: an older bridge simply does
+not ask.

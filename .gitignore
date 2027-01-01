@@ -1,5 +1,3 @@
-<<<<<<< HEAD
-=======
 # preview generator output (the PNGs under preview/ are committed)
 preview/raw/
 tools/preview/preview
@@ -7,9 +5,10 @@ tools/preview/preview
 # PlatformIO
 .pio/
 .pioenvs/
->>>>>>> origin/main
+
 # bridge runtime state (holds your robot IP / token)
 dashboard/config/bridge.json
+
 # android build outputs
 android/build/
 android/.gradle/
@@ -17,20 +16,11 @@ android/local.properties
 android/app/build/
 android/app/src/main/assets/web/
 android/debug.keystore
-# python
-__pycache__/
-*.pyc
-<<<<<<< HEAD
-=======
-# polyglot ports
-rust/target/
-c/build/
-micropython/frames/
->>>>>>> origin/main
+
 # local secrets (MQTT credentials, CA bundles)
 firmware/EGO_One_Alpha_v0_9_0/secrets.h
 
-# Python bytecode
+# python
 __pycache__/
 *.pyc
 

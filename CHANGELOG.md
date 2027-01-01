@@ -1,5 +1,121 @@
 # Changelog
 
+## Unreleased — the next release (1.5.3)
+
+- **The device now keeps a tamper-evident record of what happened to it.**
+  `AUDIT` prints the last 24 security events (failed and locked-out commands with
+  the source address, pairing windows opened and confirmed, token rotations, OTA
+  starts and outcomes, Wi-Fi changes, factory resets, boots). Each entry is
+  chained to the one before it with HMAC-SHA256 keyed by the pairing token, so a
+  log that was edited, reordered or forged by someone without the token fails to
+  verify, and `AUDIT` names the first entry that does not add up. The ring is
+  saved in NVS with a separate counter, so entries removed behind the device's
+  back show up as a gap on the next boot. NVS writes are throttled to one per
+  10 s except for urgent events, so a flood of refused commands cannot wear the
+  flash. `STATUS` gained `audit_events` and `audit_tampered`.
+  `SECURITY.md` states exactly what the chain does not prove.
+
+## 1.5.2 — 2026-12-31
+
+A hotfix release after the owner read the code behind 1.5.1. Three defects were
+confirmed on `b92a47a`, plus one design change and a pile of clean-up.
+
+**The host has to be updated with the device, again.** The command envelope
+changed from `AUTH <token> <nonce> <command>` to
+`AUTH2 <nonce> <hmac> <command>`. A 1.5.1 bridge or APK cannot command a 1.5.2
+robot, and a 1.5.2 host cannot command a 1.5.1 robot.
+
+Fixed:
+
+- **`AUDIOHOST` never stored the host address.** The branch parsed the address,
+  saved only the port, and printed `OK audio host=<ip>:<port>`. `audioHostIp`
+  stayed `0.0.0.0`, so `AUDIO START`, `TTS START` and every microphone, speaker
+  and display packet were refused with "ERR set AUDIOHOST first" while the
+  device said it had accepted the command. One line: `audioHostIp = requested;`.
+- **The replay floor was lost on every reboot.** `setup()` called
+  `preferences.end()` and then read the nonce on the closed handle, which returns
+  0 every time. The NVS write happened; the restore did not. The floor is now
+  read before `end()`, and `tests/attack_hardening.cpp` H4/H4b check both the
+  block and the residual window.
+- **`SECURITY.md` cited six test files that did not exist.** `test_auth.cpp`,
+  `sec_tests.cpp`, `attack_hardening.cpp`, `test_sec_static.py`,
+  `test_bridge_sec.py` and `test_bridge_attack.py` are now real, they run in CI,
+  and `tests/test_sec_static.py` fails if the document ever names a file that is
+  not in the tree.
+- **The token crossed the network in clear.** Every command frame carried the
+  32-character pairing token, so anyone on the same Wi-Fi could read it from one
+  packet and own the robot. Now:
+  `AUTH2 <nonce> <hmac> <command>` with
+  `hmac = HMAC-SHA256(token, nonce || ' ' || command)`, compared in constant
+  time. Firmware, dashboard bridge and Android app changed together. The old
+  `AUTH` form is still parsed on USB serial only.
+- **Five bad commands from a stranger locked out the owner.** The lockout was
+  one global counter. It is now a per-source table (`ego::auth::SourceLimiter`),
+  used per client address on UDP and WebSocket.
+- **`TOKEN ROTATE` printed the old token and changed nothing.** It now generates
+  a new 128-bit token, stores it, re-derives the stream keys and prints the new
+  value on serial.
+- **The OTA download loop could hang `loop()` forever.** It ran until the server
+  closed the connection. It now stops at the size the manifest signed, refuses a
+  short image, and gives up after 180 s.
+- **One nonce counter for every host.** The PC bridge and the Android app shared
+  one replay floor, so whichever was behind had its commands refused. The floor
+  is now per client (`AUTH2 <client> <nonce> <hmac> <command>`), and the client
+  id is inside the MAC, so a frame cannot be relabelled as another host.
+- **An MQTT or WebSocket reconnect froze the face for 5-6 s.** The connect
+  timeout is 2 s, the CONNACK and handshake waits are 1.5 s and 2 s, and no
+  handshake is attempted while the microphone or speaker is running. A TLS
+  `connect()` still blocks for up to 2 s: a fully non-blocking client needs a
+  different TLS stack.
+- **The bridge ignored mDNS.** The robot advertises `_ego._tcp.local` (with an
+  `id` TXT record and no version), but `discover()` only broadcast a `PING`, so
+  a name never appeared and multicast-only networks found nothing. Discovery now
+  asks mDNS first and merges the PING sweep, with a small DNS codec and no new
+  dependency.
+- **The WebSocket client verified its host with the MQTT broker's root CA.**
+  The dashboard host and the broker are different servers. `EGO_WS_ROOT_CA` is
+  now its own setting and falls back to `EGO_MQTT_ROOT_CA` when you leave it
+  undefined, so existing `secrets.h` files keep working.
+- **`test_stream.cpp` did not compile without `<ctime>`.** Added.
+- **`.gitignore` had committed merge-conflict markers.** Cleaned; the polyglot
+  build directories are gone with the ports.
+
+Removed:
+
+- **The C, Rust and MicroPython ports** (`c/`, `rust/`, `micropython/`). Keeping
+  the face engine in four languages cost time and served no product goal. The
+  tree of v1.5.1 is preserved on the `archive/polyglot` branch; `docs/polyglot.md`
+  now says so at the top.
+
+`tools/ota/sign.py` now refuses to sign with a key whose public half is not the
+`EGO_OTA_PUBLIC_KEY` in the sketch, which turns a silent OTA failure (image
+downloads, signature fails, robot keeps the old firmware) into a build error.
+
+Tests added in this release: `tests/test_pairing.cpp` (108 checks: the pairing
+window, expiry, attempt limit, rate limit and that the token only ever comes
+from the device RNG) and `tests/test_ota_tool.py` (5 tests: `tools/ota/sign.py`
+produces a manifest that verifies under the device's own rule).
+
+The Android controller is rebuilt from this source (`android/dist/`), so the APK
+that ships with the branch speaks AUTH2. It is still debug-signed and has not
+been run against a robot.
+
+The **no-API-key path is built**: `dashboard/server/browser_provider.py` drives a
+Chrome the owner started with `--remote-debugging-port` over the DevTools
+protocol (open the page, type the prompt, submit, wait for the site to stop
+generating, read the answer, stream it in chunks), and `/api/chat` accepts a
+provider with `"kind": "browser"`. It is tested against a real headless Chrome;
+no real site has been driven yet, and the Chrome profile is a credential that
+stays outside the repository.
+
+Tooling:
+
+- **CI runs every native test and every Python test**, not just `test_core`:
+  `test_auth`, `sec_tests`, `attack_hardening`, `test_stream`, `test_ota`,
+  `test_mqtt`, `test_ws`, `test_status_json`, plus the bridge suites and the
+  source regression tests, with the Python suite run once from the repo root and
+  once for `dashboard/tests`.
+
 ## 1.5.1 — 2026-12-31
 
 **The host has to be updated with the device.** If you flash 1.5.1 and keep a

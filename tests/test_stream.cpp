@@ -19,6 +19,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <ctime>   // clock(), used by the tag-timing report
+
 #include <string>
 #include <vector>
 

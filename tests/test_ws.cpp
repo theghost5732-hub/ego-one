@@ -1,6 +1,6 @@
 // tests/test_ws.cpp — native tests for the WebSocket handshake and frame codec.
-//   g++ -std=c++11 -Wall -Wextra -fsanitize=address,undefined -o /tmp/test_ws \
-//       tests/test_ws.cpp firmware/EGO_One_Alpha_v0_9_0/ego_ws.cpp \
+//   g++ -std=c++11 -Wall -Wextra -fsanitize=address,undefined -o /tmp/test_ws
+//       tests/test_ws.cpp firmware/EGO_One_Alpha_v0_9_0/ego_ws.cpp
 //       firmware/EGO_One_Alpha_v0_9_0/ego_core.cpp && /tmp/test_ws
 #include <stdio.h>
 #include <string.h>

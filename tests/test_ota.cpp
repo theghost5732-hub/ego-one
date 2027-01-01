@@ -1,7 +1,7 @@
 // tests/test_ota.cpp — native tests for the signed-OTA logic (ego_ota.*).
 //
-//   g++ -std=c++11 -Wall -Wextra -fsanitize=address,undefined -o /tmp/test_ota \
-//       tests/test_ota.cpp firmware/EGO_One_Alpha_v0_9_0/ego_ota.cpp \
+//   g++ -std=c++11 -Wall -Wextra -fsanitize=address,undefined -o /tmp/test_ota
+//       tests/test_ota.cpp firmware/EGO_One_Alpha_v0_9_0/ego_ota.cpp
 //       firmware/EGO_One_Alpha_v0_9_0/ego_core.cpp && /tmp/test_ota
 //
 // The signature check uses a real RSA-2048 key made with openssl at test time,

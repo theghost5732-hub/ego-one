@@ -100,11 +100,46 @@ public class NativeBridge {
         return nonce;
     }
 
+    /**
+     * v1.5.2 envelope: AUTH2 &lt;client&gt; &lt;nonce&gt; &lt;hmac&gt; &lt;command&gt;, where
+     * hmac = HMAC-SHA256(key = the 32 ASCII characters of the pairing token,
+     *                    message = client + " " + nonce + " " + command).
+     *
+     * The client id is this app's own ("a1"); the device keeps a replay floor
+     * per client, so the phone's commands are not refused because the PC
+     * bridge's counter is ahead.
+     *
+     * The token itself never goes on the wire, so a phone on the same Wi-Fi
+     * cannot hand an attacker a working credential by getting sniffed. The
+     * firmware refuses the old AUTH frame on every network channel.
+     */
+    /** This app's client id on the robot's per-client replay floor. */
+    static final String CLIENT_ID = "a1";
+
     private String frame(String token, String command) {
-        if (token != null && !token.isEmpty()) {
-            return "AUTH " + token + " " + nextNonce() + " " + command;
+        if (token == null || token.isEmpty()) {
+            return command;
         }
-        return command;
+        long value = nextNonce();
+        String nonce = Long.toString(value);
+        String mac;
+        try {
+            mac = authMac(token, CLIENT_ID, nonce, command);
+        } catch (Exception e) {
+            return command;   // no MAC means no usable frame; the device refuses it
+        }
+        return "AUTH2 " + CLIENT_ID + " " + nonce + " " + mac + " " + command;
+    }
+
+    /** HMAC-SHA256(token, client + " " + nonce + " " + command) as lowercase hex. */
+    static String authMac(String token, String client, String nonce, String command) throws Exception {
+        if (token == null || token.length() != 32) throw new Exception("no robot token");
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(token.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+        byte[] digest = mac.doFinal((client + " " + nonce + " " + command).getBytes(StandardCharsets.UTF_8));
+        StringBuilder hex = new StringBuilder(digest.length * 2);
+        for (byte b : digest) hex.append(String.format("%02x", b & 0xFF));
+        return hex.toString();
     }
 
     private static String err(String message) {
@@ -183,7 +218,7 @@ public class NativeBridge {
     public String send(String host, int port, String token, String command) {
         if (host == null || host.trim().isEmpty()) return err("no host");
         if (command == null || command.trim().isEmpty()) return err("empty command");
-        if (command.length() >= 128) return err("command longer than the firmware buffer (128 bytes)");
+        if (command.length() >= 160) return err("command longer than the firmware buffer (256 bytes with the envelope)");
         DatagramSocket socket = null;
         try {
             socket = new DatagramSocket();

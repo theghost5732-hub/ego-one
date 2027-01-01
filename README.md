@@ -2,11 +2,20 @@
 
 Firmware for EGO One, a small ESP32 companion robot with an expressive OLED face. Part of the M19 Robotics project in Egypt.
 
-**Status: alpha.** Firmware **1.5.1** changes the protocol: a 1.4.0 host can no
-longer draw on the screen or drive the speaker. Read `docs/migration-1.4-to-1.5.md`
-before flashing a device you already use, and see `CHANGELOG.md`. The firmware compiles and its source-level regression tests pass. The author is testing it on real hardware now, so expect rough edges.
+**Status: alpha.** Firmware **1.5.2** changes the command envelope: the pairing
+token is no longer sent over the network (`AUTH2 <nonce> <hmac> <command>`).
+A 1.5.1 host cannot command a 1.5.2 robot, and a 1.4.0 host can no longer draw on
+the screen or drive the speaker. Read `docs/migration-1.5.1-to-1.5.2.md` and
+`docs/migration-1.4-to-1.5.md` before flashing a device you already use, and see
+`CHANGELOG.md`. The firmware compiles, every native and Python test in the
+repository passes, and the source-level regression tests pass. The author is
+testing it on real hardware now, so expect rough edges.
 
-> **التطبيق محتاج بناء APK قبل الاستخدام، التعديل لم يُختبر.** The Android app's `AUTH` frame changed in v1.5.1 (it now carries a nonce). That edit has **not been compiled or tested**: there is no Android SDK on the machine where it was made. Build an APK (`android/build_apk.sh`) and run one command against a real robot before treating the app as working.
+> **v1.5.2: the Android APK is rebuilt, not yet run on a phone.** The app now
+> sends `AUTH2 a1 <nonce> <hmac> <command>` and keeps the pairing token off the
+> wire. `android/dist/` was built from this source and the dex carries the new
+> frame, but nobody has installed it and commanded a robot: do that once before
+> treating the app as working.
 
 ## What it does (v0.9.0)
 
@@ -35,11 +44,11 @@ is the threat model and `docs/protocol-changes.md` is the migration list.
 ## Security, router and host bridge (v1.1.0)
 
 - `SECURITY.md` is the threat model: who the adversary is, what is protected, and what is **not** (NVS is not encrypted without a flash-encryption build, serial is a trusted channel, the LAN link is not TLS).
-- Pairing: the device generates a 32-hex-character token from the hardware RNG on first boot, stores it in NVS, and accepts control commands only from the paired host with `AUTH <token> <command>`. Comparisons are constant-time; failed attempts lock the session with exponential backoff.
+- Pairing: the device generates a 32-hex-character token from the hardware RNG on first boot and stores it in NVS. Since v1.5.2 the token never crosses the network: a control command is `AUTH2 <nonce> <hmac> <command>` with `hmac = HMAC-SHA256(token, nonce || ' ' || command)`, compared in constant time. Failed attempts lock that source address with exponential backoff; the owner's address is not affected.
 - Command parsing goes through `ego_core.cpp`: bounded lines (192 bytes), at most 8 arguments, strict integer parsing, no `strcpy`/`strcat`/`sprintf`/`gets`, no `sscanf` on network input.
-- New commands: `ROUTER ...` (model router), `TIMER`, `NOTIFY`, `PERSONA`, `MOOD`, `SLEEP`, `WAKE`, `BATTERY`, `TOKEN ROTATE`, `STATUS` (one-line JSON telemetry), `SELFTEST`, `TEST` (on-device tests).
+- New commands: `ROUTER ...` (model router), `TIMER`, `NOTIFY`, `PERSONA`, `MOOD`, `SLEEP`, `WAKE`, `BATTERY`, `TOKEN ROTATE`, `STATUS` (one-line JSON telemetry), `AUDIT` (tamper-evident security event log), `SELFTEST`, `TEST` (on-device tests).
 - `docs/router.md` documents the router protocol, the host bridge, and how to add a provider without touching the firmware.
-- Tests: `tests/test_core.cpp` (native, with ASan/UBSan) and `tests/test_firmware_regression.py`. CI workflow in `.github/workflows/build.yml` builds for ESP32 core 2.0.17 and runs both suites.
+- Tests: nine native suites under `tests/` (with ASan/UBSan), the Python source and static security checks, and the bridge suites under `dashboard/tests/`. CI in `.github/workflows/build.yml` builds every one of them, then compiles the sketch for ESP32 core 2.0.17.
 
 
 ## Signed OTA (v1.2.0)
@@ -48,11 +57,11 @@ is the threat model and `docs/protocol-changes.md` is the migration list.
 
 ## MQTT over TLS (v1.3.0)
 
-`MQTT [ON|OFF]` and the status JSON expose a TLS-only broker link: `WiFiClientSecure` with the root CA from `secrets.h`, CONNECT/SUBSCRIBE/PUBLISH/PINGREQ implemented in `ego_mqtt.cpp` (QoS 0, strict decoding, bounded buffers), exponential backoff on every failure, status published every 30 s and on connect. Commands arriving on `ego/<id>/cmd` must still carry `AUTH <token> `, because a broker identity is not the device's pairing. Copy `secrets.h.example` to `secrets.h` (git-ignored) to enable it; without that file the firmware builds and MQTT stays off.
+`MQTT [ON|OFF]` and the status JSON expose a TLS-only broker link: `WiFiClientSecure` with the root CA from `secrets.h`, CONNECT/SUBSCRIBE/PUBLISH/PINGREQ implemented in `ego_mqtt.cpp` (QoS 0, strict decoding, bounded buffers), exponential backoff on every failure, status published every 30 s and on connect. Commands arriving on `ego/<id>/cmd` must still carry the `AUTH2` envelope, because a broker identity is not the device's pairing. Copy `secrets.h.example` to `secrets.h` (git-ignored) to enable it; without that file the firmware builds and MQTT stays off.
 
 ## WebSocket over TLS, mDNS, heartbeat, provisioning (v1.4.0)
 
-- `WS [ON|OFF]`: RFC 6455 text frames over `WiFiClientSecure`, handshake `Sec-WebSocket-Accept` verified, masked client frames, fragmented and oversized frames refused, exponential backoff, `AUTH <token> ` required on every command frame. Codec and handshake math in `ego_ws.cpp`, tested natively (SHA-1 vectors, the RFC 6455 accept example, frame round trips, 200k fuzz inputs).
+- `WS [ON|OFF]`: RFC 6455 text frames over `WiFiClientSecure`, handshake `Sec-WebSocket-Accept` verified, masked client frames, fragmented and oversized frames refused, exponential backoff, the `AUTH2` envelope required on every command frame. Codec and handshake math in `ego_ws.cpp`, tested natively (SHA-1 vectors, the RFC 6455 accept example, frame round trips, 200k fuzz inputs).
 - `MDNS`: advertises `ego-one.local` and an `_ego._tcp` service with firmware version and device id, started on every successful Wi-Fi connect.
 - Heartbeat in the `STATUS` JSON: `rssi`, `host_last_seen_s`, `commands_ok`, `commands_rejected`, `mqtt`, `ws`, `mdns`, `ota`, `ota_pending`.
 - `PROVISION START|STOP|STATUS`: opens an open AP named `EGO-One-XXXX` with a five-minute window and a single form; nothing is stored unless the pairing token matches, and the password is never logged. On success it writes NVS and restarts into station mode.

@@ -1,11 +1,19 @@
 /*
-  EGO ONE firmware v1.4.0
+  EGO ONE firmware v1.5.2
   Single-file modular firmware, specialist workstreams integrated.
+
+  v1.5.2 (hotfix after the 1.5.1 code review):
+    - AUTH2 <nonce> <hmac> <command>: the pairing token never crosses the
+      network (firmware, dashboard bridge and Android app changed together)
+    - AUDIOHOST stores the host address again (audio was unreachable)
+    - the replay floor is read from NVS before Preferences is closed
+    - lockout is per source address, so a stranger cannot lock the owner out
+    - TOKEN ROTATE actually rotates; the OTA download stops at the signed size
 
   v1.4.0 (this version):
     - ego_core: bounded command parser, SHA-256/HMAC, JSON writer, provider
       router, timers, mood engine, gesture classifier, session lockout
-    - pairing token from esp_random in NVS; AUTH on every network command
+    - pairing token from esp_random in NVS; AUTH2 on every network command
     - signed OTA (RSA-2048) with 90 s probation rollback
     - MQTT and WebSocket over TLS with exponential backoff
     - mDNS (ego-one.local), heartbeat fields, token-gated Wi-Fi provisioning
@@ -96,6 +104,7 @@
 #include "ego_core.h"
 #include "ego_ota.h"
 #include "ego_auth.h"
+#include "ego_audit.h"
 #include "ego_pairing.h"
 #include "ego_stream.h"
 #include <HTTPClient.h>
@@ -124,6 +133,12 @@ static const char EGO_MQTT_ROOT_CA[] = "";
 #ifndef EGO_WS_ENABLED
 #define EGO_WS_ENABLED 0
 #endif
+// v1.5.2: the WebSocket client used to verify the host with the *MQTT broker's*
+// root CA, which is a different server. It now has its own CA and falls back to
+// the MQTT one only when you leave it undefined, which is the old behaviour.
+#ifndef EGO_WS_ROOT_CA
+#define EGO_WS_ROOT_CA EGO_MQTT_ROOT_CA
+#endif
 #if !EGO_WS_ENABLED
 #define EGO_WS_HOST ""
 #define EGO_WS_PORT 0
@@ -147,7 +162,7 @@ static constexpr uint8_t PIN_I2C_SCL = 22;
 static constexpr uint8_t PIN_TOUCH   = 4;
 static constexpr uint16_t UDP_PORT   = 4210;
 static constexpr uint16_t SPEAKER_UDP_PORT = 4211;
-static constexpr char FIRMWARE_VERSION[] = "1.5.1";
+static constexpr char FIRMWARE_VERSION[] = "1.5.2";
 static constexpr size_t MEDIA_FRAME_BYTES = 1024; // 128x64 monochrome XBM
 // Audio capture is opt-in at runtime: AUDIO START / AUDIO STOP.
 static constexpr i2s_port_t MIC_I2S_PORT = I2S_NUM_1;
@@ -242,10 +257,16 @@ uint32_t audioPacketsSent = 0;
 uint32_t audioPacketsDropped = 0;
 // Pairing and command authorization. Both live in portable modules so the code
 // that runs here is the code the PC tests exercise (tests/test_auth.cpp).
-// Pairing now needs a code shown on this display, and every command needs
-// "AUTH <token 32 hex> <nonce> <command>" with a nonce that never repeats.
+// Pairing now needs a code shown on this display, and every network command
+// needs "AUTH2 <nonce> <hmac> <command>": the pairing token itself never
+// crosses the network (v1.5.2).
 ego::auth::LanAuth lanAuth;
 ego::pairing::Manager pairing;
+// Lockout is per source address, not global: five wrong lines from a stranger
+// on the LAN must not lock the owner out of their own robot. LanAuth's own
+// global lockout is disabled below; these three tables do the work.
+static ego::auth::SourceLimiter udpLimiter;
+static ego::auth::SourceLimiter wsLimiter;
 // Media and speaker frames are authenticated with a key derived from the
 // pairing token and this boot id, so an IP address is no longer an identity and
 // a frame captured before a reboot does not verify after it.
@@ -256,10 +277,10 @@ uint32_t egoBootId = 0;
 // cannot be replayed after a reboot (see docs/protocol-changes.md).
 static uint32_t lastNonceSaveAt = 0;
 static uint32_t lastNonceSaved = 0;
-// At most this many accepted commands may sit between two NVS writes of the
-// nonce floor. One NVS write per 64 commands keeps flash wear negligible
-// (100k erase cycles) while capping the post-reboot replay window.
-static const uint32_t kNonceSaveStride = 64;
+// At most kNonceSaveStride (64) accepted commands may sit between two NVS
+// writes of the nonce floor. One write per 64 commands keeps flash wear
+// negligible (100k erase cycles) while capping the post-reboot replay window.
+// The constant lives in ego_auth.h so the tests measure the same number.
 static void egoPersistNonceFloor(uint32_t now);
 uint32_t unpairedCommandsDropped = 0;
 bool speakerI2sReady = false;
@@ -294,7 +315,10 @@ void stopSpeaker();
 void handleSpeakerPackets(uint32_t now);
 void updateSpeaker(uint32_t now);
 uint32_t mediaFrameReceivedAt = 0;
-static char udpTextBuffer[128];
+// 256, not 128: an AUTH2 envelope is 82 bytes before the command starts
+// ("AUTH2 " + 10-digit nonce + 64-hex MAC + spaces), so 128 left no room for
+// the 192-byte command the parser accepts.
+static char udpTextBuffer[256];
 
 // ------------------------ Passive Wi-Fi Security Monitor ------------------
 // Receive-only detector. It never transmits raw 802.11 frames and never hops
@@ -405,19 +429,23 @@ static void egoRenderNotifyOverlay();
 static void egoJoinArgs(const ego::Command& cmd, size_t from, char* out, size_t cap);
 static bool egoOtaVerify(const uint8_t digest[32], const uint8_t* signature, size_t signatureLength, void* context);
 static void egoOtaRun(const char* url);
+// v1.5.2: one floor per client, saved as "client:nonce,client:nonce". Two
+// triggers: 30 s of wall time, or kNonceSaveStride accepted commands. The
+// stride is what bounds the replay window across a reboot: without it a frame
+// captured seconds before the power cut could be replayed after it. The rule
+// itself lives in ego::auth::nonceSaveDue so attack_hardening.cpp measures the
+// same code path instead of a copy of it.
+static uint32_t acceptedSinceSave = 0;
 static void egoPersistNonceFloor(uint32_t now) {
-  const uint32_t floor = lanAuth.nonceFloor();
-  if (floor == lastNonceSaved) return;
-  // Two triggers: 30 s of wall time, or kNonceSaveStride accepted commands.
-  // The stride is what bounds the replay window across a reboot: without it a
-  // frame captured seconds before the power cut could be replayed after it.
-  const bool strideDue = (uint32_t)(floor - lastNonceSaved) >= kNonceSaveStride;
-  if (!strideDue && lastNonceSaveAt != 0 && (uint32_t)(now - lastNonceSaveAt) < 30000u) return;
+  if (!ego::auth::nonceSaveDue(acceptedSinceSave, now, lastNonceSaveAt)) return;
+  char floors[96];
+  const size_t length = lanAuth.exportFloors(floors, sizeof(floors));
+  if (length == 0) return;
   preferences.begin("ego-auth", false);
-  preferences.putUInt("nonce", floor);
+  preferences.putString("floors", floors);
   preferences.end();
   lastNonceSaveAt = now;
-  lastNonceSaved = floor;
+  acceptedSinceSave = 0;
 }
 static void egoOtaStatus();
 static void egoOtaConfirm();
@@ -461,6 +489,43 @@ ego::TimerStore timerStore;
 ego::MoodEngine moodEngine;
 ego::GestureDetector gestureDetector;
 ego::SessionState hostSession;
+// ---- security event log (1.5.3, unreleased) ----
+// A tamper-evident ring of what happened to the device, chained with the pairing
+// token (see ego_audit.h). It lives in NVS under "ego-audit": "log" is the blob
+// and "seq" the total ever recorded, so entries removed behind the device's back
+// show up as a gap on the next boot.
+ego::audit::Log auditLog;
+static uint32_t auditLastSaveAt = 0;
+
+static void egoAuditPersist() {
+  uint8_t blob[ego::audit::kBlobSize];
+  const size_t length = auditLog.save(blob, sizeof(blob));
+  if (length == 0) return;
+  preferences.begin("ego-audit", false);
+  preferences.putBytes("log", blob, length);
+  preferences.putUInt("seq", auditLog.recorded());
+  preferences.end();
+  auditLastSaveAt = millis();
+}
+
+// Records an event and persists it. Writes are throttled to one NVS write per
+// 10 s unless `urgent`, so a flood of refused commands cannot wear the flash:
+// the entries are kept in RAM either way and the next urgent event saves them.
+static void egoAuditRecord(ego::audit::Event event, const char* detail,
+                           bool urgent = false) {
+  if (!auditLog.record(event, millis() / 1000u, detail)) return;
+  if (urgent || auditLastSaveAt == 0 ||
+      (uint32_t)(millis() - auditLastSaveAt) > 10000u) {
+    egoAuditPersist();
+  }
+}
+
+static void egoAuditAddress(ego::audit::Event event, const IPAddress& address) {
+  char detail[ego::audit::kDetailCapacity];
+  snprintf(detail, sizeof(detail), "%u.%u.%u.%u", address[0], address[1],
+           address[2], address[3]);
+  egoAuditRecord(event, detail);
+}
 // ---- signed OTA state (v1.2.0) ----
 // Public key only. The matching private key never enters this repository;
 // tools/ota/README.md explains how to generate a pair and replace this PEM.
@@ -523,6 +588,40 @@ static void egoStreamRefresh() {
   }
   mediaStream.begin(pairToken, egoBootId);
   speakerStream.begin(pairToken, egoBootId);
+}
+
+// Generates a new 128-bit pairing token on the device, stores it in NVS and
+// re-derives the stream keys. Serial only (physical access): the owner has to
+// read the new token off the cable and type it into the host. Rotation also
+// clears the replay floor, because the credential it guarded is gone.
+static bool egoRotateToken() {
+  static const char kHex[] = "0123456789abcdef";
+  char next[33];
+  for (size_t i = 0; i < 32; i += 8) {
+    const uint32_t chunk = esp_random();
+    for (size_t j = 0; j < 8; ++j) next[i + j] = kHex[(chunk >> (j * 4)) & 0x0F];
+  }
+  next[32] = '\0';
+  if (!lanAuth.setToken(next)) return false;
+  lanAuth.setNonceFloor(0);
+  lastNonceSaved = 0;
+  lastNonceSaveAt = 0;
+  strncpy(pairToken, next, sizeof(pairToken) - 1);
+  pairToken[32] = '\0';
+  preferences.begin("ego-auth", false);
+  preferences.putString("token", pairToken);
+  preferences.putString("floors", "");
+  preferences.putUInt("nonce", 0);
+  preferences.end();
+  acceptedSinceSave = 0;
+  pairing.restore(pairToken);
+  egoStreamRefresh();
+  // Re-key the audit chain and make the rotation its first entry.
+  auditLog.setKey(pairToken);
+  egoAuditRecord(ego::audit::Event::TokenRotate, "rotated over serial", true);
+  udpLimiter.clear();
+  wsLimiter.clear();
+  return true;
 }
 char lastNonce[33] = {0};
 uint8_t activePersona = 0;
@@ -699,7 +798,7 @@ void renderClock() {
 
 void renderStatus() {
   u8g2.setFont(u8g2_font_6x12_tf);
-  u8g2.drawStr(3, 12, "EGO ONE / v1.5.1");
+  u8g2.drawStr(3, 12, "EGO ONE / v1.5.2");
   u8g2.drawHLine(3, 16, 122);
   u8g2.drawStr(3, 31, "STATE:");
   u8g2.drawStr(48, 31, stateName(currentState));
@@ -823,6 +922,7 @@ void processHostCommand(const char* command) {
       } else if (pairing.begin(millis(), esp_random)) {
         Serial.printf("[PAIR] code %s valid for %u s\n", pairing.code(),
                       (unsigned)(ego::pairing::kWindowMs / 1000));
+        egoAuditRecord(ego::audit::Event::PairingOpen, "code on display", true);
       } else {
         Serial.println("ERR pairing could not start");
       }
@@ -838,8 +938,14 @@ void processHostCommand(const char* command) {
         preferences.putString("token", pairToken);
         preferences.end();
         egoStreamRefresh();
+        // The token is the chain key, so the log starts again from it: links
+        // made under the old key cannot be recomputed without it.
+        auditLog.setKey(pairToken);
+        egoAuditRecord(ego::audit::Event::PairingOk, "token generated", true);
         Serial.println("OK paired");
       } else {
+        egoAuditRecord(ego::audit::Event::PairingFail,
+                       ego::pairing::resultName(result));
         Serial.printf("ERR pair %s\n", ego::pairing::resultName(result));
       }
     } else if (strcmp(sub, "STATUS") == 0) {
@@ -852,7 +958,7 @@ void processHostCommand(const char* command) {
   } else if (strncmp(command, "AUDIOHOST ", 10) == 0) {
     // Audio destination only. It no longer carries or sets a credential: the
     // pairing token is generated on the device and never accepted from a
-    // message. Reaching this branch already required AUTH over the network.
+    // message. Reaching this branch already required the AUTH2 envelope.
     ego::Command parsed;
     char copy[64];
     snprintf(copy, sizeof(copy), "%s", command);
@@ -868,6 +974,11 @@ void processHostCommand(const char* command) {
         Serial.println("ERR use AUDIOHOST <IPv4> <port>");
       } else {
         audioHostPort = (uint16_t)port;
+        // v1.5.2: this line is the whole point of the branch. Without it the
+        // reply below claimed success while audioHostIp stayed 0.0.0.0, so
+        // AUDIO START, TTS START and every microphone/speaker/display packet
+        // were refused with "ERR set AUDIOHOST first" and nothing said why.
+        audioHostIp = requested;
         Serial.print("OK audio host=");
         Serial.print(requested);
         Serial.print(":");
@@ -875,7 +986,7 @@ void processHostCommand(const char* command) {
       }
     }
   } else if (strcmp(command, "AUDIOHOST RELEASE") == 0) {
-    // Serial always allowed; over UDP this must arrive with the AUTH prefix.
+    // Serial always allowed; over UDP this must arrive in an AUTH2 envelope.
     audioHostIp = IPAddress();
     audioHostPort = UDP_PORT;
     Serial.println("OK audio host released");
@@ -1025,7 +1136,7 @@ void processHostCommand(const char* command) {
     Serial.println("BLINK | BLINK2 | WINK L|R | FACELIST | FACEINFO");
     Serial.println("WIFI <ssid>|<password> | WIFI CLEAR | INFO | PING");
     Serial.println("FACTORY RESET | FACTORY RESET CONFIRM (erases everything, serial only)");
-  Serial.println("AUDIOHOST <IPv4> <port> [token] | AUDIOHOST RELEASE | AUDIO START | AUDIO STOP");
+  Serial.println("AUDIOHOST <IPv4> <port> | AUDIOHOST RELEASE | AUDIO START | AUDIO STOP");
     Serial.println("TTS START | TTS END | TTS ABORT (speaker UDP port 4211)");
     Serial.println("SECURITY ON/OFF/STATUS/RESET | SECURITY THRESHOLD <1-100>");
   Serial.println("ROUTER LIST|ADD <id> <model> <key 0/1> <avail 0/1>|SELECT <id> [model]|ASK <text>|DELTA <text>|DONE|ERROR [msg]|FAILOVER|STATUS");
@@ -1034,7 +1145,7 @@ void processHostCommand(const char* command) {
   Serial.println("PAIR START | PAIR CONFIRM <code> | PAIR STATUS (code shows on the display)");
   Serial.println("OTA UPDATE <https url> | OTA STATUS | OTA CONFIRM (needs EGO_OTA_ROOT_CA)");
   Serial.println("MQTT [ON|OFF] (status JSON; TLS only, credentials in secrets.h)");
-  Serial.println("WS [ON|OFF] (WebSocket over TLS, same AUTH rule)");
+  Serial.println("WS [ON|OFF] (WebSocket over TLS, same AUTH2 rule)");
   Serial.println("MDNS | PROVISION START|STOP|STATUS (AP setup window, needs the pairing token)");
     Serial.println("Security monitor is passive RX-only; pauses during audio and resumes when idle.");
   Serial.println("Long touch toggles real microphone capture; configure AUDIOHOST first.");
@@ -1061,14 +1172,17 @@ void processHostCommand(const char* command) {
 }
 
 // ------------------------- UDP command authorization -----------------------
-// Pairing model: the first AUDIOHOST claim binds the host IP (and optional
-// token). After binding, commands and media/speaker packets from any other
-// LAN source are dropped. When a token is set, commands must arrive as
-// "AUTH <token> <command>" from the bound IP; AUDIOHOST carries its token
-// inline; PING stays open so any sender can discover the device.
-// Serial commands are physical access and always allowed.
+// Pairing model: the pairing token is generated on the device and never crosses
+// the network. Every network command arrives as
+//
+//   AUTH2 <nonce> <hmac> <command>
+//
+// where hmac = HMAC-SHA256(token, nonce || ' ' || command). A captured packet
+// therefore carries no credential, and its nonce is spent. The v1.5.1
+// "AUTH <token> <nonce> <command>" form is refused here; it survives only on
+// USB serial (processSerialCommand), where the channel is physical access.
+// PING stays open so any sender can discover the device.
 void processUdpCommand(const char* command, const IPAddress& sender) {
-  (void)sender;
   if (!command || !*command) return;
 
   // PING is the only thing an unpaired stranger may ask for: it answers PONG
@@ -1083,13 +1197,26 @@ void processUdpCommand(const char* command, const IPAddress& sender) {
     return;
   }
 
+  // Per-source lockout: this address alone is throttled, the owner's is not.
+  const uint32_t source = (uint32_t)sender;
+  const uint32_t now = millis();
+  if (!udpLimiter.allow(source, now)) {
+    unpairedCommandsDropped++;
+    egoAuditAddress(ego::audit::Event::AuthLockout, sender);
+    return;
+  }
+
   const char* inner = nullptr;
-  const ego::auth::Result result = lanAuth.authorizeLine(command, millis(), &inner);
+  const ego::auth::Result result = lanAuth.authorizeLine(command, now, &inner, false);
   if (result == ego::auth::Result::OK) {
-    egoPersistNonceFloor(millis());
+    udpLimiter.recordSuccess(source);
+    ++acceptedSinceSave;
+    egoPersistNonceFloor(now);
     processHostCommand(inner);
     return;
   }
+  udpLimiter.recordFailure(source, now);
+  egoAuditAddress(ego::audit::Event::AuthFail, sender);
   unpairedCommandsDropped++;
   Serial.printf("[NET] command refused (%s)\n", ego::auth::resultName(result));
 }
@@ -1099,6 +1226,23 @@ void processUdpCommand(const char* command, const IPAddress& sender) {
 static uint32_t factoryResetArmedAt = 0;
 
 void processSerialCommand(const char* command) {
+  // Serial is physical access, so a pasted network envelope is accepted here as
+  // a fallback for older tools: both AUTH2 and the v1.5.1 AUTH form work. This
+  // is the only place the legacy form is still parsed; UDP, MQTT and WebSocket
+  // refuse it (see processUdpCommand).
+  if (command != nullptr &&
+      (strncmp(command, "AUTH2 ", 6) == 0 || strncmp(command, "AUTH ", 5) == 0)) {
+    const char* inner = nullptr;
+    const ego::auth::Result result = lanAuth.authorizeLine(command, millis(), &inner, true);
+    if (result != ego::auth::Result::OK) {
+      Serial.printf("ERR envelope refused (%s)\n", ego::auth::resultName(result));
+      return;
+    }
+    ++acceptedSinceSave;
+    egoPersistNonceFloor(millis());
+    processSerialCommand(inner);
+    return;
+  }
   if (strcmp(command, "FACTORY RESET") == 0) {
     factoryResetArmedAt = millis();
     Serial.println("WARNING: this erases Wi-Fi credentials, the pairing token, the nonce floor");
@@ -1112,6 +1256,11 @@ void processSerialCommand(const char* command) {
       return;
     }
     Serial.println("[FACTORY] erasing Wi-Fi credentials, pairing token and preferences");
+    egoAuditRecord(ego::audit::Event::FactoryReset, "serial confirm", true);
+    preferences.begin("ego-audit", false);
+    preferences.remove("log");
+    preferences.remove("seq");
+    preferences.end();
     stopSecurityMonitor("factory reset");
     preferences.begin("ego-net", false);
     preferences.clear();
@@ -1140,6 +1289,7 @@ void processSerialCommand(const char* command) {
     // Serial only. This throws the credential away and the device goes back to
     // needing a code from its own display; it must never be reachable over the
     // network, which is why it lives here and not in processHostCommand.
+    egoAuditRecord(ego::audit::Event::TokenRotate, "forgotten over serial", true);
     lanAuth.clearToken();
     lanAuth.setNonceFloor(0);
     mediaStream.clear();
@@ -1169,6 +1319,7 @@ void processSerialCommand(const char* command) {
       udpStarted = false; speakerUdpStarted = false; wifiStarted = false;
       stopMicrophone(); stopSpeaker();
       WiFi.disconnect(true, true);
+      egoAuditRecord(ego::audit::Event::WifiChange, "cleared", true);
       Serial.println("OK Wi-Fi credentials cleared; network control disabled");
       return;
     }
@@ -1188,6 +1339,7 @@ void processSerialCommand(const char* command) {
     preferences.putString("pass", password);
     preferences.end();
     Serial.println("OK Wi-Fi saved; connecting");
+    egoAuditRecord(ego::audit::Event::WifiChange, "saved", true);
     startWifiFromSavedCredentials();
     return;
   }
@@ -1904,7 +2056,7 @@ static void egoDispatch(const ego::Command& cmd) {
       return;
     }
     // STATUS
-    char json[320];
+    char json[512];
     ego::JsonWriter writer(json, sizeof(json));
     writer.beginObject();
     writer.key("status");
@@ -1922,9 +2074,32 @@ static void egoDispatch(const ego::Command& cmd) {
     writer.key("failures"); writer.number((long)routerState.failures());
     writer.key("fallbacks"); writer.number((long)routerState.fallbacks());
     writer.key("elapsed_ms"); writer.number((long)routerState.elapsedMs(millis()));
+    writer.key("audit_events"); writer.number((long)auditLog.count());
+    writer.key("audit_tampered"); writer.boolean(auditLog.tampered());
     writer.endObject();
     Serial.print("OK ");
     Serial.println(writer.ok() ? json : "{\"error\":\"status too big\"}");
+    return;
+  }
+
+  if (strcmp(name, "AUDIT") == 0) {
+    // The log holds no secrets (event names, uptime seconds, an address), but
+    // it does say when this device was attacked, so it needs the token like any
+    // other command. Over USB serial it is already behind physical access.
+    const char* action = cmd.argCount > 0 ? cmd.args[0] : "SHOW";
+    if (strcmp(action, "CLEAR") == 0) {
+      auditLog.clear();
+      egoAuditPersist();
+      Serial.println("OK audit cleared");
+      return;
+    }
+    char json[768];
+    if (!auditLog.render(json, sizeof(json))) {
+      Serial.println("ERR audit log too big to render");
+      return;
+    }
+    Serial.print("OK ");
+    Serial.println(json);
     return;
   }
 
@@ -2119,6 +2294,19 @@ static void egoDispatch(const ego::Command& cmd) {
   }
   if (strcmp(name, "TOKEN") == 0) {
     // Physical serial access only. The token is never printed over the network.
+    // v1.5.2: TOKEN ROTATE actually rotates. Before this it printed the old
+    // token and ignored the argument, so the dashboard button looked like it
+    // worked and changed nothing.
+    if (cmd.argCount >= 2 && strcmp(cmd.args[0], "ROTATE") == 0) {
+      if (!egoRotateToken()) {
+        Serial.println("ERR token rotate failed");
+        return;
+      }
+      Serial.print("OK token rotated; the new token is ");
+      Serial.println(pairToken);
+      Serial.println("Update the host bridge (--token or config/secrets.json) and every other host now.");
+      return;
+    }
     Serial.print("[TOKEN] ");
     Serial.println(pairToken[0] ? pairToken : "unset");
     return;
@@ -2138,7 +2326,7 @@ static bool egoHandleExtended(const char* raw) {
   if (!ego::parseCommand(buffer, length, cmd)) return false;
   const char* name = cmd.name;
   static const char* const extended[] = {"ROUTER", "TIMER", "NOTIFY", "PERSONA", "MOOD",
-                                         "SLEEP", "WAKE", "BATTERY", "TOKEN", "SELFTEST", "TEST", "STATUS", "OTA", "MQTT", "WS", "MDNS", "PROVISION"};
+                                         "SLEEP", "WAKE", "BATTERY", "TOKEN", "SELFTEST", "TEST", "STATUS", "OTA", "MQTT", "WS", "MDNS", "PROVISION", "AUDIT"};
   bool handled = false;
   for (size_t i = 0; i < sizeof(extended) / sizeof(extended[0]); ++i) {
     if (strcmp(name, extended[i]) == 0) { handled = true; break; }
@@ -2271,16 +2459,32 @@ static void egoOtaRun(const char* url) {
   }
 
   otaJob.begin(manifest, FIRMWARE_VERSION, egoDeviceId());
+  egoAuditRecord(ego::audit::Event::OtaStart, manifest.version, true);
   otaLastState = ego::ota::State::RECEIVING;
   WiFiClient* stream = http.getStreamPtr();
   uint8_t buffer[1024];
   bool aborted = false;
-  while (http.connected()) {
+  size_t received = 0;
+  // v1.5.2: stop at the size the manifest signed. The old loop only ended when
+  // the server closed the connection, so a server that kept it open (chunked,
+  // keep-alive, or a stalled socket) left loop() blocked in here forever with
+  // the face frozen. The two bounds below are what makes it terminate: the
+  // signed length, and a hard wall-clock ceiling for a transfer that stalls.
+  const uint32_t otaStartedAt = millis();
+  constexpr uint32_t OTA_TRANSFER_TIMEOUT_MS = 180000;
+  while (http.connected() && received < manifest.size) {
+    if ((uint32_t)(millis() - otaStartedAt) > OTA_TRANSFER_TIMEOUT_MS) {
+      Serial.println("[OTA] transfer timed out");
+      aborted = true;
+      break;
+    }
     const size_t available = stream->available();
     if (available == 0) { delay(1); continue; }
-    const size_t toRead = available > sizeof(buffer) ? sizeof(buffer) : available;
+    size_t toRead = available > sizeof(buffer) ? sizeof(buffer) : available;
+    if (toRead > manifest.size - received) toRead = manifest.size - received;
     const int read = stream->readBytes(buffer, toRead);
     if (read <= 0) break;
+    received += (size_t)read;
     if (!otaJob.feed(buffer, (size_t)read)) {
       Serial.println("[OTA] stream exceeds manifest size");
       aborted = true;
@@ -2294,9 +2498,18 @@ static void egoOtaRun(const char* url) {
   }
   http.end();
 
+  if (!aborted && received != manifest.size) {
+    // The connection dropped early: the image is short, so nothing may be
+    // committed.
+    Serial.printf("[OTA] short image: %u of %u bytes\n", (unsigned)received,
+                  (unsigned)manifest.size);
+    aborted = true;
+  }
+
   if (aborted) {
     Update.abort();
     otaLastState = otaJob.state();
+    egoAuditRecord(ego::audit::Event::OtaFail, "transfer aborted", true);
     return;
   }
 
@@ -2307,6 +2520,7 @@ static void egoOtaRun(const char* url) {
     Update.abort();
     Serial.print("[OTA] rejected: ");
     Serial.println(ego::ota::stateName(result));
+    egoAuditRecord(ego::audit::Event::OtaFail, ego::ota::stateName(result), true);
     return;
   }
   if (!Update.end(true)) {
@@ -2321,6 +2535,7 @@ static void egoOtaRun(const char* url) {
   preferences.putUChar("pending", 1);
   preferences.end();
   ego::ota::rollbackBegin(otaRollback, millis(), OTA_ROLLBACK_WINDOW_MS);
+  egoAuditRecord(ego::audit::Event::OtaOk, manifest.version, true);
   Serial.printf("[OTA] %s verified and written; rebooting in 2 s (send OTA CONFIRM after reboot)\n",
                 manifest.version);
   delay(2000);
@@ -2389,7 +2604,7 @@ static void egoOtaRollbackTick(uint32_t now) {
 // ---------------------------- MQTT over TLS -------------------------------
 // The broker connection is TLS with the CA from secrets.h; plain TCP is never
 // used. Commands arriving on ego/<id>/cmd must still carry
-// "AUTH <token> <nonce> <command>", because the broker only proves the
+// the AUTH2 envelope, because the broker only proves the
 // publisher's broker identity, not ours, and it sees the payload in clear.
 static void egoMqttInitTopics() {
   uint8_t mac[6] = {0};
@@ -2403,7 +2618,11 @@ static bool egoMqttConnect() {
   if (!mqttEnabled || WiFi.status() != WL_CONNECTED) return false;
   if (strlen(EGO_MQTT_HOST) == 0 || EGO_MQTT_PORT == 0) return false;
   mqttClient.setCACert(EGO_MQTT_ROOT_CA);
-  mqttClient.setTimeout(6);
+  // v1.5.2: 2 s, not 6. WiFiClientSecure::connect() blocks, so the face stops
+  // for as long as this takes; 2 s is the shortest timeout that still works on
+  // a slow link, and egoMqttTick() skips the attempt entirely while audio is
+  // running.
+  mqttClient.setTimeout(2);
   if (!mqttClient.connect(EGO_MQTT_HOST, EGO_MQTT_PORT)) {
     Serial.println("[MQTT] TLS connect failed");
     mqttClient.stop();  // release any partial TLS state before the retry
@@ -2418,8 +2637,10 @@ static bool egoMqttConnect() {
     return false;
   }
   mqttPacketsOut++;
-  // Wait for CONNACK (2 + 2 bytes) with a bounded timeout.
-  const uint32_t deadline = millis() + 5000;
+  // Wait for CONNACK (2 + 2 bytes) with a bounded timeout. v1.5.2 cut this
+  // from 5 s to 1.5 s: a broker that answers later than that is a broker the
+  // robot does not need to be connected to this second.
+  const uint32_t deadline = millis() + 1500;
   uint8_t response[8];
   size_t received = 0;
   while (millis() < deadline && received < 4) {
@@ -2513,10 +2734,13 @@ static void egoMqttHandleIncoming() {
     mqttPacketsIn++;
     if (type == ego::mqtt::PacketType::PUBLISH) {
       // The broker terminates TLS, so a broker identity is not a device
-      // identity: every command still needs AUTH <token> <nonce>.
+      // identity: every command still needs AUTH2 (v1.5.2: the token is no
+      // longer in the payload). No lockout here: the broker already decides who
+      // may publish, and a wrong-token publish must not throttle the owner.
       const char* inner = nullptr;
-      const ego::auth::Result result = lanAuth.authorizeLine(publish.payload, millis(), &inner);
+      const ego::auth::Result result = lanAuth.authorizeLine(publish.payload, millis(), &inner, false);
       if (result == ego::auth::Result::OK) {
+        ++acceptedSinceSave;
         egoPersistNonceFloor(millis());
         processHostCommand(inner);
       } else {
@@ -2531,6 +2755,10 @@ static void egoMqttHandleIncoming() {
 
 static void egoMqttTick(uint32_t now) {
   if (!mqttEnabled) return;
+  // A reconnect blocks loop() while the TLS handshake runs. Never do it in the
+  // middle of playback or capture: the face and the audio come first, and the
+  // backoff will try again a few seconds later.
+  if (speakerStreamActive || audioCaptureEnabled) return;
   if (!mqttConnected) {
     if ((int32_t)(now - mqttNextAttemptAt) < 0) return;
     if (!egoMqttConnect()) {
@@ -2557,7 +2785,7 @@ static void egoMqttTick(uint32_t now) {
 // --------------------------- WebSocket over TLS ---------------------------
 // Same command surface as the other transports, one text frame per message.
 // The TLS socket carries the browser dashboard when the host is not on the LAN;
-// every command frame must still start with "AUTH <token> ".
+// every command frame must still carry the AUTH2 envelope.
 static void egoWsSend(const char* text) {
   if (!wsConnected || text == nullptr) return;
   uint8_t frame[ego::ws::kMaxFramePayload + 16];
@@ -2572,8 +2800,8 @@ static void egoWsSend(const char* text) {
 static bool egoWsConnect() {
   if (!wsEnabled || WiFi.status() != WL_CONNECTED) return false;
   if (strlen(EGO_WS_HOST) == 0 || EGO_WS_PORT == 0) return false;
-  wsClient.setCACert(EGO_MQTT_ROOT_CA);
-  wsClient.setTimeout(6);
+  wsClient.setCACert(EGO_WS_ROOT_CA);
+  wsClient.setTimeout(2);   // v1.5.2: was 6; see the note in egoMqttConnect
   if (!wsClient.connect(EGO_WS_HOST, EGO_WS_PORT)) {
     Serial.println("[WS] TLS connect failed");
     wsClient.stop();  // release any partial TLS state before the retry
@@ -2593,7 +2821,7 @@ static bool egoWsConnect() {
   // Read the HTTP response headers and check the accept value.
   char headers[384];
   size_t used = 0;
-  const uint32_t deadline = millis() + 6000;
+  const uint32_t deadline = millis() + 2000;   // v1.5.2: was 6 s
   while (millis() < deadline && used < sizeof(headers) - 1) {
     if (wsClient.available() > 0) {
       const int value = wsClient.read();
@@ -2672,12 +2900,20 @@ static void egoWsHandleIncoming() {
   if (frame.opcode != ego::ws::Opcode::TEXT) return;
 
   {
+    // Same rule as UDP, per client address: one noisy peer is throttled, the
+    // owner's dashboard is not.
+    const uint32_t source = (uint32_t)wsClient.remoteIP();
+    const uint32_t now = millis();
+    if (!wsLimiter.allow(source, now)) return;
     const char* inner = nullptr;
-    const ego::auth::Result result = lanAuth.authorizeLine(frame.payload, millis(), &inner);
+    const ego::auth::Result result = lanAuth.authorizeLine(frame.payload, now, &inner, false);
     if (result == ego::auth::Result::OK) {
-      egoPersistNonceFloor(millis());
+      wsLimiter.recordSuccess(source);
+      ++acceptedSinceSave;
+      egoPersistNonceFloor(now);
       processHostCommand(inner);
     } else {
+      wsLimiter.recordFailure(source, now);
       unpairedCommandsDropped++;
       Serial.printf("[WS] command refused (%s)\n", ego::auth::resultName(result));
     }
@@ -2686,6 +2922,9 @@ static void egoWsHandleIncoming() {
 
 static void egoWsTick(uint32_t now) {
   if (!wsEnabled) return;
+  // Same rule as MQTT: no handshake while the speaker or the microphone is
+  // running.
+  if (speakerStreamActive || audioCaptureEnabled) return;
   if (!wsConnected) {
     if ((int32_t)(now - wsNextAttemptAt) < 0) return;
     if (!egoWsConnect()) { wsNextAttemptAt = now + wsBackoff.next(); return; }
@@ -3046,17 +3285,38 @@ void setup() {
   Serial.println("Send HELP for serial commands.");
   Serial.println("Passive Wi-Fi security monitor is OFF by default; use SECURITY ON.");
 
+  // Lockout is per source address in this build (udpLimiter / wsLimiter), so
+  // the shared counter inside LanAuth is switched off: a stranger's five bad
+  // lines used to lock every host out of the robot for 30 s at a time.
+  {
+    ego::auth::Policy neverLock;
+    neverLock.lockAfterFailures = 0xffffffffu;
+    neverLock.initialLockMs = 0;
+    neverLock.maxLockMs = 0;
+    lanAuth.setPolicy(neverLock);
+  }
+
   // Pairing token: restored from NVS. A device with no token is unpaired, and
   // an unpaired device answers nothing but PING and PAIR (see processUdpCommand).
   preferences.begin("ego-auth", true);
   String storedToken = preferences.getString("token", "");
+  // v1.5.2: read the nonce floor while the handle is still open. It used to be
+  // read after preferences.end(), on a closed handle, which returns 0 every
+  // time -- so the replay floor was lost on every boot and the promise in
+  // SECURITY.md was false.
+  const String storedFloors = preferences.getString("floors", "");
+  const uint32_t storedNonce = preferences.getUInt("nonce", 0);   // v1.5.1 key
   preferences.end();
   if (storedToken.length() == 32 && lanAuth.setToken(storedToken.c_str())) {
     strncpy(pairToken, storedToken.c_str(), sizeof(pairToken) - 1);
     pairToken[32] = '\0';
     pairing.restore(pairToken);
-    lanAuth.setNonceFloor(preferences.getUInt("nonce", 0));
-    lastNonceSaved = lanAuth.nonceFloor();
+    if (storedFloors.length() > 0) {
+      lanAuth.importFloors(storedFloors.c_str());
+    } else if (storedNonce > 0) {
+      // Migrate the v1.5.1 single counter into client 0 (the serial path).
+      lanAuth.setNonceFloor(storedNonce);
+    }
     // Derive the stream keys now: a device that booted paired must accept
     // display and speaker frames from the host without re-pairing first.
     egoStreamRefresh();
@@ -3066,6 +3326,31 @@ void setup() {
     mediaStream.clear();
     speakerStream.clear();
     Serial.println("[AUTH] not paired: send PAIR START, then PAIR CONFIRM <code from the display>");
+  }
+  // Security event log. Keyed by the pairing token: an edited log cannot be
+  // made to verify without it. An unpaired device has no key yet, so it records
+  // nothing until it pairs (PAIR CONFIRM re-keys and starts the chain).
+  auditLog.setKey(pairToken);
+  if (pairToken[0] != '\0') {
+    preferences.begin("ego-audit", true);
+    const size_t storedLength = preferences.getBytesLength("log");
+    const uint32_t storedSeq = preferences.getUInt("seq", ego::audit::kNoCounter);
+    uint8_t auditBlob[ego::audit::kBlobSize];
+    bool auditLoaded = false;
+    if (storedLength == sizeof(auditBlob)) {
+      preferences.getBytes("log", auditBlob, sizeof(auditBlob));
+      auditLoaded = auditLog.load(auditBlob, sizeof(auditBlob));
+    }
+    preferences.end();
+    if (auditLoaded) {
+      auditLog.setExpectedRecorded(storedSeq);
+      if (auditLog.tampered()) {
+        Serial.println("[AUDIT] the stored event log does not verify: entries were changed or removed");
+      }
+    } else if (storedLength > 0) {
+      Serial.println("[AUDIT] stored event log unreadable; starting a new one");
+    }
+    egoAuditRecord(ego::audit::Event::Boot, FIRMWARE_VERSION, true);
   }
   egoOtaBootCheck(millis());
   egoMqttInitTopics();

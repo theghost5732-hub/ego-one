@@ -88,6 +88,13 @@ def load_api_token(explicit=None):
         if TOKEN_FILE.exists():
             token = TOKEN_FILE.read_text(encoding="utf-8").strip()
             if len(token) >= 24:
+                # Re-assert the mode every run: a token file that was copied,
+                # restored from a backup or created under a loose umask must not
+                # stay world-readable just because it already existed.
+                try:
+                    os.chmod(TOKEN_FILE, 0o600)
+                except Exception:
+                    pass
                 return token, False
     except Exception:
         pass
@@ -99,6 +106,12 @@ def load_api_token(explicit=None):
     except Exception:
         pass
     return token, True
+try:
+    from browser_provider import BrowserProvider, PROFILES as BROWSER_PROFILES, BrowserUnavailable
+except ImportError:                                     # run from another cwd
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from browser_provider import BrowserProvider, PROFILES as BROWSER_PROFILES, BrowserUnavailable
+
 try:
     from mqtt_client import MqttClient
 except ImportError:                                     # run from another cwd
@@ -116,6 +129,150 @@ STREAM_TAG_BYTES = 8
 MEDIA_PAYLOAD_BYTES = 1024
 
 
+# ------------------------------------------------------------------- mDNS
+# The firmware advertises itself as `_ego._tcp.local` with an `id` TXT record
+# (egoMdnsStart() in the sketch). Until v1.5.2 the bridge ignored that and only
+# broadcast a PING, which does not cross a subnet and gives no name. This is a
+# small DNS codec over the standard mDNS group: no dependency, and the parser is
+# tested on its own in dashboard/tests/test_bridge_mdns.py.
+MDNS_GROUP = "224.0.0.251"
+MDNS_PORT = 5353
+MDNS_SERVICE = "_ego._tcp.local"
+
+
+def build_mdns_query(name=MDNS_SERVICE, txid=0):
+    """One PTR question for `name`, with the unicast-response bit set."""
+    labels = name.rstrip(".").split(".")
+    question = b"".join(bytes([len(label)]) + label.encode("utf-8") for label in labels) + b"\x00"
+    # type PTR (12), class IN (1) with the QU bit, so a responder answers us
+    # directly instead of multicasting to the whole group.
+    question += (12).to_bytes(2, "big") + (0x8001).to_bytes(2, "big")
+    header = txid.to_bytes(2, "big") + (0x0000).to_bytes(2, "big")  # flags: standard query
+    header += (1).to_bytes(2, "big") + (0).to_bytes(2, "big")       # 1 question
+    header += (0).to_bytes(2, "big") + (0).to_bytes(2, "big")       # no answers
+    return header + question
+
+
+def _read_name(data, offset):
+    """Decode a DNS name, following compression pointers. Returns (name, next)."""
+    labels = []
+    jumps = 0
+    next_offset = None
+    while offset < len(data):
+        length = data[offset]
+        if length == 0:
+            offset += 1
+            break
+        if length & 0xC0 == 0xC0:
+            if offset + 1 >= len(data):
+                raise ValueError("truncated pointer")
+            pointer = ((length & 0x3F) << 8) | data[offset + 1]
+            if next_offset is None:
+                next_offset = offset + 2
+            jumps += 1
+            if jumps > 8:
+                raise ValueError("compression loop")
+            offset = pointer
+            continue
+        offset += 1
+        if offset + length > len(data):
+            raise ValueError("truncated label")
+        labels.append(data[offset:offset + length].decode("utf-8", "replace"))
+        offset += length
+    return ".".join(labels), (next_offset if next_offset is not None else offset)
+
+
+def parse_mdns_response(data):
+    """Every {name, ip, port} the packet describes. Never raises on bad input."""
+    hosts = []
+    try:
+        if len(data) < 12:
+            return hosts
+        qdcount = int.from_bytes(data[4:6], "big")
+        ancount = int.from_bytes(data[6:8], "big")
+        offset = 12
+        for _ in range(qdcount):
+            _, offset = _read_name(data, offset)
+            offset += 4
+        records = []
+        for _ in range(ancount):
+            name, offset = _read_name(data, offset)
+            if offset + 10 > len(data):
+                break
+            rtype = int.from_bytes(data[offset:offset + 2], "big")
+            offset += 8                       # type, class, ttl
+            length = int.from_bytes(data[offset:offset + 2], "big")
+            offset += 2
+            rdata_offset = offset
+            offset += length
+            if offset > len(data):
+                break
+            records.append((name, rtype, rdata_offset, length))
+        # A/AAAA give the address; SRV gives the port and the target host.
+        addresses = {}
+        ports = {}
+        for name, rtype, start, length in records:
+            if rtype == 1 and length == 4:
+                addresses[name.lower()] = ".".join(str(b) for b in data[start:start + 4])
+            elif rtype == 28 and length == 16:
+                import ipaddress
+                addresses[name.lower()] = str(ipaddress.IPv6Address(data[start:start + 16]))
+            elif rtype == 33 and length >= 6:
+                port = int.from_bytes(data[start + 4:start + 6], "big")
+                target, _ = _read_name(data, start + 6)
+                ports[target.lower()] = port
+        for name in ports:
+            if name in addresses:
+                hosts.append({"name": name, "ip": addresses[name], "port": ports[name]})
+        # An A record with no SRV still names a device.
+        for name, ip in addresses.items():
+            if not any(h["name"] == name for h in hosts):
+                hosts.append({"name": name, "ip": ip, "port": None})
+    except (ValueError, IndexError, UnicodeDecodeError):
+        return hosts
+    return hosts
+
+
+def mdns_socket():
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
+        sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 1)
+    except OSError:
+        pass
+    return sock
+
+
+def mdns_discover(timeout=1.5, socket_factory=mdns_socket, group=MDNS_GROUP, port=MDNS_PORT):
+    """Ask the mDNS group for `_ego._tcp` and collect what answers."""
+    sock = socket_factory()
+    found = []
+    try:
+        sock.sendto(build_mdns_query(), (group, port))
+        deadline = time.time() + max(0.1, timeout)
+        while True:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                break
+            sock.settimeout(remaining)
+            try:
+                data, _ = sock.recvfrom(4096)
+            except socket.timeout:
+                break
+            except OSError:
+                break
+            for host in parse_mdns_response(data):
+                if not any(h["ip"] == host["ip"] for h in found):
+                    found.append(host)
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+    return found
+
+
 def stream_key(robot_token, boot_id):
     """HMAC-SHA256(key=the 32 token characters, message=boot id big endian)."""
     if not robot_token:
@@ -124,6 +281,29 @@ def stream_key(robot_token, boot_id):
         raise ValueError("boot id unknown: send PING before streaming")
     return hmac.new(str(robot_token).encode("utf-8"),
                     int(boot_id).to_bytes(4, "big"), hashlib.sha256).digest()
+
+
+# This host's client id. The device keeps one replay floor per client id, and
+# the id is inside the MAC, so the phone and the PC no longer share a counter.
+CLIENT_ID = "b1"
+AUTH2_OVERHEAD = len("AUTH2 ") + 2 + 1 + 10 + 1 + 64 + 1   # 85 bytes before the command
+
+
+def auth2_mac(robot_token, client, nonce, command):
+    """HMAC-SHA256(token, client || ' ' || nonce || ' ' || command), lowercase hex.
+
+    The device computes the same bytes (ego::auth::LanAuth::expectedMac) and
+    compares them in constant time. tests/test_auth.cpp pins the device side and
+    dashboard/tests/test_bridge_attack.py checks the bridge's own frame.
+    """
+    if not robot_token:
+        raise ValueError("no robot token: pair the robot first")
+    message = f"{client} {int(nonce)} {command}".encode("utf-8")
+    return hmac.new(str(robot_token).encode("utf-8"), message, hashlib.sha256).hexdigest()
+
+
+def auth2_frame(robot_token, nonce, command, client=CLIENT_ID):
+    return f"AUTH2 {client} {int(nonce)} {auth2_mac(robot_token, client, nonce, command)} {command}"
 
 
 def stream_tag(key, counter, payload):
@@ -440,6 +620,16 @@ class Bridge:
 
     # --------------------------------------------------------------------- udp
     def _frame(self, command):
+        """Wrap one command in the AUTH2 envelope.
+
+        AUTH2 <client> <nonce> <hmac> <command>, where
+        hmac = HMAC-SHA256(key = the 32 ASCII characters of the pairing token,
+                           message = client || ' ' || nonce || ' ' || command).
+
+        v1.5.2 sends the token itself nowhere: a LAN sniffer sees a nonce and a
+        MAC, and a captured frame cannot be replayed because its nonce is spent.
+        The firmware refuses the old AUTH envelope on every network channel.
+        """
         if self.token:
             self.nonce += 1
             # Keep the replay floor on disk, but not once per frame: every 64
@@ -447,7 +637,7 @@ class Bridge:
             if self.nonce - self.nonce_saved >= 64:
                 self.save_secrets()
                 self.nonce_saved = self.nonce
-            return f"AUTH {self.token} {self.nonce} {command}"
+            return auth2_frame(self.token, self.nonce, command)
         return command
 
     def send_command(self, command, record=True, transport="udp"):
@@ -460,8 +650,8 @@ class Bridge:
         if not self.robot_ip:
             raise ValueError("no robot address set")
         wire = self._frame(command)
-        if len(wire) >= 128:
-            raise ValueError("command is longer than the firmware's 128-byte UDP buffer")
+        if len(wire) >= 256:
+            raise ValueError("command is longer than the firmware's 256-byte UDP buffer")
         try:
             self.udp.sendto(wire.encode("utf-8"), (self.robot_ip, self.udp_port))
         except OSError as exc:
@@ -566,9 +756,28 @@ class Bridge:
         self.log.add("udp", f"← STATUS {payload}", "rx")
         return True
 
-    def discover(self, seconds=2.0):
-        """Broadcast PING; collect every device that answers."""
+    def discover(self, seconds=2.0, mdns=True):
+        """Find robots by mDNS and by broadcast PING, and merge the answers.
+
+        mDNS gives a name (`ego-one.local`) and works across a routed network
+        where broadcast does not; the PING sweep still catches a robot whose
+        mDNS failed to start or a network that drops multicast.
+        """
         found = {}
+        if mdns:
+            try:
+                for host in mdns_discover(timeout=min(1.5, seconds / 2.0)):
+                    found[host["ip"]] = {
+                        "ip": host["ip"],
+                        "version": None,
+                        "name": host.get("name"),
+                        "port": host.get("port"),
+                        "source": "mdns",
+                        "raw": None,
+                    }
+                    self.log.add("mdns", f"← {host.get('name')} at {host['ip']}", "rx")
+            except OSError as exc:
+                self.log.add("mdns", f"mDNS query failed: {exc}", "error")
         self.udp.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         try:
             self.udp.sendto(b"PING", ("255.255.255.255", self.udp_port))
@@ -585,9 +794,13 @@ class Bridge:
             text = data.decode("utf-8", "replace").strip()
             if text.startswith("PONG"):
                 parts = text.split()
+                existing = found.get(addr[0], {})
                 found[addr[0]] = {
                     "ip": addr[0],
                     "version": parts[2] if len(parts) > 2 else None,
+                    "name": existing.get("name"),
+                    "port": existing.get("port"),
+                    "source": "mdns+ping" if existing else "ping",
                     "raw": text,
                 }
                 self.log.add("udp", f"← {text} from {addr[0]}", "rx")
@@ -655,6 +868,12 @@ class Bridge:
         return None
 
     def probe_provider(self, provider):
+        if (provider.get("kind") or "").lower() == "browser":
+            from browser_provider import available
+            port = int(provider.get("debug_port") or 9222)
+            ok = available(port)
+            return {"ok": ok, "transport": "browser", "debug_port": port,
+                    "error": None if ok else f"no browser on 127.0.0.1:{port}"}
         base = (provider.get("base_url") or "").rstrip("/")
         if not base:
             return {"ok": False, "error": "no base_url configured"}
@@ -689,10 +908,49 @@ class Bridge:
             headers["Authorization"] = "Bearer " + os.environ[env]
         return headers
 
+    def _chat_through_browser(self, provider, message):
+        """The no-API-key path: drive the website the owner is signed into.
+
+        docs/router.md section 3 is the specification; browser_provider.py is
+        the implementation. A browser provider names a profile from PROFILES and
+        the DevTools port of a Chrome the owner started, so no key and no login
+        lives in this repository.
+        """
+        profile_name = provider.get("profile") or "generic"
+        profile = BROWSER_PROFILES.get(profile_name)
+        if profile is None:
+            raise ValueError(f"unknown browser profile: {profile_name}")
+        port = int(provider.get("debug_port") or 9222)
+        started = time.time()
+        try:
+            reply = BrowserProvider(profile, port=port).ask(message)
+        except BrowserUnavailable as exc:
+            self.log.add("model", f"browser provider unavailable: {exc}", "error")
+            raise ValueError(f"browser provider unavailable: {exc}") from exc
+        elapsed = round((time.time() - started) * 1000)
+        if not reply.strip():
+            raise ValueError("the browser provider returned an empty answer")
+        face = None
+        marker = "[face:"
+        if marker in reply:
+            start = reply.rindex(marker)
+            end = reply.find("]", start)
+            if end > start:
+                face = reply[start + len(marker):end].strip()
+                reply = (reply[:start] + reply[end + 1:]).strip()
+        self.chat_history.append({"role": "user", "content": message})
+        self.chat_history.append({"role": "assistant", "content": reply})
+        self.log.add("model", f"{provider.get('label') or provider.get('id')} (browser) "
+                              f"replied in {elapsed} ms", "info")
+        return {"reply": reply, "face": face, "provider": provider.get("id"), "ms": elapsed,
+                "transport": "browser"}
+
     def chat(self, message):
         provider = self._provider()
         if not provider:
             raise ValueError("no model provider configured; add one in the dashboard")
+        if (provider.get("kind") or "").lower() == "browser":
+            return self._chat_through_browser(provider, message)
         base = (provider.get("base_url") or "").rstrip("/")
         if not base:
             raise ValueError("active provider has no base_url")
@@ -762,8 +1020,13 @@ class Bridge:
                 self._parse_status(payload)
             elif topic.endswith("/cmd"):
                 # A command someone else published: mirror it, the robot already has it.
-                body = payload[5:] if payload.startswith("AUTH ") else payload
-                body = body.split(" ", 1)[1] if payload.startswith("AUTH ") else body
+                # AUTH2 <client> <nonce> <mac> <command> / legacy AUTH <token> <nonce> <command>
+                if payload.startswith("AUTH2 "):
+                    fields = payload.split(" ", 4)
+                    body = fields[4] if len(fields) == 5 else payload
+                else:
+                    fields = payload.split(" ", 3)
+                    body = fields[3] if len(fields) == 4 and fields[0] == "AUTH" else payload
                 self.log.add("mqtt", f"command seen on the broker: {body}", "info")
 
         client = MqttClient(host, port, client_id="ego-bridge",

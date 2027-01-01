@@ -24,7 +24,7 @@ class Version(unittest.TestCase):
     def test_version_1_0_0(self):
         # v1.5.0: the security hardening changed the wire protocol, so the
         # version moved. The banner now prints FIRMWARE_VERSION itself.
-        self.assertIn('FIRMWARE_VERSION[] = "1.5.1"', CODE)
+        self.assertIn('FIRMWARE_VERSION[] = "1.5.2"', CODE)
         self.assertIn('EGO ONE FIRMWARE v%s', CODE)
 
     def test_core_module_included(self):
@@ -132,7 +132,10 @@ class MqttTls(unittest.TestCase):
 
 class WebSocketTls(unittest.TestCase):
     def test_ws_is_tls_only(self):
-        self.assertIn('wsClient.setCACert(EGO_MQTT_ROOT_CA);', CODE)
+        # v1.5.2: the dashboard host is not the MQTT broker, so the WebSocket
+        # client verifies it with its own CA (which defaults to the MQTT one).
+        self.assertIn('wsClient.setCACert(EGO_WS_ROOT_CA);', CODE)
+        self.assertIn('#define EGO_WS_ROOT_CA EGO_MQTT_ROOT_CA', CODE)
         self.assertNotIn('wsClient.setInsecure', CODE)
 
     def test_ws_verifies_accept(self):

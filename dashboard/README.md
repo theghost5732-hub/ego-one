@@ -51,7 +51,7 @@ changed and the dashboard is stale, and the test suite runs it.
 * **MQTT channel** - the bridge can connect to the same broker the robot uses
   (`--mqtt-host/--mqtt-port/--mqtt-user/--mqtt-pass`, TLS by default), subscribe to
   `ego/+/status` and `ego/+/cmd`, show the last message with its timestamp, and publish
-  commands to `ego/<id>/cmd` wrapped in `AUTH <token>`. The UI can send its commands
+  commands to `ego/<id>/cmd` wrapped in `AUTH2`. The UI can send its commands
   over MQTT instead of UDP with one toggle. Plain TCP and unverified TLS exist only for
   a local test broker and are labelled as test in the UI.
 * **Robot router** - firmware v1.1.0 has its own model router. The dashboard sends
@@ -67,7 +67,7 @@ changed and the dashboard is stale, and the test suite runs it.
   vLLM, OpenAI...). If the model ends its reply with `[face:happy]`, the bridge strips the
   tag and sends `EMOTION happy 92` to the robot.
 * **Logs** - the real protocol stream: outgoing commands, `PONG` replies, raw serial lines.
-* **Link** - robot IP, pairing token, LAN discovery by broadcast `PING`, serial port,
+* **Link** - robot IP, pairing token, LAN discovery by mDNS (`_ego._tcp`) and broadcast `PING`, serial port,
   Wi-Fi credentials (serial-only), signed OTA, battery, firmware capability report.
 * **Robot** - SLEEP / WAKE, NOTIFY, TIMER ADD|LIST|CLEAR, PERSONA, MOOD SET, MQTT ON|OFF
   and TOKEN ROTATE (serial-only, with the warning that it evicts every paired host).
@@ -85,7 +85,8 @@ changed and the dashboard is stale, and the test suite runs it.
 | to robot | `SECURITY ON\|OFF\|STATUS\|RESET`, `SECURITY THRESHOLD <1-100>` | |
 | to robot | 1025-byte packet: type byte (0 player / 1 lyrics) + 1024-byte XBM | MEDIA frame |
 | serial only | `INFO`, `HELP`, `WIFI <ssid>\|<password>`, `WIFI CLEAR` | over UDP these are "ERR unknown command" |
-| pairing | `AUDIOHOST <ip> <port> [token]`, then `AUTH <token> <command>` | the bridge adds `AUTH` when you set a token |
+| providers | OpenAI-compatible `base_url` + `api_key_env`, or `"kind": "browser"` to drive a logged-in Chrome over the DevTools port | the bridge builds the request or drives the page; no key in the repository |
+| pairing | `AUDIOHOST <ip> <port>`, then `AUTH2 <nonce> <hmac> <command>` | the bridge builds the `AUTH2` MAC when you set a token |
 | to robot | `STATUS` (proposed, not in v0.9.0) | the bridge asks every poll; if a firmware answers with JSON it is merged into telemetry and shown in the dashboard with no code change |
 
 Lines are ASCII, no newline needed over UDP (the bridge strips any), and the
@@ -103,7 +104,7 @@ python3 dashboard/server/ego_bridge.py --help
 
   --robot 192.168.1.50      robot IP (or discover it in the dashboard)
   --udp-port 4210           control port
-  --token <token>           send commands as AUTH <token> <command>
+  --token <token>           send commands as AUTH2 <nonce> <hmac> <command>
   --serial COM5             full telemetry + Wi-Fi setup (pyserial on Windows,
                             raw termios on Linux/macOS with no extra packages)
   --bind 0.0.0.0            open the dashboard to your LAN (default 127.0.0.1)
@@ -160,7 +161,7 @@ dashboard/
   has no way to read back what the OLED shows, so the dashboard says which it is.
 * A command over UDP gets no acknowledgement in v0.9.0. "أُرسل · غير مؤكد" is the
   honest state until the serial `INFO` line confirms the expression.
-* Discovery uses a broadcast `PING`; a network that blocks broadcast, or a robot that
+* Discovery asks mDNS for `_ego._tcp.local` and also broadcasts a `PING`; a network that blocks multicast and broadcast, or a robot that
   is already paired to another host, will not answer.
 
 ## What this dashboard does, and what still needs the real board

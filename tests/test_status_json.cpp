@@ -4,7 +4,7 @@
 // builds the same JSON with the same writer and asserts it fits the 384-byte
 // buffer the firmware uses, so a new field cannot silently turn every STATUS
 // reply into {"error":"status too big"}.
-//   g++ -std=c++11 -Wall -Wextra -fsanitize=address,undefined -o /tmp/test_status \
+//   g++ -std=c++11 -Wall -Wextra -fsanitize=address,undefined -o /tmp/test_status
 //       tests/test_status_json.cpp firmware/EGO_One_Alpha_v0_9_0/ego_core.cpp && /tmp/test_status
 #include <stdio.h>
 #include <string.h>

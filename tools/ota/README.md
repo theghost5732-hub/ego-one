@@ -34,6 +34,12 @@ before you ship a robot you care about.
 
 ## Publishing an update
 
+`sign.py` refuses to sign with a key whose public half is not the
+`EGO_OTA_PUBLIC_KEY` compiled into the sketch: a manifest signed with the wrong
+key is a silent failure (the robot downloads the image, the signature check
+fails, and it keeps its old firmware). Pass `--sketch <file>` to check against
+another sketch, or `--allow-foreign-key` when you are only testing the format.
+
 ```bash
 pio run                       # build firmware.bin
 python3 tools/ota/sign.py --image .pio/build/esp32dev/firmware.bin \
