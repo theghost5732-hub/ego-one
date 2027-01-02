@@ -134,15 +134,33 @@ class BridgeSecurityTest(unittest.TestCase):
         status, _ = self.request("GET", "/api/state")
         self.assertEqual(status, 200)
 
-    def test_b2_events_stream_accepts_the_query_token(self):
-        # The dashboard's EventSource cannot set a header, so the SSE endpoint
-        # takes ?token=. Nothing else needs it.
+    def test_b2_events_stream_needs_a_ticket_not_the_token(self):
+        # v1.7.0 (EGO-SEC-009): the API token is long-lived and must never appear
+        # in a URL, so the stream takes a single-use ticket instead.
         connection = http.client.HTTPConnection("127.0.0.1", self.http_port, timeout=5)
         connection.request("GET", f"/api/events?token={self.api_token}",
                            headers={"Host": f"127.0.0.1:{self.http_port}"})
         response = connection.getresponse()
+        self.assertEqual(response.status, 401)
+        response.read()
+        connection.close()
+
+        status, body = self.request("POST", "/api/session", {})
+        self.assertEqual(status, 200)
+        ticket = json.loads(body)["ticket"]
+        connection = http.client.HTTPConnection("127.0.0.1", self.http_port, timeout=5)
+        connection.request("GET", f"/api/events?session={ticket}",
+                           headers={"Host": f"127.0.0.1:{self.http_port}"})
+        response = connection.getresponse()
         self.assertEqual(response.status, 200)
         self.assertIn("text/event-stream", response.getheader("Content-Type"))
+        connection.close()
+
+        # The ticket is single use: the same one again is refused.
+        connection = http.client.HTTPConnection("127.0.0.1", self.http_port, timeout=5)
+        connection.request("GET", f"/api/events?session={ticket}",
+                           headers={"Host": f"127.0.0.1:{self.http_port}"})
+        self.assertEqual(connection.getresponse().status, 401)
         connection.close()
 
     # ------------------------------------------------------------------- B3

@@ -72,7 +72,10 @@ console and shown on the display). The form still asks for the pairing token.
 
 ## 5. The host bridge requires a token
 
-Every `/api` request needs `Authorization: Bearer <token>` (or `?token=` for the
+Every `/api` request needs `Authorization: Bearer <token>`. Since v1.7.0 the
+event stream does **not** accept the token in the query string: `POST
+/api/session` with the header token returns a single-use ticket, and
+`/api/events?session=<ticket>` consumes it. (Historically `?token=` was the
 event stream, which `EventSource` cannot put in a header). The token is in
 `dashboard/config/api-token`, created on first run with mode 0600 and printed
 once at startup:

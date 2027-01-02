@@ -581,6 +581,12 @@ class Bridge:
         # Guards the one PONG lookup _frame() does when it does not know the
         # device's boot epoch yet (EGO-SEC-008).
         self._epoch_lookup = False
+        # EGO-SEC-009: a short-lived, single-use ticket for /api/events. The
+        # stream used to take ?token=<the API token>, which puts a long-lived
+        # credential in a URL: it lands in browser history, in any proxy log and
+        # in this process's own request log. A ticket is good for one stream and
+        # sixty seconds.
+        self._stream_tickets = {}
         # EGO-SEC-004: the TLS control link. Off unless --link is given, because
         # it needs a CA and a server certificate that only the owner can make
         # (dashboard/tools/gen_link_certs.py).
@@ -1185,6 +1191,28 @@ class Bridge:
         return {"sent_bytes": sent, "truncated": sent < len(body), "limit": limit}
 
     # ------------------------------------------------------------------- state
+    STREAM_TICKET_TTL_S = 60
+
+    def issue_stream_ticket(self):
+        """A single-use ticket for one event stream (EGO-SEC-009)."""
+        ticket = secrets.token_hex(32)
+        now = time.time()
+        # Drop expired tickets on every issue: the dict must not grow.
+        for key, expires in list(self._stream_tickets.items()):
+            if expires < now:
+                del self._stream_tickets[key]
+        self._stream_tickets[ticket] = now + self.STREAM_TICKET_TTL_S
+        return ticket, self.STREAM_TICKET_TTL_S
+
+    def consume_stream_ticket(self, ticket):
+        """True once per ticket, and only inside its lifetime."""
+        if not ticket:
+            return False
+        expires = self._stream_tickets.pop(ticket, None)
+        if expires is None:
+            return False
+        return expires >= time.time()
+
     def snapshot(self):
         now = time.time()
         with self.lock:
@@ -1291,8 +1319,15 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "EGO-Bridge/1.0"
 
     def log_message(self, fmt, *args):        # keep the console readable
-        if self.bridge.args.verbose:
-            sys.stderr.write("  http %s\n" % (fmt % args))
+        if not self.bridge.args.verbose:
+            return
+        # EGO-SEC-009: never write a query string to the log. A ticket or, before
+        # this change, a token, would sit in it.
+        text = fmt % args
+        if "?" in text:
+            head, tail = text.split("?", 1)
+            text = head + "?" + tail.split(" ", 1)[-1] if " " in tail else head
+        sys.stderr.write("  http %s\n" % text)
 
     # -- helpers
     def _json(self, obj, status=200):
@@ -1334,12 +1369,9 @@ class Handler(BaseHTTPRequestHandler):
             supplied = header[7:].strip()
         if not supplied:
             supplied = (self.headers.get("X-EGO-Token") or "").strip()
-        if not supplied and "?" in self.path:
-            query = self.path.split("?", 1)[1]
-            for pair in query.split("&"):
-                if pair.startswith("token="):
-                    supplied = urllib.parse.unquote(pair.split("=", 1)[1])
-                    break
+        # v1.7.0 (EGO-SEC-009): a token in the query string is refused. A URL
+        # ends up in logs, in history and in Referer headers; the API token is
+        # long-lived, so it must never be one. /api/events takes a ticket instead.
         expected = getattr(self.bridge, "api_token", "")
         return bool(supplied) and bool(expected) and hmac.compare_digest(supplied, expected)
 
@@ -1417,6 +1449,12 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         b = self.bridge
         try:
+            if path == "/api/events":
+                # The ticket is the credential here: EventSource cannot set a
+                # header, and the query string must not carry the API token.
+                if not self._client_host_ok():
+                    return self._error("host not allowed", 403)
+                return self._sse()
             if path.startswith("/api/") and not self._guard("GET"):
                 return
             if path == "/api/state":
@@ -1449,6 +1487,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def _sse(self):
         b = self.bridge
+        ticket = ""
+        if "?" in self.path:
+            for pair in self.path.split("?", 1)[1].split("&"):
+                if pair.startswith("session="):
+                    ticket = urllib.parse.unquote(pair.split("=", 1)[1])
+                    break
+        if not b.consume_stream_ticket(ticket):
+            # A missing, expired or already-used ticket: ask for a new one.
+            return self._json({"ok": False, "error": "session ticket required",
+                               "hint": "POST /api/session with the token in the "
+                                       "Authorization header"}, 401)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
@@ -1489,6 +1538,11 @@ class Handler(BaseHTTPRequestHandler):
             if not self._guard("POST"):
                 return
             body = self._body()
+            if path == "/api/session":
+                # Exchange the API token (in a header, where it belongs) for a
+                # single-use ticket the browser's EventSource can carry in a URL.
+                ticket, ttl = b.issue_stream_ticket()
+                return self._json({"ok": True, "ticket": ticket, "expires_in": ttl})
             if path == "/api/link/send":
                 if not b.link or not b.link.connections():
                     return self._json({"ok": False, "error": "no robot on the link"}, 409)
