@@ -10,6 +10,25 @@ instead of being claimed here. `tests/test_sec_static.py` checks that every file
 named in this document exists, so this page cannot drift back into citing tests
 that were never written.
 
+## v1.7.0 breaks the protocol: every host must be updated
+
+Four changes on the wire are **not backward compatible**. A v1.6.0 host talking
+to a v1.7.0 device (or the other way round) fails closed: it is refused, not
+downgraded. Update the bridge, the Android app and anything else that speaks the
+protocol before flashing this firmware.
+
+| change | what a host has to do |
+| --- | --- |
+| **The boot epoch is inside every AUTH2 MAC.** The message is now `client nonce epoch command`, not `client nonce command`. | Read `EPOCH=<n>` from the device's PONG and put it in the MAC. The bridge sends one PING before its first command when it has not seen a PONG yet; the Android app parses `EPOCH=` during discovery. |
+| **The microphone stream is `EGA2`/`EGS2`, not raw `EGA1`.** | Open a session with `AUDIO OPEN <32 hex salt>` over the authenticated command channel, read `AUDIOKEY <deviceSalt> <confirm>`, verify the confirm, and derive `kMic`/`kSpk` with HKDF-SHA256 over the token, both salts and the boot id. `dashboard/server/ego_audio.py` is the reference. |
+| **Display and speaker tags are 16 bytes, not 8.** A media frame is 1045 bytes, not 1037. | Truncate the HMAC to 16 and size the buffers for it. |
+| **The event stream takes a single-use ticket, not the API token.** `GET /api/events?token=...` is refused with 401. | `POST /api/session` with `Authorization: Bearer <token>`, then `GET /api/events?session=<ticket>`. The ticket is valid for 60 seconds and one use. |
+
+Also new, and optional for a host: `LINK ON <host> <port>` (mutual TLS control
+link) and `SERIAL AUTH <token>` (the sensitive serial commands now need it).
+Details, and the reasoning for each, are in `docs/protocol-changes.md`,
+`docs/security-audio.md` and `docs/control-link.md`.
+
 ## What EGO One is
 
 A palm-sized ESP32 companion robot: 128x64 OLED face, one touch pad, I2S
