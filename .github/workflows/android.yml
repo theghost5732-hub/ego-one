@@ -52,7 +52,7 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Android SDK: platform 35, build-tools 34.0.0
+      - name: 'Android SDK: platform 35, build-tools 34.0.0'
         uses: android-actions/setup-android@v3
         with:
           packages: 'platform-tools platforms;android-35 build-tools;34.0.0'
@@ -107,7 +107,7 @@ jobs:
         working-directory: android
         run: gradle --no-daemon --stacktrace assembleDebug
 
-      - name: Verify the APK: signature, package, SDK levels
+      - name: 'Verify the APK: signature, package, SDK levels'
         env:
           EXPECT_RELEASE: ${{ steps.key.outputs.have }}
         run: |
@@ -222,7 +222,7 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Android SDK: platform 35, build-tools 34.0.0
+      - name: 'Android SDK: platform 35, build-tools 34.0.0'
         uses: android-actions/setup-android@v3
         with:
           packages: 'platform-tools platforms;android-35 build-tools;34.0.0'
