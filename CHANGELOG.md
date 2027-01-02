@@ -1,5 +1,45 @@
 # Changelog
 
+## 1.7.0 — the security review, closed
+
+Nine findings from an external read of the code, and what each one changed. The
+short version: the room is no longer audible on the Wi-Fi, commands can travel
+over mutual TLS, the sensitive half of the serial console needs the token, the
+replay floor is saved on every command inside a two-slot record bound to a boot
+epoch, the stream tags are 128 bits, a flood costs a counter instead of a hash,
+and the bridge's event stream takes a single-use ticket instead of the API token
+in a URL.
+
+- **EGO-SEC-001 — the microphone stream is encrypted.** `AUDIO OPEN`/`AUDIOKEY`
+  handshake with a session key from HKDF-SHA256 over the pairing token, both
+  salts and the boot id; ChaCha20-Poly1305 (RFC 8439) per 10 ms frame, with a
+  fresh 64-bit counter per direction. New modules `ego_aead.*` and `ego_audio.*`,
+  host twins `dashboard/server/ego_aead.py` and `ego_audio.py`. `AUDIOBENCH`
+  prints the on-device cost. See `docs/security-audio.md`.
+- **EGO-SEC-002 — production encryption configuration.** The Arduino core cannot
+  enable flash encryption, NVS encryption or secure boot; `tools/production/`
+  carries the ESP-IDF configuration and `docs/production-hardening.md` the key
+  policy. `SECURE` reports what the chip actually has.
+- **EGO-SEC-003 — release signing.** A real keystore outside the repository, a
+  Gradle release config with no debug fallback, `docs/release-signing.md`.
+- **EGO-SEC-004 — the TLS control link.** `LINK ON <host> <port>`: mutual TLS
+  with a pinned CA and a client certificate; a bounded link server in the bridge.
+  See `docs/control-link.md`.
+- **EGO-SEC-005 — flood limits.** Token buckets for commands, display frames and
+  speaker packets, a session table, a bounded HTTP server and a cap on event
+  streams. See `docs/flood-limits.md`.
+- **EGO-SEC-006 — the serial console needs the token.** `SERIAL AUTH`, five
+  minutes, 30 s lockout after three wrong tokens.
+- **EGO-SEC-007 — 128-bit tags** on display and speaker frames.
+- **EGO-SEC-008 — the replay floor and the boot epoch.** Saved on every accepted
+  command in a two-slot CRC-32 record, and the epoch is inside every AUTH2 MAC.
+- **EGO-SEC-009 — the event stream takes a ticket**, not the API token in a URL.
+
+Protocol changes (all four are breaking, on purpose) are in
+`docs/protocol-changes.md`; what has not run on a board is in
+`docs/hardware-verification.md`.
+
+
 ## 1.6.0 — 2027-01-01
 
 **Review round two: two integrity gaps found and closed, and one canonical-form

@@ -1,5 +1,16 @@
 /*
-  EGO ONE firmware v1.6.0
+  EGO ONE firmware v1.7.0
+
+  v1.7.0 (the external security review):
+    - the microphone stream is encrypted and authenticated: AUDIO OPEN/AUDIOKEY
+      handshake, ChaCha20-Poly1305 per frame, fresh 64-bit counter per direction
+    - commands and control can travel over mutual TLS to the bridge (LINK ON)
+    - the sensitive half of the serial console needs SERIAL AUTH <token>
+    - the replay floor is saved on every command in a two-slot CRC record, and
+      the boot epoch is inside every AUTH2 MAC
+    - display and speaker tags are 128 bits
+    - token buckets bound what a flood costs; STATUS reports rate_dropped
+    - SECURE reports flash encryption, secure boot and NVS encryption state
   Single-file modular firmware, specialist workstreams integrated.
 
   v1.5.2 (hotfix after the 1.5.1 code review):
@@ -184,7 +195,7 @@ static constexpr uint8_t PIN_I2C_SCL = 22;
 static constexpr uint8_t PIN_TOUCH   = 4;
 static constexpr uint16_t UDP_PORT   = 4210;
 static constexpr uint16_t SPEAKER_UDP_PORT = 4211;
-static constexpr char FIRMWARE_VERSION[] = "1.6.0";
+static constexpr char FIRMWARE_VERSION[] = "1.7.0";
 static constexpr size_t MEDIA_FRAME_BYTES = 1024; // 128x64 monochrome XBM
 // Audio capture is opt-in at runtime: AUDIO START / AUDIO STOP.
 static constexpr i2s_port_t MIC_I2S_PORT = I2S_NUM_1;

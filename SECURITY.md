@@ -1,6 +1,6 @@
 # EGO One security notes
 
-This file is the threat model for the EGO One firmware (**v1.6.0**), the host
+This file is the threat model for the EGO One firmware (**v1.7.0**), the host
 bridge and the dashboard. It says who the adversary is, what is protected, what
 is **not** protected, and what has **not been verified on hardware**.
 
@@ -134,6 +134,61 @@ that host. It has no camera, no motors and no internet account of its own.
   keys; `secrets.h` is git-ignored and scanned for by the regression tests.
   (`tests/test_firmware_regression.py`: `test_no_hardcoded_credentials`,
   `test_public_key_only_in_repo`, `test_no_broker_secrets_in_repo`.)
+- **The microphone stream is encrypted, not just tagged.** The host opens a
+  session with `AUDIO OPEN <hostSalt>` over the authenticated command channel;
+  the device answers `AUDIOKEY <deviceSalt> <confirm>` with an HMAC over the
+  boot id, and both sides derive `kMic`/`kSpk`/`kConfirm` with HKDF-SHA256 from
+  the pairing token, both salts and the boot id. Every 10 ms frame is sealed
+  with ChaCha20-Poly1305 (RFC 8439) over its 16-byte header, with a 64-bit
+  counter that must be fresh per direction. A captured frame is ciphertext and
+  does not open in the next session or after a reboot.
+  (`tests/test_aead.cpp`; `tests/test_audio.cpp`, 508 checks;
+  `tests/test_audio_interop.py`; `docs/security-audio.md`.)
+- **Commands and control can travel over mutual TLS.** `LINK ON <host> <port>`
+  makes the robot dial the owner's bridge, verify its certificate against a
+  pinned CA and present its own client certificate. Inside the tunnel every
+  command still carries AUTH2. The bridge's link server requires a client
+  certificate, TLS 1.2+, four robots at most, 192-byte lines, 60 lines per
+  second per robot and a 300 s idle timeout.
+  (`tests/test_link.cpp`; `dashboard/tests/test_link_tls.py`; `docs/control-link.md`.)
+- **The sensitive half of the serial console needs the pairing token.**
+  `WIFI`, `TOKEN`, `PAIRFORGET`, `FACTORY`, `AUDIOHOST`, `OTA`, `LINK`, `MQTT`,
+  `WS` and the rest of the identity-changing commands are refused until
+  `SERIAL AUTH <token>` unlocks the console for five minutes; three wrong tokens
+  lock it out for 30 s. `PAIR` stays open, because pairing is how a device gets a
+  token. (`tests/test_serial.cpp`, 82 checks.)
+- **The replay floor is saved on every command, atomically, and bound to a boot
+  epoch.** The floors and a monotonic boot epoch live in a two-slot record with a
+  CRC-32: the reader takes the newest record that verifies, the writer always
+  overwrites the older slot, and a power cut at any byte of a write cannot roll
+  the floor back. The epoch is inside every AUTH2 MAC
+  (`client nonce epoch command`), so a command captured before a reboot is
+  refused after it even with a fresh nonce.
+  (`tests/test_nvs.cpp`, 4473 checks; `tests/test_auth.cpp`
+  `testBootEpochIsBoundToTheMac`.)
+- **The stream tags are 128 bits.** Display and speaker frames carry 16 bytes of
+  HMAC-SHA256, not 8: 64 bits was a birthday bound of 2^32 frames.
+  (`tests/test_stream.cpp`; `docs/protocol-changes.md`.)
+- **A flood costs a counter, not a hash.** Commands are limited to 20/s (burst
+  40), display frames to 30/s (burst 60) and speaker packets to 120/s (burst
+  200), checked before the HMAC or the tag; at most four audio sessions are
+  tracked. The bridge refuses the request over its concurrency ceiling with 503
+  and the fifth event stream with 429. (`tests/test_limits.cpp`;
+  `dashboard/tests/test_bridge_limits.py`; `docs/flood-limits.md`.)
+- **The event stream takes a single-use ticket, not the API token.**
+  `POST /api/session` exchanges the header token for a 60-second, one-use
+  ticket; `?token=` in a URL is refused, and the bridge's request log never
+  records a query string. (`dashboard/tests/test_bridge_sec.py` B2.)
+- **A production unit can encrypt its flash and its NVS, and boot signed.**
+  `tools/production/` carries the ESP-IDF configuration (flash encryption, NVS
+  encryption, secure boot v2, an encrypted partition table) and
+  `docs/production-hardening.md` the key policy. The Arduino core cannot apply
+  them, which is stated there; `SECURE` prints what the chip actually has.
+  (`tests/test_production_config.py`.)
+- **A release build is signed with a real key.** `android/app/build.gradle`
+  fails a release build with no keystore instead of falling back to the debug
+  key, and the key lives outside the repository.
+  (`tests/test_release_signing.py`; `docs/release-signing.md`.)
 - **Fail-safe defaults.** The passive Wi-Fi monitor is off until asked for, the
   battery sense pin is disabled until wired, unknown battery level is reported
   as unknown instead of a made-up number, and the router reports "offline"
@@ -185,38 +240,37 @@ What this does **not** prove, so nobody trusts it further than it goes:
   Real encryption needs a build with flash encryption + NVS encryption and an
   encrypted partition table, which the stock Arduino board definition does not
   provide. Anyone with physical access and a flash dump can read the saved SSID,
-  password and token. **Mitigation:** build with flash encryption for a
-  production unit, and treat a lost device as a leaked Wi-Fi password.
-- **Serial is a trusted channel.** `WIFI`, `TOKEN`, `PAIRFORGET` and `AUDIOHOST`
-  are accepted on USB serial without a token, by design (physical access). Do
-  not expose the serial port over a network. `TOKEN ROTATE` prints the new token
-  to serial for the same reason: the owner has to type it into the host.
+  password and token. **The configuration and the key policy now exist**
+  (`tools/production/`, `docs/production-hardening.md`), and `SECURE` reports
+  the real state — but a unit built by CI is still unencrypted. Treat a lost
+  device as a leaked Wi-Fi password until a production unit is built.
+- **Serial is a physical channel, and a physical attacker still wins.** The
+  sensitive commands need `SERIAL AUTH <token>` since v1.7.0, which stops a
+  shared KVM, a serial-over-IP bridge or a phone tether from driving the robot —
+  but whoever holds the token can unlock it, and a reflash clears it. Do not
+  expose the serial port over a network. `TOKEN ROTATE` prints the new token to
+  serial by design: the owner has to type it into the host.
 - **The stream key is only as good as the token.** The media and speaker tags
   are derived from the pairing token, so anyone who learns the token can compute
   valid tags for the current boot. The token is 128 bits and no longer crosses
   the network in clear on any channel, but it is still stored in plaintext in
   the bridge's `secrets.json` and in NVS.
-- **No TLS between robot and host on the LAN.** The host link is UDP with a MAC
-  and a nonce. Traffic is not confidential against a LAN attacker who can sniff,
-  which means **the microphone stream is readable on the network**. TLS on the
-  device needs a certificate provisioning story that does not exist yet; until
-  then, run the host on the same machine or put the robot on a network you
-  trust, and treat room audio as exposed.
+- **The default UDP command channel is not confidential, only authenticated.**
+  A command sent over UDP carries AUTH2 (a MAC and a nonce) but its text is
+  readable on the LAN. `LINK ON` puts the same commands inside mutual TLS; until
+  a device is using it, treat command traffic as visible. The microphone stream
+  is encrypted either way.
 - **The dashboard bridge trusts the token, not the network.** It requires a
   32-byte API token on every `/api` call (header, or `?token=` for the event
   stream), checks `Host` and `Origin`, requires `application/json` on POST, and
   refuses a declared body over 256 KB before reading it. A local process that
   can read the token file can still use the API; the token is a door key, not a
   sandbox.
-- **The Android app is signed with a debug key.** `android/build_apk.sh` signs
-  with the well-known Android debug keystore and a built APK is committed under
-  `android/dist/`. Anyone can build an APK with the same signing identity, so
-  the signature proves nothing and Android will happily install a replacement.
-  This is an **open item**: a release build needs a release keystore, which
-  belongs to the account owner and is not in this repository. Until then, treat
-  the APK as a development artifact and install it only on your own phone. The
-  APK in `android/dist/` is rebuilt for v1.5.2 and speaks AUTH2, but it has not
-  been run against a robot.
+- **The committed APK is still debug-signed.** `android/dist/` holds a
+  development artifact: install it only on your own phone. A release key now
+  exists and `android/app/build.gradle` uses it, with no fallback to the debug
+  key (`docs/release-signing.md`), but no release APK has been built or installed
+  here, and the app has still never commanded a robot.
 - **The MQTT broker sees the command traffic.** TLS ends at the broker. Since
   v1.5.2 the payload carries a nonce and a MAC rather than the token, so the
   broker cannot impersonate the host or the robot with what it sees; it can
