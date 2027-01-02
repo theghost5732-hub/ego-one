@@ -47,12 +47,18 @@ trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/res" "$WORK/classes" "$WORK/gen" "$WORK/dex" "$OUT"
 
 echo "== aapt2 compile/link"
+# The source manifest has no package attribute (AGP 8 rejects one), but aapt2
+# link requires it, so this path adds it to a copy instead of putting it back in
+# the file Gradle reads.
+sed 's|<manifest xmlns:android="http://schemas.android.com/apk/res/android">|<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="'"$APP_ID"'">|' \
+  "$PROJECT/app/src/main/AndroidManifest.xml" > "$WORK/AndroidManifest.xml"
+grep -q "package=\"$APP_ID\"" "$WORK/AndroidManifest.xml" || {
+  echo "could not add the package attribute to the manifest" >&2; exit 1; }
 "$BUILD_TOOLS/aapt2" compile --dir "$PROJECT/app/src/main/res" -o "$WORK/res/resources.zip"
 "$BUILD_TOOLS/aapt2" link \
   -o "$WORK/base.apk" \
   -I "$ANDROID_JAR" \
-  --manifest "$PROJECT/app/src/main/AndroidManifest.xml" \
-  --rename-manifest-package "$APP_ID" \
+  --manifest "$WORK/AndroidManifest.xml" \
   -R "$WORK/res/resources.zip" \
   -A "$PROJECT/app/src/main/assets" \
   --java "$WORK/gen" \
