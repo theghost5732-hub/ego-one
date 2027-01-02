@@ -30,15 +30,19 @@ android {
             if (propertiesFile.exists()) {
                 propertiesFile.withInputStream { properties.load(it) }
             }
+            // Local names must not be the same as the DSL properties: Groovy
+            // then reads `storePassword storePassword` as a call on the local
+            // String and the build dies with "No signature of method:
+            // java.lang.String.call()".
             def storePath = System.getenv("EGO_KEYSTORE") ?: properties.getProperty("storeFile")
-            def storePassword = System.getenv("EGO_KEYSTORE_PASSWORD") ?: properties.getProperty("storePassword")
-            def alias = System.getenv("EGO_KEY_ALIAS") ?: properties.getProperty("keyAlias")
-            def keyPassword = System.getenv("EGO_KEY_PASSWORD") ?: properties.getProperty("keyPassword")
+            def storePass = System.getenv("EGO_KEYSTORE_PASSWORD") ?: properties.getProperty("storePassword")
+            def aliasName = System.getenv("EGO_KEY_ALIAS") ?: properties.getProperty("keyAlias")
+            def keyPass = System.getenv("EGO_KEY_PASSWORD") ?: properties.getProperty("keyPassword")
             if (storePath) {
                 storeFile file(storePath)
-                storePassword storePassword
-                keyAlias alias
-                keyPassword keyPassword
+                storePassword = storePass
+                keyAlias = aliasName
+                keyPassword = keyPass
             }
         }
     }
