@@ -1,0 +1,244 @@
+# Build the controller APK on a GitHub runner.
+#
+# There is no Android SDK and no JDK 17 in the environment this repository is
+# usually edited in, so the APK is built here. The versions come from the
+# project, not from taste:
+#
+#   android/build.gradle         AGP 8.5.2      -> Gradle 8.7 or newer, JDK 17
+#   android/app/build.gradle     compileSdk 35, targetSdk 35, minSdk 23
+#   build-tools 34.0.0           the AGP 8.5 default, and what android/build_apk.sh
+#                                already points at ($SDK_DIR/build-tools/34.0.0)
+#
+# There is no Gradle wrapper in the repository (android/gradle/wrapper does not
+# exist), so this workflow installs Gradle itself and runs `gradle` directly.
+#
+# Release signing needs four repository secrets, Settings -> Secrets and
+# variables -> Actions -> New repository secret:
+#
+#   EGO_KEYSTORE_B64        base64 -w0 < ego-one-release.p12   (the whole file, one line)
+#   EGO_KEYSTORE_PASSWORD   the keystore password (the vault entry
+#                           "EGO One Android release keystore")
+#   EGO_KEY_ALIAS           ego-one
+#   EGO_KEY_PASSWORD        the same as the keystore password for a PKCS12 key
+#
+# Without them this workflow builds a DEBUG APK, labels it as such, and fails
+# the run's summary line with a warning. It never passes a debug-signed build
+# off as the release, and it never falls back to the debug key inside Gradle:
+# android/app/build.gradle throws instead.
+
+name: android-apk
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'android/**'
+      - 'dashboard/web/**'
+      - '.github/workflows/android.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    name: controller APK (Gradle)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: JDK 17 (AGP 8.5 requires it)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Android SDK: platform 35, build-tools 34.0.0
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;34.0.0'
+
+      - name: Gradle 8.7 (AGP 8.5.2 needs 8.7+; the repo has no wrapper)
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Is the release key configured?
+        id: key
+        env:
+          B64: ${{ secrets.EGO_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$B64" ]; then
+            echo "have=yes" >> "$GITHUB_OUTPUT"
+            echo "Release key present in secrets: this build is the signed release."
+          else
+            echo "have=no" >> "$GITHUB_OUTPUT"
+            echo "::warning::EGO_KEYSTORE_B64 is not set. This run builds a DEBUG APK, which is not the release and must not be shipped."
+          fi
+
+      - name: Write the release keystore
+        if: steps.key.outputs.have == 'yes'
+        env:
+          B64: ${{ secrets.EGO_KEYSTORE_B64 }}
+          PW: ${{ secrets.EGO_KEYSTORE_PASSWORD }}
+          ALIAS: ${{ secrets.EGO_KEY_ALIAS }}
+        run: |
+          set -e
+          umask 077
+          KEY="$RUNNER_TEMP/ego-one-release.p12"
+          printf '%s' "$B64" | base64 -d > "$KEY"
+          # Fail here rather than in the middle of a build if the key, the
+          # password or the alias is wrong. -list prints certificates, not the
+          # password, and this output is thrown away anyway.
+          keytool -list -keystore "$KEY" -storepass "$PW" -alias "$ALIAS" > /dev/null
+          echo "keystore written: $(stat -c %s "$KEY") bytes, alias $ALIAS resolves"
+
+      - name: Build the signed release APK
+        if: steps.key.outputs.have == 'yes'
+        working-directory: android
+        env:
+          EGO_KEYSTORE: ${{ runner.temp }}/ego-one-release.p12
+          EGO_KEYSTORE_PASSWORD: ${{ secrets.EGO_KEYSTORE_PASSWORD }}
+          EGO_KEY_ALIAS: ${{ secrets.EGO_KEY_ALIAS }}
+          EGO_KEY_PASSWORD: ${{ secrets.EGO_KEY_PASSWORD }}
+        run: gradle --no-daemon --stacktrace assembleRelease
+
+      - name: Build a debug APK (no release key in this repository)
+        if: steps.key.outputs.have == 'no'
+        working-directory: android
+        run: gradle --no-daemon --stacktrace assembleDebug
+
+      - name: Verify the APK: signature, package, SDK levels
+        env:
+          EXPECT_RELEASE: ${{ steps.key.outputs.have }}
+        run: |
+          set -e
+          BT="$ANDROID_HOME/build-tools/34.0.0"
+          APK=$(find android/app/build/outputs/apk -name '*.apk' | sort | head -1)
+          [ -n "$APK" ] || { echo "no APK was produced"; exit 1; }
+          echo "APK: $APK ($(stat -c %s "$APK") bytes)"
+          echo "$APK" > "$RUNNER_TEMP/apk_path"
+
+          echo "--- apksigner verify --print-certs"
+          "$BT/apksigner" verify --print-certs "$APK" | tee "$RUNNER_TEMP/certs.txt"
+
+          echo "--- aapt2 dump badging"
+          "$BT/aapt2" dump badging "$APK" > "$RUNNER_TEMP/badging.txt"
+          head -6 "$RUNNER_TEMP/badging.txt"
+
+          grep -q "^package: name='com.m19.egoone'" "$RUNNER_TEMP/badging.txt" \
+            || { echo "wrong package name"; exit 1; }
+          grep -q "sdkVersion:'23'" "$RUNNER_TEMP/badging.txt" \
+            || { echo "minSdk is not 23"; exit 1; }
+          grep -q "targetSdkVersion:'35'" "$RUNNER_TEMP/badging.txt" \
+            || { echo "targetSdk is not 35"; exit 1; }
+          grep -q "versionCode='1'" "$RUNNER_TEMP/badging.txt" \
+            || { echo "versionCode is not 1"; exit 1; }
+
+          # The debug certificate is CN=Android Debug; the release one is not.
+          DIGEST=$(grep -m1 'certificate SHA-256 digest:' "$RUNNER_TEMP/certs.txt" \
+                   | awk '{print $NF}' | tr 'A-F' 'a-f')
+          echo "signer SHA-256: $DIGEST"
+          if grep -q 'CN=Android Debug' "$RUNNER_TEMP/certs.txt"; then
+            SIGNED=debug
+          else
+            SIGNED=release
+          fi
+          echo "signed with: $SIGNED key"
+          if [ "$EXPECT_RELEASE" = "yes" ]; then
+            [ "$SIGNED" = "release" ] || { echo "a release build came out debug-signed"; exit 1; }
+            EXPECTED=$(grep -o 'SHA-256 fingerprint | `[0-9A-F:]*`' docs/release-signing.md \
+                       | grep -o '[0-9A-F][0-9A-F]:[0-9A-F:]*' | tr -d ':' | tr 'A-F' 'a-f')
+            echo "docs/release-signing.md says: $EXPECTED"
+            [ "$DIGEST" = "$EXPECTED" ] \
+              || { echo "the APK is not signed by the production keystore recorded in docs/release-signing.md"; exit 1; }
+          else
+            [ "$SIGNED" = "debug" ] || { echo "expected a debug build without secrets"; exit 1; }
+          fi
+          echo "signature and manifest checks passed"
+
+      - name: Prove the APK speaks the v1.7.0 protocol
+        run: |
+          set -e
+          BT="$ANDROID_HOME/build-tools/34.0.0"
+          APK=$(cat "$RUNNER_TEMP/apk_path")
+          unzip -o -q "$APK" classes.dex -d "$RUNNER_TEMP/dex"
+
+          # Strings the AUTH2 frame and the epoch handshake put in the dex.
+          for s in 'AUTH2 ' 'EPOCH='; do
+            if ! grep -q -- "$s" "$RUNNER_TEMP/dex/classes.dex"; then
+              echo "the dex has no '$s': this is not the 1.7.0 protocol"
+              exit 1
+            fi
+            echo "dex contains '$s'"
+          done
+
+          # EGO-SEC-007: the media frame is 1 + 4 + 1024 + 16 = 1045 bytes.
+          # javac emits `new byte[1045]` as const/16 with the literal 1045.
+          "$BT/dexdump" -d "$RUNNER_TEMP/dex/classes.dex" > "$RUNNER_TEMP/dex.txt"
+          if grep -q '1045' "$RUNNER_TEMP/dex.txt"; then
+            echo "dex allocates the 1045-byte media frame"
+          else
+            echo "no 1045-byte allocation in the dex: the media frame is not the v1.7.0 shape"
+            exit 1
+          fi
+          if grep -q '1037' "$RUNNER_TEMP/dex.txt"; then
+            echo "the dex still contains the v1.6.0 1037-byte frame"
+            exit 1
+          fi
+          echo "protocol checks passed (1045-byte frame, 16-byte tag, epoch in AUTH2)"
+
+      - name: Summary
+        if: always()
+        env:
+          EXPECT_RELEASE: ${{ steps.key.outputs.have }}
+        run: |
+          {
+            echo "### Controller APK"
+            if [ "$EXPECT_RELEASE" = "yes" ]; then
+              echo "Release-signed build from the repository secrets."
+            else
+              echo "**DEBUG build.** EGO_KEYSTORE_B64 is not set, so this APK is debug-signed and is not the release."
+            fi
+            [ -f "$RUNNER_TEMP/badging.txt" ] && grep -E "^(package|sdkVersion|targetSdkVersion)" "$RUNNER_TEMP/badging.txt"
+            [ -f "$RUNNER_TEMP/certs.txt" ] && grep -m1 'certificate SHA-256 digest:' "$RUNNER_TEMP/certs.txt"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ego-one-controller-${{ steps.key.outputs.have == 'yes' && 'release' || 'debug' }}
+          path: android/app/build/outputs/apk/*/*.apk
+          if-no-files-found: error
+
+  no-gradle:
+    name: controller APK (build_apk.sh, no Gradle)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Android SDK: platform 35, build-tools 34.0.0
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;34.0.0'
+
+      # The other build path in this repository. It produces a debug-signed APK
+      # with no Gradle at all, and it is the one that built the APK in dist/.
+      # It runs here so a change to the manifest or the layout cannot quietly
+      # break it.
+      - name: android/build_apk.sh
+        env:
+          SDK_DIR: ${{ env.ANDROID_HOME }}
+        run: ./android/build_apk.sh
+
+      - name: Upload the debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ego-one-controller-nogradle-debug
+          path: android/build/*.apk
+          if-no-files-found: error

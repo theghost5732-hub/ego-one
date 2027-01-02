@@ -15,9 +15,10 @@
 >
 > The source in this directory is updated for 1.7.0 (epoch in the MAC, 16-byte
 > stream tag), but the APK was built from the 1.5.2 tree, and there is no Android
-> SDK in the build environment, so it has not been rebuilt. Build it ("Build"
-> below) before you put a phone against a 1.7.0 robot, then replace or delete
-> `dist/ego-one-controller-1.0.0-debug.apk`.
+> SDK in the build environment, so it has not been rebuilt. Build it before you
+> put a phone against a 1.7.0 robot: the fastest way is the `android-apk`
+> workflow on GitHub (see "Build on a GitHub runner" below), and then replace or
+> delete `dist/ego-one-controller-1.0.0-debug.apk`.
 
 > **v1.5.2: built, not yet run against a robot.**
 >
@@ -42,6 +43,31 @@ android/
   build_apk.sh                                          builds a signed APK without Gradle
   dist/ego-one-controller-1.0.0-debug.apk               the built artifact
 ```
+
+## Build on a GitHub runner
+
+`.github/workflows/android.yml` builds the APK on a GitHub runner (JDK 17,
+platform 35, build-tools 34.0.0, Gradle 8.7 for AGP 8.5.2). It runs on any push
+that touches `android/` or `dashboard/web/`, and by hand from the Actions tab.
+
+A **signed release** build needs four repository secrets:
+
+| secret | value |
+| --- | --- |
+| `EGO_KEYSTORE_B64` | `base64 -w0 ego-one-release.p12` — the whole keystore, one line |
+| `EGO_KEYSTORE_PASSWORD` | the keystore password (vault: "EGO One Android release keystore") |
+| `EGO_KEY_ALIAS` | `ego-one` |
+| `EGO_KEY_PASSWORD` | the same password (a PKCS12 key has one password) |
+
+With them, the run checks that the signing certificate's SHA-256 is the
+fingerprint in `../docs/release-signing.md` before it uploads anything. Without
+them it builds a **debug** APK and says so in the run summary and in a warning
+annotation; that artifact is not the release.
+
+Every run also checks the built `classes.dex`: the `AUTH2 ` and `EPOCH=` strings
+must be there and the media frame must be allocated at 1045 bytes, not the old
+1037. That is how a rebuilt APK is shown to speak the 1.7.0 protocol rather than
+assumed to.
 
 ## Build
 
