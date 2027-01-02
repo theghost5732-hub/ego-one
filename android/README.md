@@ -1,36 +1,23 @@
 # EGO One controller (Android)
 
-> **The APK in `dist/` does not work with the current firmware (1.7.0). Do not
-> test a robot with it, and do not read its silence as a broken robot.**
+> **`dist/` now holds a debug APK that speaks the 1.7.0 protocol. It is not the
+> release.**
 >
-> Firmware 1.7.0 rejects both things this APK sends:
+> It was built by the `android-apk` workflow from commit 08e4c9f, and the run
+> checked the built `classes.dex` rather than trusting the source: the `AUTH2 a1`
+> frame with the boot epoch (`EPOCH=`) is there, and `sendMedia` allocates the
+> 1045-byte frame (`const/16 v10, #int 1045`) instead of the old 1037. The APK
+> that was here before was built from the 1.5.2 tree: firmware 1.7.0 refused
+> every command it sent and dropped every display frame, so a phone running it
+> looked like a robot that does nothing. If you have a copy of that one, throw
+> it away.
 >
-> * commands: `AUTH2` now signs the robot's boot epoch as well (`client nonce
->   epoch command`, the epoch comes from `EPOCH=<n>` in the robot's `PONG`). The
->   APK signs `client nonce command`, so every command fails its MAC. The
->   firmware answers nothing over UDP on a failed envelope, so the app just sits
->   there.
-> * display frames: the tag is 16 bytes and the frame is 1045 bytes. The APK
->   sends the old 1037-byte frame with an 8-byte tag, so the firmware drops it.
+> What has still **not** happened: nobody has installed this APK on a phone or
+> commanded a robot with it. Do that once before treating it as working.
 >
-> The source in this directory is updated for 1.7.0 (epoch in the MAC, 16-byte
-> stream tag), but the APK was built from the 1.5.2 tree, and there is no Android
-> SDK in the build environment, so it has not been rebuilt. Build it before you
-> put a phone against a 1.7.0 robot: the fastest way is the `android-apk`
-> workflow on GitHub (see "Build on a GitHub runner" below), and then replace or
-> delete `dist/ego-one-controller-1.0.0-debug.apk`.
-
-> **v1.5.2: built, not yet run against a robot.**
->
-> The app now sends `AUTH2 a1 <nonce> <hmac> <command>` and never puts the
-> pairing token on the wire. The APK in `dist/` was rebuilt from this source
-> (JDK 17, build-tools 34.0.0, platform android-35) and the compiled
-> `classes.dex` contains the AUTH2 frame with the app's client id. What has
-> **not** happened: nobody has installed it and commanded a robot. Do that once
-> before treating it as working.
->
-> The APK is still signed with the Android debug key (`build_apk.sh`), so its
-> signature proves nothing; see "What is NOT protected" in `../SECURITY.md`.
+> It is signed with the Android debug key, so its signature proves nothing; a
+> release build needs the four secrets described in "Build on a GitHub runner"
+> below. See "What is NOT protected" in `../SECURITY.md`.
 
 The dashboard from `../dashboard/web`, bundled in a WebView, with a native UDP bridge
 so the phone can talk to the robot on its own, with no PC in the middle.
