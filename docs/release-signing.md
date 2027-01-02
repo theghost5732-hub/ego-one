@@ -104,15 +104,17 @@ The `SHA-256 digest` line must equal the fingerprint above.
 
 ## The committed APK
 
-`android/dist/ego-one-controller-1.0.0-debug.apk` is still in the repository
-and is still debug-signed. It is a development artifact, not a release: install
-it only on your own phone. The first real release APK replaces it, and at that
-point the debug APK should be deleted rather than re-signed, so nobody can
-mistake one for the other.
+`android/dist/ego-one-controller-1.0.0-release.apk` is the release build from the
+`android-apk` workflow, signed with the key in the table above: `apksigner`
+reports `CN=EGO One, O=M19 Robotics, C=EG` and the SHA-256 above. The
+debug-signed APK that used to sit here is gone on purpose: Android will install a
+debug build over the real one, so keeping both is a trap.
 
 ## What is not verified
 
-No release APK has been built or installed in this change: this environment has
-no Android SDK, no Gradle and no phone. The Gradle configuration, the keystore
-and the fingerprint are real; the build and the on-device install are not
-(see `docs/hardware-verification.md`).
+The APK is built and signed by CI, and the run checks two things before it
+uploads anything: the signer's SHA-256 equals the fingerprint above, and the
+built `classes.dex` carries the 1.7.0 protocol (`AUTH2 a1`, `EPOCH=`, a 1045-byte
+media frame). What no run can show is the phone: nobody has installed this APK on
+a device or commanded a robot with it. That is still open and is listed in
+`docs/hardware-verification.md`.

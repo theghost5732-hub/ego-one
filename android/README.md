@@ -1,23 +1,21 @@
 # EGO One controller (Android)
 
-> **`dist/` now holds a debug APK that speaks the 1.7.0 protocol. It is not the
-> release.**
+> **`dist/` holds the signed release APK, built by the `android-apk` workflow.**
 >
-> It was built by the `android-apk` workflow from commit 08e4c9f, and the run
-> checked the built `classes.dex` rather than trusting the source: the `AUTH2 a1`
-> frame with the boot epoch (`EPOCH=`) is there, and `sendMedia` allocates the
-> 1045-byte frame (`const/16 v10, #int 1045`) instead of the old 1037. The APK
-> that was here before was built from the 1.5.2 tree: firmware 1.7.0 refused
-> every command it sent and dropped every display frame, so a phone running it
-> looked like a robot that does nothing. If you have a copy of that one, throw
-> it away.
+> `android/dist/ego-one-controller-1.0.0-release.apk` is signed with the release
+> key: `apksigner` reports `CN=EGO One, O=M19 Robotics, C=EG` and the SHA-256
+> `13:0A:12:D5:66:0B:1A:05:8A:23:41:08:96:18:99:45:22:49:3E:BA:0F:3C:8F:2F:D3:6A:05:E9:D4:04:EA:56`,
+> the fingerprint recorded in `../docs/release-signing.md`. The run that built it
+> also read the built `classes.dex` and found the 1.7.0 protocol in it: the
+> `AUTH2 a1` frame with the boot epoch (`EPOCH=`), and `sendMedia` allocating the
+> 1045-byte frame (`const/16 v10, #int 1045`) instead of the old 1037.
 >
-> What has still **not** happened: nobody has installed this APK on a phone or
-> commanded a robot with it. Do that once before treating it as working.
+> What has **not** happened: nobody has installed it on a phone or commanded a
+> robot with it. Do that once before treating it as working.
 >
-> It is signed with the Android debug key, so its signature proves nothing; a
-> release build needs the four secrets described in "Build on a GitHub runner"
-> below. See "What is NOT protected" in `../SECURITY.md`.
+> The older debug APK, built from the 1.5.2 tree, is gone: firmware 1.7.0 refused
+> every command it sent and dropped every display frame, so it looked like a dead
+> robot. If you have a copy, throw it away.
 
 The dashboard from `../dashboard/web`, bundled in a WebView, with a native UDP bridge
 so the phone can talk to the robot on its own, with no PC in the middle.
@@ -28,7 +26,7 @@ android/
   app/src/main/java/com/m19/egoone/NativeBridge.java    UDP: ping/send/media/discover
   app/src/main/assets/web/                              copied from ../dashboard/web at build time
   build_apk.sh                                          builds a signed APK without Gradle
-  dist/ego-one-controller-1.0.0-debug.apk               the built artifact
+  dist/ego-one-controller-1.0.0-release.apk             the signed release APK
 ```
 
 ## Build on a GitHub runner
