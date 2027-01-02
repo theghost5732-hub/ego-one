@@ -161,18 +161,20 @@ jobs:
           set -e
           BT="$ANDROID_HOME/build-tools/34.0.0"
           APK=$(cat "$RUNNER_TEMP/apk_path")
+          # AGP splits the app across classes.dex and classes2.dex, and the
+          # bridge is not always in the first one, so read all of them.
           echo "--- what is in the APK"
           unzip -l "$APK" | grep -i 'dex' || true
-          unzip -o -q "$APK" classes.dex -d "$RUNNER_TEMP/dex"
+          unzip -o -q "$APK" 'classes*.dex' -d "$RUNNER_TEMP/dex"
           ls -l "$RUNNER_TEMP/dex"
           echo "--- strings the dex must carry"
-          strings "$RUNNER_TEMP/dex/classes.dex" | grep -E 'AUTH|EPOCH|EGT1|media' | head -10 || true
+          strings "$RUNNER_TEMP"/dex/*.dex | grep -E 'AUTH|EPOCH|EGT1' | head -10 || true
 
           # Strings the AUTH2 frame and the epoch handshake put in the dex.
           # javac folds "AUTH2 " + CLIENT_ID, so the literal in the pool is
           # "AUTH2 a1", not "AUTH2 ".
           for s in 'AUTH2 a1' 'EPOCH='; do
-            if ! grep -q -- "$s" "$RUNNER_TEMP/dex/classes.dex"; then
+            if ! grep -q -- "$s" "$RUNNER_TEMP"/dex/*.dex; then
               echo "the dex has no '$s': this is not the 1.7.0 protocol"
               exit 1
             fi
@@ -183,7 +185,7 @@ jobs:
           # javac emits `new byte[1045]` as const/16 with the literal 1045.
           # dexdump prints an immediate as `#int 1045`, so match that rather
           # than a bare number that could be an address or another constant.
-          "$BT/dexdump" -d "$RUNNER_TEMP/dex/classes.dex" > "$RUNNER_TEMP/dex.txt"
+          for d in "$RUNNER_TEMP"/dex/*.dex; do "$BT/dexdump" -d "$d"; done > "$RUNNER_TEMP/dex.txt"
           if grep -n '#int 1045' "$RUNNER_TEMP/dex.txt" | head -2 | tee /dev/stderr | grep -q .; then
             echo "dex allocates the 1045-byte media frame"
           else
