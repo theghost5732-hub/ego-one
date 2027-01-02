@@ -225,5 +225,37 @@ class S41OtaTransferBound(unittest.TestCase):
         self.assertIn('short image', CODE)
 
 
+class S43AndroidMediaFrameMatchesFirmware(unittest.TestCase):
+    """EGO-SEC-007 on the phone: the media frame the Java bridge builds must be
+    the frame the firmware accepts.
+
+    The bridge computed a 16-byte tag but then wrote an 8-byte one into a
+    1037-byte packet (the v1.6.0 shape). The firmware checks the length exactly
+    (ego_stream.cpp: length != kMediaFrameLength -> false) and drops the packet
+    without a reply, so a rebuilt APK would have looked like a dead display.
+    """
+
+    def test_firmware_wants_a_1045_byte_frame(self):
+        header = module('ego_stream.h')
+        self.assertIn('constexpr size_t kTagLength = 16;', header)
+        self.assertIn(
+            'constexpr size_t kMediaFrameLength = 1 + 4 + kMediaPayload + kTagLength;',
+            header)
+        self.assertIn('if (length != kMediaFrameLength) return false;',
+                      module('ego_stream.cpp'))
+
+    def test_android_builds_the_same_frame(self):
+        self.assertIn('new byte[1 + 4 + 1024 + 16]', ANDROID)
+        self.assertIn('System.arraycopy(tag, 0, packet, 5 + 1024, 16)', ANDROID)
+        # The v1.6.0 shape must not come back.
+        self.assertNotIn('new byte[1 + 4 + 1024 + 8]', ANDROID)
+        self.assertNotIn('System.arraycopy(tag, 0, packet, 5 + 1024, 8)', ANDROID)
+
+    def test_the_mock_robot_rejects_the_old_shape_too(self):
+        mock = (ROOT / 'dashboard' / 'tools' / 'mock_robot.py').read_text(encoding='utf-8')
+        self.assertIn('if len(data) == 1045:', mock)
+        self.assertIn('if len(data) in (1025, 1037):', mock)
+
+
 if __name__ == '__main__':
     unittest.main()

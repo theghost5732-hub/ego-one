@@ -319,8 +319,10 @@ public class NativeBridge {
     }
 
     /** Push a 128x64 XBM frame to the MEDIA screen.
-     *  v1.5.1 wire format: [type 1][counter 4][bitmap 1024][tag 8] = 1037 bytes.
-     *  The tag is why a spoofed source address can no longer draw on the screen. */
+     *  v1.7.0 wire format: [type 1][counter 4][bitmap 1024][tag 16] = 1045 bytes.
+     *  The tag is why a spoofed source address can no longer draw on the screen.
+     *  The tag was 8 bytes (a 1037-byte frame) up to v1.6.0; firmware 1.7.0 checks
+     *  the length exactly and drops anything else, so the tag is copied whole. */
     public String sendMedia(String host, int port, int type, String xbmBase64,
                             String token, String bootHex) {
         if (host == null || host.trim().isEmpty()) return err("no host");
@@ -330,14 +332,14 @@ public class NativeBridge {
             if (bitmap.length != 1024) return err("xbm must be 1024 bytes, got " + bitmap.length);
             int counter = mediaCounter.incrementAndGet();
             byte[] tag = streamTag(token, bootHex, counter, bitmap);
-            byte[] packet = new byte[1 + 4 + 1024 + 8];
+            byte[] packet = new byte[1 + 4 + 1024 + 16];
             packet[0] = (byte) (type & 0xFF);
             packet[1] = (byte) (counter >>> 24);
             packet[2] = (byte) (counter >>> 16);
             packet[3] = (byte) (counter >>> 8);
             packet[4] = (byte) counter;
             System.arraycopy(bitmap, 0, packet, 5, 1024);
-            System.arraycopy(tag, 0, packet, 5 + 1024, 8);
+            System.arraycopy(tag, 0, packet, 5 + 1024, 16);
             socket = new DatagramSocket();
             InetAddress address = InetAddress.getByName(host.trim());
             socket.send(new DatagramPacket(packet, packet.length, address, port));
