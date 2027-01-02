@@ -382,9 +382,14 @@ class Log:
         with self.lock:
             return [e for e in self.items if e["seq"] > after]
 
+    MAX_SUBSCRIBERS = 4   # EGO-SEC-005: one thread per stream, so cap them
+
     def subscribe(self):
+        """A queue for /api/events, or None when the cap is reached."""
         q = queue.Queue(maxsize=256)
         with self.lock:
+            if len(self.subscribers) >= self.MAX_SUBSCRIBERS:
+                return None
             self.subscribers.append(q)
         return q
 
@@ -1238,6 +1243,49 @@ class BodyTooLarge(Exception):
     """A declared body too big to be read at all."""
 
 
+class BoundedHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer with a ceiling on concurrent requests.
+
+    EGO-SEC-005: ThreadingHTTPServer spawns a thread per connection and never
+    says no, so anything on the machine (or the LAN, if the bridge is exposed)
+    can exhaust it. Over the ceiling the request is refused with 503 instead of
+    being queued: a bounded failure beats an unbounded process.
+    """
+
+    daemon_threads = True
+
+    def __init__(self, address, handler, max_concurrent=16):
+        self.max_concurrent = max(1, int(max_concurrent))
+        self._slots = threading.BoundedSemaphore(self.max_concurrent)
+        self.refused = 0
+        super().__init__(address, handler)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            self.refused += 1
+            try:
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\n"
+                                b"Content-Length: 0\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+            try:
+                self.shutdown_request(request)
+            except OSError:
+                pass
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+
 class Handler(BaseHTTPRequestHandler):
     bridge: Bridge = None
     server_version = "EGO-Bridge/1.0"
@@ -1407,6 +1455,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Connection", "keep-alive")
         self.end_headers()
         q = b.log.subscribe()
+        if q is None:
+            # EGO-SEC-005: a page that opens stream after stream must not hold a
+            # thread per stream until the process dies.
+            self._error("too many event streams open", 429)
+            return
         try:
             self.wfile.write(b"retry: 2000\n\n")
             self.wfile.flush()
@@ -1621,6 +1674,8 @@ def main(argv=None):
     ap.add_argument("--link-ca", help="CA that signs the robot certificates")
     ap.add_argument("--link-cert", help="this bridge's TLS certificate")
     ap.add_argument("--link-key", help="this bridge's TLS private key")
+    ap.add_argument("--max-requests", type=int, default=16,
+                    help="how many HTTP requests may be in flight at once (default 16)")
     ap.add_argument("--link-max-clients", type=int, default=4,
                     help="how many robots may hold a link at once (default 4)")
     ap.add_argument("--token", help="pairing token; commands are sent as 'AUTH <token> <command>'")
@@ -1667,7 +1722,8 @@ def main(argv=None):
         bridge.log.add("link", f"listening on {args.link_bind}:{bridge.link.port} (mutual TLS)", "info")
 
     Handler.bridge = bridge
-    httpd = ThreadingHTTPServer((args.bind, args.http_port), Handler)
+    httpd = BoundedHTTPServer((args.bind, args.http_port), Handler,
+                              max_concurrent=args.max_requests)
     httpd.daemon_threads = True
 
     print("EGO One bridge")

@@ -122,6 +122,7 @@
 #include "ego_link.h"
 #include "ego_serial.h"
 #include "ego_nvs.h"
+#include "ego_limits.h"
 
 #if __has_include("secrets.h")
 #include "secrets.h"
@@ -289,6 +290,14 @@ ego::pairing::Manager pairing;
 static ego::auth::SourceLimiter udpLimiter;
 // EGO-SEC-006: the sensitive half of the USB console needs the pairing token.
 ego::serial::Guard serialGuard;
+// EGO-SEC-005: what a flood is allowed to cost. Commands, display frames and
+// speaker packets each get their own bucket, so a flood on one channel cannot
+// starve the others; the session table caps how many audio/link peers the device
+// tracks at once.
+ego::limits::TokenBucket udpCommandBucket;
+ego::limits::TokenBucket mediaBucket;
+ego::limits::TokenBucket speakerBucket;
+ego::limits::SessionTable audioSessions;
 // EGO-SEC-008: the replay floors and the boot epoch live in two alternating
 // records, so a power cut in the middle of a write cannot roll either back.
 ego::nvs::DualSlotStore durableState;
@@ -1564,6 +1573,14 @@ void processUdpCommand(const char* command, const IPAddress& sender) {
     return;
   }
 
+  // EGO-SEC-005: a paired host (or anyone replaying its frames) cannot spend
+  // every loop pass on commands. The bucket is global, the lockout above stays
+  // per address.
+  if (!udpCommandBucket.take(now)) {
+    unpairedCommandsDropped++;
+    return;
+  }
+
   const char* inner = nullptr;
   const ego::auth::Result result = lanAuth.authorizeLine(command, now, &inner, false);
   if (result == ego::auth::Result::OK) {
@@ -1866,6 +1883,13 @@ void handleSpeakerPackets(uint32_t now) {
   for (uint8_t processed = 0; processed < 3; ++processed) {
     int packetSize = speakerUdp.parsePacket();
     if (packetSize <= 0) return;
+    // EGO-SEC-005: 120 packets/s, burst 200. A flood is dropped before the tag
+    // check, so it cannot even cost an HMAC per packet.
+    if (!speakerBucket.take(now)) {
+      while (speakerUdp.available()) speakerUdp.read();
+      speakerPacketsDropped++;
+      continue;
+    }
     if (packetSize < (int)(ego::stream::kSpeakerSamplesOffset + 1 + ego::stream::kTagLength) ||
         packetSize > (int)(ego::stream::kSpeakerSamplesOffset + SPEAKER_SAMPLES_PER_PACKET +
                            ego::stream::kTagLength)) {
@@ -2748,6 +2772,9 @@ static void egoDispatch(const ego::Command& cmd) {
     writer.key("mic"); writer.boolean(audioCaptureEnabled);
     writer.key("spk"); writer.boolean(speakerStreamActive);
     writer.key("boot_epoch"); writer.number((long)egoBootEpoch);
+    writer.key("rate_dropped"); writer.number((long)(udpCommandBucket.dropped() +
+                                                     mediaBucket.dropped() +
+                                                     speakerBucket.dropped()));
     writer.key("flash_enc"); writer.boolean(esp_flash_encryption_enabled());
     writer.key("secure_boot"); writer.boolean(esp_secure_boot_enabled());
     writer.key("audio_session"); writer.boolean(audioSession.ready());
@@ -3815,6 +3842,11 @@ void handleUdpPackets(uint32_t now) {
     if (packetSize <= 0) return;
 
     if (packetSize == (int)ego::stream::kMediaFrameLength) {
+      // EGO-SEC-005: at most 30 display frames a second, burst 60.
+      if (!mediaBucket.take(millis())) {
+        while (udp.available()) udp.read();
+        continue;
+      }
       // A display frame is authenticated, not just addressed: the tag is an
       // HMAC over the counter and the bitmap with a key only the paired host
       // can derive. A spoofed source address draws nothing.
@@ -3945,6 +3977,13 @@ void setup() {
   // EGO-SEC-008: the MAC binds to this epoch, so a command captured before this
   // boot cannot verify in it.
   lanAuth.setBootEpoch(egoBootEpoch);
+  // EGO-SEC-005: 20 commands/s (burst 40), 30 display frames/s (burst 60, the
+  // face runs at 30 fps), 120 speaker packets/s (burst 200: 320 samples at
+  // 16 kHz is 50 packets/s), 4 tracked audio peers that expire after 30 s.
+  udpCommandBucket.configure(20, 40);
+  mediaBucket.configure(30, 60);
+  speakerBucket.configure(120, 200);
+  audioSessions.configure(4, 30000);
   if (storedToken.length() == 32 && lanAuth.setToken(storedToken.c_str())) {
     strncpy(pairToken, storedToken.c_str(), sizeof(pairToken) - 1);
     pairToken[32] = '\0';
