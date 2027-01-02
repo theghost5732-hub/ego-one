@@ -1,5 +1,24 @@
 # EGO One controller (Android)
 
+> **The APK in `dist/` does not work with the current firmware (1.7.0). Do not
+> test a robot with it, and do not read its silence as a broken robot.**
+>
+> Firmware 1.7.0 rejects both things this APK sends:
+>
+> * commands: `AUTH2` now signs the robot's boot epoch as well (`client nonce
+>   epoch command`, the epoch comes from `EPOCH=<n>` in the robot's `PONG`). The
+>   APK signs `client nonce command`, so every command fails its MAC. The
+>   firmware answers nothing over UDP on a failed envelope, so the app just sits
+>   there.
+> * display frames: the tag is 16 bytes and the frame is 1045 bytes. The APK
+>   sends the old 1037-byte frame with an 8-byte tag, so the firmware drops it.
+>
+> The source in this directory is updated for 1.7.0 (epoch in the MAC, 16-byte
+> stream tag), but the APK was built from the 1.5.2 tree, and there is no Android
+> SDK in the build environment, so it has not been rebuilt. Build it ("Build"
+> below) before you put a phone against a 1.7.0 robot, then replace or delete
+> `dist/ego-one-controller-1.0.0-debug.apk`.
+
 > **v1.5.2: built, not yet run against a robot.**
 >
 > The app now sends `AUTH2 a1 <nonce> <hmac> <command>` and never puts the
