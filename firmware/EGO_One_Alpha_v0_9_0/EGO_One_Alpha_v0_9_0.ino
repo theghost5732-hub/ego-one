@@ -1,5 +1,16 @@
 /*
-  EGO ONE firmware v1.6.0
+  EGO ONE firmware v1.7.0
+
+  v1.7.0 (the external security review):
+    - the microphone stream is encrypted and authenticated: AUDIO OPEN/AUDIOKEY
+      handshake, ChaCha20-Poly1305 per frame, fresh 64-bit counter per direction
+    - commands and control can travel over mutual TLS to the bridge (LINK ON)
+    - the sensitive half of the serial console needs SERIAL AUTH <token>
+    - the replay floor is saved on every command in a two-slot CRC record, and
+      the boot epoch is inside every AUTH2 MAC
+    - display and speaker tags are 128 bits
+    - token buckets bound what a flood costs; STATUS reports rate_dropped
+    - SECURE reports flash encryption, secure boot and NVS encryption state
   Single-file modular firmware, specialist workstreams integrated.
 
   v1.5.2 (hotfix after the 1.5.1 code review):
@@ -100,6 +111,8 @@
 #include <math.h>
 #include <driver/i2s.h>
 #include <esp_wifi.h>
+#include <esp_flash_encrypt.h>
+#include <esp_secure_boot.h>
 #include <freertos/FreeRTOS.h>
 #include "ego_core.h"
 #include "ego_ota.h"
@@ -108,6 +121,7 @@
 #include "ego_obd.h"
 #include "ego_pairing.h"
 #include "ego_stream.h"
+#include "ego_audio.h"
 #include <HTTPClient.h>
 #include <Update.h>
 #include <esp_ota_ops.h>
@@ -116,6 +130,10 @@
 #include <WiFiClientSecure.h>
 #include "ego_mqtt.h"
 #include "ego_ws.h"
+#include "ego_link.h"
+#include "ego_serial.h"
+#include "ego_nvs.h"
+#include "ego_limits.h"
 
 #if __has_include("secrets.h")
 #include "secrets.h"
@@ -148,6 +166,20 @@ static const char EGO_MQTT_ROOT_CA[] = "";
 #define EGO_WS_PASSWORD ""
 #endif
 
+// v1.7.0: the TLS control link (EGO-SEC-004). Commands and control travel over
+// mutual TLS to the owner's bridge instead of a plain UDP datagram. Without
+// secrets.h the link stays off and the UDP channel is what you have.
+#ifndef EGO_LINK_ENABLED
+#define EGO_LINK_ENABLED 0
+#endif
+#if !EGO_LINK_ENABLED
+#define EGO_LINK_HOST ""
+#define EGO_LINK_PORT 4243
+static const char EGO_LINK_ROOT_CA[] = "";
+static const char EGO_LINK_CLIENT_CERT[] = "";
+static const char EGO_LINK_CLIENT_KEY[] = "";
+#endif
+
 // Face engine: expressions, animation and the 1-bit rasterizer.
 // Compiled from the same src/ego_faces.cpp that the host preview tool uses.
 #if __has_include("src/ego_faces.h")
@@ -163,7 +195,7 @@ static constexpr uint8_t PIN_I2C_SCL = 22;
 static constexpr uint8_t PIN_TOUCH   = 4;
 static constexpr uint16_t UDP_PORT   = 4210;
 static constexpr uint16_t SPEAKER_UDP_PORT = 4211;
-static constexpr char FIRMWARE_VERSION[] = "1.6.0";
+static constexpr char FIRMWARE_VERSION[] = "1.7.0";
 static constexpr size_t MEDIA_FRAME_BYTES = 1024; // 128x64 monochrome XBM
 // Audio capture is opt-in at runtime: AUDIO START / AUDIO STOP.
 static constexpr i2s_port_t MIC_I2S_PORT = I2S_NUM_1;
@@ -267,12 +299,74 @@ ego::pairing::Manager pairing;
 // on the LAN must not lock the owner out of their own robot. LanAuth's own
 // global lockout is disabled below; these three tables do the work.
 static ego::auth::SourceLimiter udpLimiter;
+// EGO-SEC-006: the sensitive half of the USB console needs the pairing token.
+ego::serial::Guard serialGuard;
+// EGO-SEC-005: what a flood is allowed to cost. Commands, display frames and
+// speaker packets each get their own bucket, so a flood on one channel cannot
+// starve the others; the session table caps how many audio/link peers the device
+// tracks at once.
+ego::limits::TokenBucket udpCommandBucket;
+ego::limits::TokenBucket mediaBucket;
+ego::limits::TokenBucket speakerBucket;
+ego::limits::SessionTable audioSessions;
+// EGO-SEC-008: the replay floors and the boot epoch live in two alternating
+// records, so a power cut in the middle of a write cannot roll either back.
+ego::nvs::DualSlotStore durableState;
+uint32_t egoBootEpoch = 0;
+
+static bool egoWriteDurableSlot(void* context, uint8_t slot, const uint8_t* data,
+                                size_t length) {
+  (void)context;
+  Preferences prefs;
+  if (!prefs.begin("ego-state", false)) return false;
+  const char* key = (slot == 0) ? "slotA" : "slotB";
+  const size_t written = prefs.putBytes(key, data, length);
+  prefs.end();
+  return written == length;
+}
+
+// One record holds "<epoch>|<client:nonce,...>", the same floors text
+// LanAuth::exportFloors produces.
+static void egoSaveDurableState() {
+  char floors[80];
+  const size_t floorsLength = lanAuth.exportFloors(floors, sizeof(floors));
+  char payload[ego::nvs::kPayloadMax];
+  const int length = snprintf(payload, sizeof(payload), "%lu|%s",
+                              (unsigned long)egoBootEpoch,
+                              floorsLength > 0 ? floors : "");
+  if (length <= 0 || (size_t)length >= sizeof(payload)) return;
+  durableState.save(egoWriteDurableSlot, nullptr, payload, (size_t)length);
+}
 static ego::auth::SourceLimiter wsLimiter;
 // Media and speaker frames are authenticated with a key derived from the
 // pairing token and this boot id, so an IP address is no longer an identity and
 // a frame captured before a reboot does not verify after it.
 ego::stream::Verifier mediaStream;
 ego::stream::Verifier speakerStream;
+// v1.7.0: the microphone stream is encrypted, not only tagged (EGO-SEC-001).
+// The session is opened by the host over the authenticated command channel and
+// confirmed over UDP; the keys live only in RAM and die at the next reboot.
+ego::audio::Session audioSession;
+// TLS control link (EGO-SEC-004). WiFiClientSecure verifies the bridge against
+// EGO_LINK_ROOT_CA and presents EGO_LINK_CLIENT_CERT, so both ends know who the
+// other is. Every command still carries AUTH2 inside the tunnel.
+WiFiClientSecure linkClient;
+bool linkEnabled = false;
+bool linkConfigured = false;
+char linkHost[64] = {0};
+uint16_t linkPort = ego::link::kDefaultPort;
+ego::link::Framer linkFramer;
+ego::link::Backoff linkBackoff;
+static ego::auth::SourceLimiter linkLimiter;
+uint32_t linkConnects = 0;
+uint32_t linkFailures = 0;
+uint32_t linkCommands = 0;
+static constexpr uint32_t kLinkSource = 0xF0000001u;  // pseudo-address for the limiter
+uint8_t audioHostSalt[ego::audio::kSaltLength];
+bool audioSessionSaltPresent = false;
+uint32_t audioSessionOpenedAt = 0;
+uint32_t audioFramesRejected = 0;
+uint8_t audioSealedFrame[ego::audio::kMaxFrameLength];
 uint32_t egoBootId = 0;
 // The last accepted nonce is saved at most every 30 s, so a captured frame
 // cannot be replayed after a reboot (see docs/protocol-changes.md).
@@ -315,6 +409,8 @@ bool beginSpeaker();
 void stopSpeaker();
 void handleSpeakerPackets(uint32_t now);
 void updateSpeaker(uint32_t now);
+void updateLink(uint32_t now);
+void processLinkCommand(const char* line);
 uint32_t mediaFrameReceivedAt = 0;
 // 256, not 128: an AUTH2 envelope is 82 bytes before the command starts
 // ("AUTH2 " + 10-digit nonce + 64-hex MAC + spaces), so 128 left no room for
@@ -438,6 +534,16 @@ static void egoOtaRun(const char* url);
 // same code path instead of a copy of it.
 static uint32_t acceptedSinceSave = 0;
 static void egoPersistNonceFloor(uint32_t now) {
+  // v1.7.0 (EGO-SEC-008): every accepted command is saved, not every 64th. The
+  // two-slot record makes the write cheap enough and the window one command wide
+  // instead of 64. nonceSaveDue() stays in ego_auth for the tests that measure
+  // the old bound; the firmware no longer relies on it.
+  (void)now;
+  if (acceptedSinceSave == 0) return;
+  egoSaveDurableState();
+  lastNonceSaveAt = now;
+  acceptedSinceSave = 0;
+  return;
   if (!ego::auth::nonceSaveDue(acceptedSinceSave, now, lastNonceSaveAt)) return;
   char floors[96];
   const size_t length = lanAuth.exportFloors(floors, sizeof(floors));
@@ -1087,6 +1193,50 @@ void processHostCommand(const char* command) {
     } else {
       Serial.println("ERR use PAIR START | PAIR CONFIRM <code> | PAIR STATUS");
     }
+  } else if (strncmp(command, "LINK ", 5) == 0 || strcmp(command, "LINK STATUS") == 0) {
+    // EGO-SEC-004: LINK ON <host> <port> turns the TLS control link on. There is
+    // no plaintext mode: the transport is WiFiClientSecure with a pinned CA and a
+    // client certificate, and configValid() refuses anything else.
+    ego::Command parsed;
+    char copy[128];
+    snprintf(copy, sizeof(copy), "%s", command);
+    if (!ego::parseCommand(copy, strlen(copy), parsed) || parsed.argCount < 1) {
+      Serial.println("ERR use LINK ON <host> <port> | LINK OFF | LINK STATUS");
+    } else if (strcmp(parsed.args[0], "STATUS") == 0) {
+      Serial.printf("[LINK] configured=%d enabled=%d connected=%d host=%s port=%u connects=%u failures=%u commands=%u\n",
+                    linkConfigured ? 1 : 0, linkEnabled ? 1 : 0,
+                    linkClient.connected() ? 1 : 0, linkHost, (unsigned)linkPort,
+                    (unsigned)linkConnects, (unsigned)linkFailures,
+                    (unsigned)linkCommands);
+    } else if (strcmp(parsed.args[0], "OFF") == 0) {
+      linkEnabled = false;
+      linkClient.stop();
+      linkFramer.reset();
+      Serial.println("OK link off");
+    } else if (strcmp(parsed.args[0], "ON") == 0 && parsed.argCount >= 3) {
+      unsigned long port = 0;
+      if (!ego::parseUInt(parsed.args[2], 65535, port) || port == 0 || strlen(parsed.args[1]) >= sizeof(linkHost)) {
+        Serial.println("ERR use LINK ON <host> <port>");
+      } else if (!ego::link::configValid(true, parsed.args[1], (uint16_t)port)) {
+        Serial.println("ERR link needs TLS with a real host (see docs/production-hardening.md)");
+      } else if (EGO_LINK_ROOT_CA[0] == '\0' || EGO_LINK_CLIENT_CERT[0] == '\0' ||
+                 EGO_LINK_CLIENT_KEY[0] == '\0') {
+        Serial.println("ERR no link certificates: generate them and put them in secrets.h");
+      } else {
+        strncpy(linkHost, parsed.args[1], sizeof(linkHost) - 1);
+        linkHost[sizeof(linkHost) - 1] = '\0';
+        linkPort = (uint16_t)port;
+        linkConfigured = true;
+        linkEnabled = true;
+        linkBackoff.reset();
+        Serial.print("OK link on ");
+        Serial.print(linkHost);
+        Serial.print(":");
+        Serial.println(linkPort);
+      }
+    } else {
+      Serial.println("ERR use LINK ON <host> <port> | LINK OFF | LINK STATUS");
+    }
   } else if (strncmp(command, "AUDIOHOST ", 10) == 0) {
     // Audio destination only. It no longer carries or sets a credential: the
     // pairing token is generated on the device and never accepted from a
@@ -1122,11 +1272,101 @@ void processHostCommand(const char* command) {
     audioHostIp = IPAddress();
     audioHostPort = UDP_PORT;
     Serial.println("OK audio host released");
+  } else if (strcmp(command, "SECURE") == 0) {
+    // EGO-SEC-002: what the chip actually has switched on, not what the build
+    // hoped for. The Arduino core cannot enable flash encryption or NVS
+    // encryption (see docs/production-hardening.md), so on a stock build these
+    // read false and the token in NVS is readable from a flash dump. A device
+    // built from the ESP-IDF path reports true here.
+    char json[192];
+    snprintf(json, sizeof(json),
+             "{\"flash_enc\":%s,\"secure_boot\":%s,\"nvs_enc\":\"not available on the Arduino core\","
+             "\"nvs_secrets_encrypted\":%s,\"advice\":\"%s\"}",
+             esp_flash_encryption_enabled() ? "true" : "false",
+             esp_secure_boot_enabled() ? "true" : "false",
+             esp_flash_encryption_enabled() ? "true" : "false",
+             esp_flash_encryption_enabled()
+                 ? "production build"
+                 : "build with ESP-IDF flash encryption before a device leaves the bench");
+    Serial.print("[SECURE] ");
+    Serial.println(json);
+  } else if (strncmp(command, "AUDIO OPEN ", 11) == 0) {
+    // EGO-SEC-001: open the encrypted microphone session. The host proves it
+    // holds the pairing token by sending this inside an AUTH2 envelope; the
+    // device proves the same by answering with a confirm MAC over the two
+    // salts. Nothing here trusts the source address.
+    if (pairToken[0] == '\0' || !lanAuth.paired()) {
+      Serial.println("ERR pair the device first");
+    } else if (speakerStreamActive) {
+      Serial.println("ERR cannot open an audio session during playback");
+    } else if (audioHostIp == IPAddress()) {
+      Serial.println("ERR set AUDIOHOST first");
+    } else {
+      const char* saltHex = command + 11;
+      uint8_t hostSalt[ego::audio::kSaltLength];
+      if (strlen(saltHex) != ego::audio::kSaltLength * 2 ||
+          !ego::auth::decodeHex(saltHex, hostSalt, sizeof(hostSalt))) {
+        Serial.println("ERR use AUDIO OPEN <32 hex chars>");
+      } else {
+        uint8_t deviceSalt[ego::audio::kSaltLength];
+        ego::audio::fillSalt(deviceSalt, esp_random);
+        if (!audioSession.beginDevice(pairToken, egoBootId, hostSalt, deviceSalt)) {
+          Serial.println("ERR audio session could not start");
+        } else {
+          memcpy(audioHostSalt, hostSalt, sizeof(audioHostSalt));
+          audioSessionSaltPresent = true;
+          audioSessionOpenedAt = millis();
+          uint8_t confirm[ego::audio::kConfirmLength];
+          audioSession.confirmTag(confirm);
+          char deviceSaltHex[ego::audio::kSaltLength * 2 + 1];
+          char confirmHex[ego::audio::kConfirmLength * 2 + 1];
+          ego::auth::encodeHex(deviceSalt, sizeof(deviceSalt), deviceSaltHex);
+          ego::auth::encodeHex(confirm, sizeof(confirm), confirmHex);
+          char reply[96];
+          snprintf(reply, sizeof(reply), "AUDIOKEY %s %s", deviceSaltHex, confirmHex);
+          // The reply is unauthenticated by design: it carries no secret, and
+          // the host cannot be fooled by a forged one because the confirm MAC
+          // only verifies under the key the host derived from the token.
+          if (udp.beginPacket(audioHostIp, audioHostPort)) {
+            udp.write((const uint8_t*)reply, strlen(reply));
+            udp.endPacket();
+          }
+          Serial.print("OK ");
+          Serial.println(reply);
+        }
+      }
+    }
+  } else if (strcmp(command, "AUDIOBENCH") == 0 || strncmp(command, "AUDIOBENCH ", 11) == 0) {
+    // On-device cost of sealing one 10 ms microphone frame, in microseconds.
+    // The PC number in docs/security-audio.md is not the ESP32 number; this is.
+    if (!audioSession.ready()) {
+      Serial.println("ERR open an audio session first (AUDIO OPEN)");
+    } else {
+      long rounds = 200;
+      ego::Command parsed;
+      char copy[32];
+      snprintf(copy, sizeof(copy), "%s", command);
+      if (ego::parseCommand(copy, strlen(copy), parsed) && parsed.argCount >= 1) {
+        long requested = 0;
+        if (ego::parseInt(parsed.args[0], 1, 2000, requested)) rounds = requested;
+      }
+      const uint32_t start = micros();
+      const double perFrame = ego::audio::benchmarkMicSealUs(audioSession, (int)rounds);
+      const uint32_t elapsed = micros() - start;
+      (void)elapsed;
+      char json[128];
+      snprintf(json, sizeof(json),
+               "{\"frames\":%ld,\"us_per_frame\":%.2f,\"us_per_second_of_audio\":%.0f}",
+               rounds, perFrame, perFrame * 100.0);
+      Serial.print("[AUDIOBENCH] ");
+      Serial.println(json);
+    }
   } else if (strcmp(command, "AUDIO START") == 0) {
     if (securityMonitorEnabled) stopSecurityMonitor("microphone capture starting");
     if (speakerStreamActive) Serial.println("ERR speaker is still active");
     else if (WiFi.status() != WL_CONNECTED) Serial.println("ERR Wi-Fi is not connected");
     else if (audioHostIp == IPAddress()) Serial.println("ERR set AUDIOHOST first");
+    else if (!audioSession.ready()) Serial.println("ERR open an encrypted session first (AUDIO OPEN)");
     else if (!beginMicrophone()) Serial.println("ERR microphone initialization failed");
     else {
       // ESP-IDF legacy i2s_driver_install() starts the peripheral automatically.
@@ -1221,6 +1461,8 @@ void processHostCommand(const char* command) {
         for (int shift = 28; shift >= 0; shift -= 4) {
           udp.print("0123456789abcdef"[(egoBootId >> shift) & 0x0F]);
         }
+        udp.print(" EPOCH=");
+        udp.print((unsigned long)egoBootEpoch);
         udp.endPacket();
       }
     }
@@ -1269,6 +1511,10 @@ void processHostCommand(const char* command) {
     Serial.println("WIFI <ssid>|<password> | WIFI CLEAR | INFO | PING");
     Serial.println("FACTORY RESET | FACTORY RESET CONFIRM (erases everything, serial only)");
   Serial.println("AUDIOHOST <IPv4> <port> | AUDIOHOST RELEASE | AUDIO START | AUDIO STOP");
+  Serial.println("AUDIO OPEN <32 hex> (opens the encrypted microphone session) | AUDIOBENCH [n]");
+  Serial.println("SECURE (reports flash encryption, secure boot and NVS encryption state)");
+  Serial.println("LINK ON <host> <port> | LINK OFF | LINK STATUS (mutual TLS control link)");
+  Serial.println("SERIAL AUTH <token> | SERIAL LOCK | SERIAL STATUS (unlock the sensitive console commands)");
     Serial.println("TTS START | TTS END | TTS ABORT (speaker UDP port 4211)");
     Serial.println("SECURITY ON/OFF/STATUS/RESET | SECURITY THRESHOLD <1-100>");
   Serial.println("ROUTER LIST|ADD <id> <model> <key 0/1> <avail 0/1>|SELECT <id> [model]|ASK <text>|DELTA <text>|DONE|ERROR [msg]|FAILOVER|STATUS");
@@ -1338,6 +1584,14 @@ void processUdpCommand(const char* command, const IPAddress& sender) {
     return;
   }
 
+  // EGO-SEC-005: a paired host (or anyone replaying its frames) cannot spend
+  // every loop pass on commands. The bucket is global, the lockout above stays
+  // per address.
+  if (!udpCommandBucket.take(now)) {
+    unpairedCommandsDropped++;
+    return;
+  }
+
   const char* inner = nullptr;
   const ego::auth::Result result = lanAuth.authorizeLine(command, now, &inner, false);
   if (result == ego::auth::Result::OK) {
@@ -1358,6 +1612,37 @@ void processUdpCommand(const char* command, const IPAddress& sender) {
 static uint32_t factoryResetArmedAt = 0;
 
 void processSerialCommand(const char* command) {
+  // EGO-SEC-006: WIFI, TOKEN, PAIRFORGET, FACTORY, AUDIOHOST, OTA, LINK, MQTT,
+  // WS and the rest of the identity-changing commands need an unlocked console.
+  // PING, STATUS, INFO, FACE and the other diagnostics stay open so a locked
+  // device can still be inspected.
+  {
+    const ego::serial::Decision decision = serialGuard.check(command, pairToken, millis());
+    if (decision == ego::serial::Decision::HANDLED) {
+      if (strncmp(command, "SERIAL AUTH", 11) == 0) {
+        Serial.printf("OK serial unlocked for %u s\n",
+                      (unsigned)(ego::serial::kWindowMs / 1000UL));
+      } else if (strncmp(command, "SERIAL STATUS", 13) == 0) {
+        Serial.printf("[SERIAL] locked=%d left_s=%u failures=%u refused=%u unlocks=%u\n",
+                      serialGuard.unlocked(millis()) ? 0 : 1,
+                      (unsigned)serialGuard.secondsLeft(millis()),
+                      (unsigned)serialGuard.failures(), (unsigned)serialGuard.refused(),
+                      (unsigned)serialGuard.unlocks());
+      } else {
+        Serial.println("OK serial locked");
+      }
+      return;
+    }
+    if (decision == ego::serial::Decision::LOCKED_OUT) {
+      Serial.println("ERR serial locked out after wrong tokens; wait 30 s");
+      return;
+    }
+    if (decision == ego::serial::Decision::NEEDS_TOKEN) {
+      Serial.println("ERR serial locked: send SERIAL AUTH <pairing token> first");
+      return;
+    }
+  }
+
   // Serial is physical access, so a pasted network envelope is accepted here as
   // a fallback for older tools: both AUTH2 and the v1.5.1 AUTH form work. This
   // is the only place the legacy form is still parsed; UDP, MQTT and WebSocket
@@ -1609,6 +1894,13 @@ void handleSpeakerPackets(uint32_t now) {
   for (uint8_t processed = 0; processed < 3; ++processed) {
     int packetSize = speakerUdp.parsePacket();
     if (packetSize <= 0) return;
+    // EGO-SEC-005: 120 packets/s, burst 200. A flood is dropped before the tag
+    // check, so it cannot even cost an HMAC per packet.
+    if (!speakerBucket.take(now)) {
+      while (speakerUdp.available()) speakerUdp.read();
+      speakerPacketsDropped++;
+      continue;
+    }
     if (packetSize < (int)(ego::stream::kSpeakerSamplesOffset + 1 + ego::stream::kTagLength) ||
         packetSize > (int)(ego::stream::kSpeakerSamplesOffset + SPEAKER_SAMPLES_PER_PACKET +
                            ego::stream::kTagLength)) {
@@ -2490,6 +2782,14 @@ static void egoDispatch(const ego::Command& cmd) {
     writer.key("ip"); writer.string(WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString().c_str() : "");
     writer.key("mic"); writer.boolean(audioCaptureEnabled);
     writer.key("spk"); writer.boolean(speakerStreamActive);
+    writer.key("boot_epoch"); writer.number((long)egoBootEpoch);
+    writer.key("rate_dropped"); writer.number((long)(udpCommandBucket.dropped() +
+                                                     mediaBucket.dropped() +
+                                                     speakerBucket.dropped()));
+    writer.key("flash_enc"); writer.boolean(esp_flash_encryption_enabled());
+    writer.key("secure_boot"); writer.boolean(esp_secure_boot_enabled());
+    writer.key("audio_session"); writer.boolean(audioSession.ready());
+    writer.key("audio_rejected"); writer.number((long)audioFramesRejected);
     const uint8_t percent = egoBatteryPercent();
     writer.key("battery");
     if (percent == 255) writer.string("unknown"); else writer.number((long)percent);
@@ -2514,6 +2814,11 @@ static void egoDispatch(const ego::Command& cmd) {
     writer.endObject();
     const char* payload = writer.ok() ? json : "{\"error\":\"status too big\"}";
     Serial.print("[STATUS] "); Serial.println(payload);
+    // The TLS link gets the same JSON, so a host on the link can poll status the
+    // way the UDP dashboard does.
+    if (linkClient.connected()) {
+      linkClient.println(payload);
+    }
     // Reply to whoever asked over UDP (the dashboard polls this).
     if (udpStarted) {
       const IPAddress replyIp = udp.remoteIP();
@@ -3417,6 +3722,7 @@ void updateNetwork(uint32_t now) {
     }
     handleUdpPackets(now);
     handleSpeakerPackets(now);
+    updateLink(now);
     return;
   }
 
@@ -3447,6 +3753,99 @@ void updateNetwork(uint32_t now) {
   }
 }
 
+// ---------------------------------------------------------------- TLS link
+// EGO-SEC-004. The device is the TLS client: it connects out to the owner's
+// bridge, verifies the bridge's certificate against EGO_LINK_ROOT_CA, and
+// presents EGO_LINK_CLIENT_CERT so the bridge knows which robot it is talking
+// to. Commands inside the tunnel still carry AUTH2: TLS protects the transport,
+// the pairing token still authorizes the command.
+static void linkLineSink(const char* line, void* context) {
+  (void)context;
+  processLinkCommand(line);
+}
+
+void processLinkCommand(const char* line) {
+  if (line == nullptr || *line == '\0') return;
+  const uint32_t now = millis();
+  if (!linkLimiter.allow(kLinkSource, now)) {
+    linkClient.println("ERR locked");
+    return;
+  }
+  const char* inner = nullptr;
+  const ego::auth::Result result = lanAuth.authorizeLine(line, now, &inner, false);
+  if (result != ego::auth::Result::OK) {
+    linkLimiter.recordFailure(kLinkSource, now);
+    egoAuditAddress(ego::audit::Event::AuthFail, IPAddress((uint32_t)0));
+    unpairedCommandsDropped++;
+    linkClient.print("ERR ");
+    linkClient.println(ego::auth::resultName(result));
+    return;
+  }
+  linkLimiter.recordSuccess(kLinkSource);
+  ++acceptedSinceSave;
+  egoPersistNonceFloor(now);
+  ++linkCommands;
+  processHostCommand(inner);
+  if (strncmp(inner, "PING", 4) == 0) {
+    linkClient.print("PONG EGO_ONE ");
+    linkClient.print(FIRMWARE_VERSION);
+    linkClient.print(" ");
+    linkClient.print(WiFi.localIP());
+    linkClient.print(" BOOT=");
+    for (int shift = 28; shift >= 0; shift -= 4) {
+      linkClient.print("0123456789abcdef"[(egoBootId >> shift) & 0x0F]);
+    }
+  } else if (strncmp(inner, "STATUS", 6) != 0) {
+    // STATUS answers with the JSON above; everything else gets a short ack so
+    // the host can tell "ran" from "never arrived".
+    linkClient.print("OK ");
+    linkClient.println(inner);
+  }
+}
+
+void updateLink(uint32_t now) {
+  if (!linkEnabled || !linkConfigured) return;
+  if (WiFi.status() != WL_CONNECTED) return;
+
+  if (!linkClient.connected()) {
+    if (!linkBackoff.ready(now)) return;
+    linkClient.stop();
+    linkClient.setCACert(EGO_LINK_ROOT_CA);
+    linkClient.setCertificate(EGO_LINK_CLIENT_CERT);
+    linkClient.setPrivateKey(EGO_LINK_CLIENT_KEY);
+    linkClient.setHandshakeTimeout(8);
+    if (linkClient.connect(linkHost, linkPort)) {
+      linkBackoff.recordSuccess();
+      linkFramer.reset();
+      ++linkConnects;
+      Serial.print("[LINK] connected ");
+      Serial.print(linkHost);
+      Serial.print(":");
+      Serial.println(linkPort);
+      linkClient.print("HELLO EGO_ONE ");
+      linkClient.println(FIRMWARE_VERSION);
+    } else {
+      ++linkFailures;
+      linkBackoff.recordFailure(now);
+      linkClient.stop();
+      Serial.printf("[LINK] connect failed (%u), retrying in %u ms\n",
+                    (unsigned)linkFailures, (unsigned)linkBackoff.nextDelayMs());
+    }
+    return;
+  }
+
+  // Bounded per pass so a chatty host cannot starve the face.
+  uint8_t chunk[64];
+  for (uint8_t pass = 0; pass < 4; ++pass) {
+    size_t got = 0;
+    while (got < sizeof(chunk) && linkClient.available() > 0) {
+      chunk[got++] = (uint8_t)linkClient.read();
+    }
+    if (got == 0) break;
+    linkFramer.feed(chunk, got, linkLineSink, nullptr);
+  }
+}
+
 void handleUdpPackets(uint32_t now) {
   // Limit packet work per loop so display and touch remain responsive.
   for (uint8_t processed = 0; processed < 2; ++processed) {
@@ -3454,6 +3853,11 @@ void handleUdpPackets(uint32_t now) {
     if (packetSize <= 0) return;
 
     if (packetSize == (int)ego::stream::kMediaFrameLength) {
+      // EGO-SEC-005: at most 30 display frames a second, burst 60.
+      if (!mediaBucket.take(millis())) {
+        while (udp.available()) udp.read();
+        continue;
+      }
       // A display frame is authenticated, not just addressed: the tag is an
       // HMAC over the counter and the bitmap with a key only the paired host
       // can derive. A spoofed source address draws nothing.
@@ -3546,6 +3950,51 @@ void setup() {
   const String storedFloors = preferences.getString("floors", "");
   const uint32_t storedNonce = preferences.getUInt("nonce", 0);   // v1.5.1 key
   preferences.end();
+  // EGO-SEC-008: recover the two-slot record (boot epoch + replay floors). The
+  // record is the authority when it verifies; the old "floors" string is the
+  // migration path for a device that has never written one.
+  {
+    uint8_t slotA[ego::nvs::kRecordMax];
+    uint8_t slotB[ego::nvs::kRecordMax];
+    Preferences statePrefs;
+    size_t aLength = 0;
+    size_t bLength = 0;
+    if (statePrefs.begin("ego-state", true)) {
+      aLength = statePrefs.getBytes("slotA", slotA, sizeof(slotA));
+      bLength = statePrefs.getBytes("slotB", slotB, sizeof(slotB));
+      statePrefs.end();
+    }
+    if (durableState.recover(slotA, aLength, slotB, bLength)) {
+      const char* payload = (const char*)durableState.record().payload;
+      const size_t payloadLength = durableState.record().length;
+      char text[ego::nvs::kPayloadMax + 1];
+      const size_t copy = payloadLength < sizeof(text) - 1 ? payloadLength : sizeof(text) - 1;
+      memcpy(text, payload, copy);
+      text[copy] = '\0';
+      char* bar = strchr(text, '|');
+      if (bar != nullptr) {
+        *bar = '\0';
+        const unsigned long storedEpoch = strtoul(text, nullptr, 10);
+        egoBootEpoch = (uint32_t)storedEpoch;
+        if (bar[1] != '\0' && storedFloors.length() == 0) {
+          lanAuth.importFloors(bar + 1);
+        }
+      }
+    }
+  }
+  // One boot, one epoch. It only ever goes up, so a command captured before a
+  // reboot cannot be replayed after it once the MAC binds to it.
+  ++egoBootEpoch;
+  // EGO-SEC-008: the MAC binds to this epoch, so a command captured before this
+  // boot cannot verify in it.
+  lanAuth.setBootEpoch(egoBootEpoch);
+  // EGO-SEC-005: 20 commands/s (burst 40), 30 display frames/s (burst 60, the
+  // face runs at 30 fps), 120 speaker packets/s (burst 200: 320 samples at
+  // 16 kHz is 50 packets/s), 4 tracked audio peers that expire after 30 s.
+  udpCommandBucket.configure(20, 40);
+  mediaBucket.configure(30, 60);
+  speakerBucket.configure(120, 200);
+  audioSessions.configure(4, 30000);
   if (storedToken.length() == 32 && lanAuth.setToken(storedToken.c_str())) {
     strncpy(pairToken, storedToken.c_str(), sizeof(pairToken) - 1);
     pairToken[32] = '\0';
@@ -3560,11 +4009,13 @@ void setup() {
     // display and speaker frames from the host without re-pairing first.
     egoStreamRefresh();
     Serial.println("[AUTH] paired token restored from NVS");
+    egoSaveDurableState();
   } else {
     pairToken[0] = '\0';
     mediaStream.clear();
     speakerStream.clear();
     Serial.println("[AUTH] not paired: send PAIR START, then PAIR CONFIRM <code from the display>");
+    egoSaveDurableState();
   }
   // Security event log. Keyed by the pairing token: an edited log cannot be
   // made to verify without it. An unpaired device has no key yet, so it records

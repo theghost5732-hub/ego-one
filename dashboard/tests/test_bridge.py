@@ -128,7 +128,7 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(self.robot.state, "THINKING")
 
     def test_04_media_frame_is_authenticated(self):
-        # v1.5.1: a display frame carries a counter and an 8-byte tag derived
+        # v1.5.1: a display frame carries a counter and a tag derived
         # from the robot token and the boot id, so a spoofed source address
         # cannot draw on the screen. The mock robot verifies it exactly as the
         # firmware does, so this test fails if the bridge stops sealing frames.

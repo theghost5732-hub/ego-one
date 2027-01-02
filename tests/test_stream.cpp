@@ -6,7 +6,7 @@
 //       firmware/EGO_One_Alpha_v0_9_0/ego_core.cpp && /tmp/test_stream
 //
 // What this proves, without a board:
-//   * the tag is exactly HMAC-SHA256(key, counter || payload) truncated to 8
+//   * the tag is exactly HMAC-SHA256(key, counter || payload) truncated to 16
 //     bytes, checked against ego::hmacSha256 and against RFC 4231 vectors;
 //   * a frame from a host that does not hold the pairing token is refused, so
 //     spoofing the sender's IP address no longer draws on the display or talks
@@ -224,7 +224,7 @@ static void testSpeaker() {
                                                   a.data(), a.size());
   const size_t bLength = ego::stream::sealSpeaker(key, 11, 64, 111, samples.data(),
                                                   b.data(), b.size());
-  CHECK(aLength == 12 + 64 + 8);
+  CHECK(aLength == 12 + 64 + ego::stream::kTagLength);
   CHECK(device.openSpeaker(b.data(), bLength, &sequence, &count, &got));
   CHECK(device.openSpeaker(a.data(), aLength, &sequence, &count, &got));
   std::vector<uint8_t> old(frame.size());

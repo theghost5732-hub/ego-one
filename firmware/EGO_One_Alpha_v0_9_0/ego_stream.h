@@ -12,7 +12,7 @@
 // that must be fresh. A frame is accepted only if the tag verifies and the
 // counter has not been seen.
 //
-//   media frame   [type 1][counter 4 BE][payload 1024][tag 8]      = 1037 bytes
+//   media frame   [type 1][counter 4 BE][payload 1024][tag 16]     = 1045 bytes
 //   speaker frame "EGT1"[seq 2 LE][count 2 LE][counter 4 BE][samples count][tag 8]
 //
 // The boot id is a random 32-bit value the device generates at boot and
@@ -32,14 +32,19 @@
 namespace ego {
 namespace stream {
 
-constexpr size_t kTagLength = 8;      // 64 bits of HMAC-SHA256 per frame
+constexpr size_t kTagLength = 16;     // 128 bits of HMAC-SHA256 per frame
+// v1.7.0 (EGO-SEC-007): the tag was 8 bytes. 64 bits is a birthday bound
+// of 2^32 frames for a forgery, and the display runs at 30 fps: a LAN
+// attacker with a few days of capture has more than enough samples to
+// look for a collision. 16 bytes costs 8 bytes per frame and removes the
+// question (see docs/security-audio.md for the measured cost).
 constexpr size_t kKeyLength = 32;     // SHA-256 output
 constexpr uint32_t kWindow = 64;      // replay window, frames
 
 constexpr size_t kMediaPayload = 1024;
 constexpr size_t kMediaCounterOffset = 1;
 constexpr size_t kMediaPayloadOffset = 5;
-constexpr size_t kMediaFrameLength = 1 + 4 + kMediaPayload + kTagLength;  // 1037
+constexpr size_t kMediaFrameLength = 1 + 4 + kMediaPayload + kTagLength;  // 1045
 
 constexpr size_t kSpeakerHeader = 8;  // "EGT1" + sequence + count
 constexpr size_t kSpeakerMaxSamples = 320;

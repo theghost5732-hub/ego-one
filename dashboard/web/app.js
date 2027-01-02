@@ -45,9 +45,23 @@
       return promise;
     };
   }
+  // The event stream carries a short-lived, single-use ticket, never the API
+  // token: EventSource cannot set a header, and a token in a URL ends up in
+  // history and in logs (v1.7.0, EGO-SEC-009).
   window.egoEventsUrl = function () {
-    var token = window.egoToken();
-    return '/api/events' + (token ? '?token=' + encodeURIComponent(token) : '');
+    return '/api/events';
+  };
+  window.egoStreamTicket = function () {
+    return fetch('/api/session', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + (window.egoToken() || '') },
+      body: '{}'
+    }).then(function (response) {
+      if (!response.ok) { throw new Error('session ' + response.status); }
+      return response.json();
+    }).then(function (data) {
+      return '/api/events?session=' + encodeURIComponent(data.ticket);
+    });
   };
 })();
 
@@ -290,15 +304,17 @@
         toast('الجسر مش متاح', 'bad', String(err));
       });
       this.loadLogs();
-      try {
-        var es = new EventSource(window.egoEventsUrl());
-        es.onmessage = function (ev) {
-          var payload = JSON.parse(ev.data);
-          if (payload.kind === 'state') { self.applyState(payload.state); }
-          else if (payload.kind === 'log') { self.pushLog(payload.entry); self.seq = Math.max(self.seq, payload.entry.seq || 0); }
-        };
-        es.onerror = function () { /* EventSource retries on its own */ };
-      } catch (e) { /* fall back to polling */ }
+      window.egoStreamTicket().then(function (url) {
+        try {
+          var es = new EventSource(url);
+          es.onmessage = function (ev) {
+            var payload = JSON.parse(ev.data);
+            if (payload.kind === 'state') { self.applyState(payload.state); }
+            else if (payload.kind === 'log') { self.pushLog(payload.entry); self.seq = Math.max(self.seq, payload.entry.seq || 0); }
+          };
+          es.onerror = function () { /* EventSource retries on its own */ };
+        } catch (e) { /* fall back to polling */ }
+      }).catch(function () { /* no ticket: the state poll below still runs */ });
       setInterval(function () { self.fetchState().catch(function () { }); }, 5000);
     }
   };

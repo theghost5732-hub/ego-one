@@ -70,18 +70,21 @@ def stream_key(token, boot):
 
 def stream_tag(key, counter, payload):
     return hmac.new(key, counter.to_bytes(4, "big") + bytes(payload),
-                    hashlib.sha256).digest()[:8]
+                    hashlib.sha256).digest()[:16]
 
 
 def seal_media(key, frame_type, counter, xbm):
+    # The frame type is inside the tag (review round two, finding 1), and since
+    # v1.7.0 the tag is 16 bytes (EGO-SEC-007).
     return (bytes([frame_type]) + counter.to_bytes(4, "big") + bytes(xbm) +
-            stream_tag(key, counter, xbm))
+            stream_tag(key, counter, bytes([frame_type]) + bytes(xbm)))
 
 
 def seal_speaker(key, sequence, counter, samples):
-    header = (b"EGT1" + (sequence & 0xFFFF).to_bytes(2, "little") +
-              len(samples).to_bytes(2, "little") + counter.to_bytes(4, "big"))
-    return header + bytes(samples) + stream_tag(key, counter, samples)
+    sequence_count = ((sequence & 0xFFFF).to_bytes(2, "little") +
+                      len(samples).to_bytes(2, "little"))
+    header = b"EGT1" + sequence_count + counter.to_bytes(4, "big")
+    return header + bytes(samples) + stream_tag(key, counter, sequence_count + bytes(samples))
 
 
 def main():

@@ -418,6 +418,60 @@ static void testFuzz() {
   }
 }
 
+
+// EGO-SEC-008: the boot epoch is inside every MAC. A command captured in one
+// boot must not verify in the next, even with the same token and a fresh nonce.
+void testBootEpochIsBoundToTheMac() {
+  ego::auth::LanAuth auth;
+  CHECK(auth.setToken(kToken));
+  auth.setBootEpoch(7);
+
+  // The MAC the device expects at epoch 7...
+  uint8_t mac7[ego::auth::kMacLength];
+  CHECK(auth.expectedMac("b1", "10", "STATUS", mac7));
+
+  // ...is not the MAC it expected at epoch 6.
+  ego::auth::LanAuth previousBoot;
+  CHECK(previousBoot.setToken(kToken));
+  previousBoot.setBootEpoch(6);
+  uint8_t mac6[ego::auth::kMacLength];
+  CHECK(previousBoot.expectedMac("b1", "10", "STATUS", mac6));
+  CHECK(memcmp(mac6, mac7, ego::auth::kMacLength) != 0);
+
+  // A frame captured at epoch 6 and replayed at epoch 7 is refused, with a
+  // nonce that would otherwise be fresh.
+  char mac6Hex[ego::auth::kMacHexLength + 1];
+  ego::auth::encodeHex(mac6, ego::auth::kMacLength, mac6Hex);
+  CHECK(auth.authorizeHmac("b1", "10", mac6Hex, "STATUS", 0) ==
+        ego::auth::Result::BAD_MAC);
+  // The right epoch with a fresh nonce is accepted.
+  char mac7Hex[ego::auth::kMacHexLength + 1];
+  ego::auth::encodeHex(mac7, ego::auth::kMacLength, mac7Hex);
+  CHECK(auth.authorizeHmac("b1", "10", mac7Hex, "STATUS", 0) == ego::auth::Result::OK);
+
+  // A whole AUTH2 line carries the same rule: the epoch is not on the wire, it
+  // is what the device is running now.
+  ego::auth::LanAuth lineAuth;
+  CHECK(lineAuth.setToken(kToken));
+  lineAuth.setBootEpoch(9);
+  char line[160];
+  uint8_t mac9[ego::auth::kMacLength];
+  CHECK(lineAuth.expectedMac("b1", "1", "PING", mac9));
+  char mac9Hex[ego::auth::kMacHexLength + 1];
+  ego::auth::encodeHex(mac9, ego::auth::kMacLength, mac9Hex);
+  snprintf(line, sizeof(line), "AUTH2 b1 1 %s PING", mac9Hex);
+  const char* inner = nullptr;
+  CHECK(lineAuth.authorizeLine(line, 0, &inner, false) == ego::auth::Result::OK);
+  CHECK(inner != nullptr && strcmp(inner, "PING") == 0);
+
+  // The same line at a later boot: the epoch changed, the MAC no longer covers
+  // it, and the line is refused before the nonce is even looked at.
+  ego::auth::LanAuth laterBoot;
+  CHECK(laterBoot.setToken(kToken));
+  laterBoot.setBootEpoch(10);
+  CHECK(laterBoot.authorizeLine(line, 0, &inner, false) == ego::auth::Result::BAD_MAC);
+}
+
 int main() {
   testTokenShape();
   testAuth2Accepted();
@@ -433,6 +487,8 @@ int main() {
   testNonceSaveThrottle();
   testClientsKeepSeparateFloors();
   testFuzz();
+  printf("== boot epoch ==\n");
+  testBootEpochIsBoundToTheMac();
 
   printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

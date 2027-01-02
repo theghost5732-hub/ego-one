@@ -72,7 +72,10 @@ console and shown on the display). The form still asks for the pairing token.
 
 ## 5. The host bridge requires a token
 
-Every `/api` request needs `Authorization: Bearer <token>` (or `?token=` for the
+Every `/api` request needs `Authorization: Bearer <token>`. Since v1.7.0 the
+event stream does **not** accept the token in the query string: `POST
+/api/session` with the header token returns a single-use ticket, and
+`/api/events?session=<ticket>` consumes it. (Historically `?token=` was the
 event stream, which `EventSource` cannot put in a header). The token is in
 `dashboard/config/api-token`, created on first run with mode 0600 and printed
 once at startup:
@@ -211,3 +214,63 @@ bridge with the firmware. `dashboard/server/ego_bridge.py` and
 `dashboard/tools/mock_robot.py` implement the new rule, and
 `tests/attack_round2.cpp` checks that a flipped byte anywhere in a frame is
 refused.
+
+## v1.7.0 — the tag grows to 16 bytes
+
+`ego::stream::kTagLength` is now 16 instead of 8 (EGO-SEC-007). The tag is still
+`HMAC-SHA256(key, counter || header || payload)`, still keyed from the pairing
+token and the boot id; only the truncation changed.
+
+- A media frame is 1045 bytes instead of 1037, a speaker packet carries 8 more
+  bytes (336 -> 344 for 320 samples).
+- **The CPU cost does not change.** HMAC-SHA256 produces a full 32-byte digest
+  either way; truncating to 16 instead of 8 is a `memcpy` difference, so the
+  measured 53 us per 1024-byte media frame on a PC stays the same.
+- 64 bits was a birthday bound of 2^32 frames. At 30 fps that is about four and a
+  half years of continuous traffic, but a LAN attacker only needs one forgery to
+  draw on the display or talk through the speaker, and 128 bits removes the
+  question entirely.
+- Both ends moved together: `dashboard/server/ego_bridge.py`
+  (`STREAM_TAG_BYTES`), `dashboard/tools/mock_robot.py` and the interop test. A
+  v1.6.0 host and a v1.7.0 device refuse each other's frames, which is the safe
+  direction to fail.
+
+## v1.7.0 — the microphone stream is encrypted
+
+New magic: `EGA2` (device to host) and `EGS2` (host to device), with an
+`AUDIO OPEN` / `AUDIOKEY` handshake. See `docs/security-audio.md`. A v1.6.0
+`EGA1` packet is refused: the magic differs, so an old host fails closed rather
+than streaming plaintext.
+
+## v1.7.0 — the TLS control link
+
+`LINK ON <host> <port>` opens a mutual-TLS control channel to the bridge. See
+`docs/control-link.md`. The UDP channel still works; nothing about it changed.
+
+## v1.7.0 — the boot epoch is inside the AUTH2 MAC
+
+The MAC message grew one field:
+
+```
+before   client || ' ' || nonce || ' ' || command
+after    client || ' ' || nonce || ' ' || epoch || ' ' || command
+```
+
+`epoch` is decimal, no leading zeros, and is the device's own boot epoch: a
+counter in the two-slot NVS record that goes up once per boot
+(`docs/security-notes` -> `ego_nvs.h`). It is **not** on the wire in the AUTH2
+line; both ends already know it.
+
+- The device takes it from its record in `setup()` and advertises it as
+  `EPOCH=<n>` in PONG and `boot_epoch` in STATUS.
+- The bridge reads it from PONG and, if it has not seen one yet, sends a PING
+  before its first command rather than guessing zero. PING itself is never
+  framed (it is the one command an unpaired device answers), so there is no
+  circular dependency.
+- The Android app parses `EPOCH=` during discovery and binds its MACs to it.
+- A command captured in boot N and replayed in boot N+1 is refused with
+  `BAD_MAC`, even with a nonce that would otherwise be fresh. Combined with
+  saving the nonce floor on every accepted command, the post-reboot replay
+  window is closed rather than merely narrowed.
+- A v1.6.0 host and a v1.7.0 device refuse each other, which is the safe
+  direction to fail. Both sides must be updated together.

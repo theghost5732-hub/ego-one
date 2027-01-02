@@ -27,3 +27,11 @@ __pycache__/
 # generated at first run: the bridge API token and the robot token
 dashboard/config/api-token
 dashboard/config/secrets.json
+
+# Production keys: generated offline, never committed (docs/production-hardening.md)
+keys/
+*.pem
+*.p12
+*.jks
+*.keystore
+keystore.properties

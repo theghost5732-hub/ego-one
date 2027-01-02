@@ -49,6 +49,7 @@ class MockRobot:
         self.port = port
         self.token = token or ""
         self.last_nonce = {}       # client id -> highest AUTH2 nonce, like the device
+        self.boot_epoch = 1        # v1.7.0: the epoch every MAC is bound to
         self.host = host
         self.verbose = verbose
         self.log_path = log_path
@@ -113,7 +114,7 @@ class MockRobot:
         key = hmac.new(self.token.encode(), self.boot_id.to_bytes(4, "big"),
                        hashlib.sha256).digest()
         return hmac.new(key, counter.to_bytes(4, "big") + bytes(payload),
-                        hashlib.sha256).digest()[:8]
+                        hashlib.sha256).digest()[:16]
 
     # ------------------------------------------------------------------- loop
     def _note(self, line):
@@ -132,8 +133,8 @@ class MockRobot:
                 continue
             except OSError:
                 break
-            if len(data) == 1037:
-                # v1.5.1: [type 1][counter 4][bitmap 1024][tag 8]
+            if len(data) == 1045:
+                # v1.7.0: [type 1][counter 4][bitmap 1024][tag 16] (EGO-SEC-007)
                 frame_type = data[0]
                 counter = int.from_bytes(data[1:5], "big")
                 bitmap = data[5:5 + 1024]
@@ -148,9 +149,9 @@ class MockRobot:
                     self.media_rejected += 1
                     self._note("MEDIA rejected: bad tag or replay")
                 continue
-            if len(data) == 1025:
+            if len(data) in (1025, 1037):
                 self.media_rejected += 1
-                self._note("MEDIA rejected: untagged 1.4.0 frame")
+                self._note("MEDIA rejected: untagged 1.4.0 frame or an 8-byte v1.6.0 tag")
                 continue
             line = data.decode("utf-8", "replace").strip()
             self._note(line)
@@ -174,9 +175,12 @@ class MockRobot:
                 self._note("ERR non-canonical nonce")
                 return None
             if self.token:
-                expected = hmac.new(self.token.encode(),
-                                    (client + " " + nonce + " " + command).encode(),
-                                    hashlib.sha256).hexdigest()
+                # v1.7.0 (EGO-SEC-008): the MAC covers the boot epoch, which the
+                # mock advertises in its own PONG.
+                expected = hmac.new(
+                    self.token.encode(),
+                    (client + " " + nonce + " " + str(self.boot_epoch) + " " + command).encode(),
+                    hashlib.sha256).hexdigest()
                 if not hmac.compare_digest(mac, expected):
                     self._note("ERR bad MAC")
                     return None
@@ -211,7 +215,8 @@ class MockRobot:
         if line == "PING":
             return (f"PONG EGO_ONE {VERSION} {self.host} "
                     f"MIC={1 if self.mic else 0} SPK={1 if self.spk else 0} "
-                    f"SEC={1 if self.sec else 0} BOOT={self.boot_id:08x}")
+                    f"SEC={1 if self.sec else 0} BOOT={self.boot_id:08x} "
+                    f"EPOCH={self.boot_epoch}")
         # pairing model of v0.9.0
         if self.bound_host and addr[0] != self.bound_host and not line.startswith("PING"):
             return None

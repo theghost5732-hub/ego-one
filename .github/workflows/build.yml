@@ -2,7 +2,7 @@ name: build-and-test
 
 on:
   push:
-    branches: [main, security-features, 'fix/**', 'feat/**']
+    branches: [main, security-features, 'fix/**', 'feat/**', 'security/**']
   pull_request:
   workflow_dispatch:
 
@@ -30,13 +30,22 @@ jobs:
           g++ $FLAGS -o /tmp/test_status tests/test_status_json.cpp $FW/ego_core.cpp
           g++ $FLAGS -o /tmp/test_audit tests/test_audit.cpp $FW/ego_audit.cpp $FW/ego_core.cpp
           g++ $FLAGS -o /tmp/test_obd tests/test_obd.cpp $FW/ego_obd.cpp
+          g++ $FLAGS -o /tmp/test_aead tests/test_aead.cpp $FW/ego_aead.cpp $FW/ego_core.cpp
+          g++ $FLAGS -o /tmp/test_audio tests/test_audio.cpp $FW/ego_audio.cpp \
+              $FW/ego_aead.cpp $FW/ego_auth.cpp $FW/ego_core.cpp
+          g++ $FLAGS -o /tmp/test_link tests/test_link.cpp $FW/ego_link.cpp
+          g++ $FLAGS -o /tmp/test_serial tests/test_serial.cpp $FW/ego_serial.cpp \
+              $FW/ego_auth.cpp $FW/ego_core.cpp
+          g++ $FLAGS -o /tmp/test_nvs tests/test_nvs.cpp $FW/ego_nvs.cpp
+          g++ $FLAGS -o /tmp/test_limits tests/test_limits.cpp $FW/ego_limits.cpp
           g++ $FLAGS -o /tmp/attack_round2 tests/attack_round2.cpp $FW/ego_auth.cpp \
               $FW/ego_core.cpp $FW/ego_obd.cpp $FW/ego_stream.cpp
       - name: Run every native test
         run: |
           set -e
           for test in test_core test_auth test_pairing sec_tests attack_hardening \
-                      test_stream test_ota test_mqtt test_ws test_status test_audit test_obd attack_round2; do
+                      test_stream test_ota test_mqtt test_ws test_status test_audit test_obd \
+                      attack_round2 test_aead test_audio test_link test_serial test_nvs test_limits; do
             echo "=== $test"
             /tmp/$test
           done

@@ -46,6 +46,8 @@ import urllib.request
 from collections import deque
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import link_tls
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]          # dashboard/
@@ -131,7 +133,7 @@ DEFAULT_UDP_PORT = 4210
 # The device authenticates every display frame and speaker packet with a tag
 # derived from the robot token and the boot id it advertises in PONG. An IP
 # address is not an identity, so the frame itself has to carry proof.
-STREAM_TAG_BYTES = 8
+STREAM_TAG_BYTES = 16   # v1.7.0: was 8 (EGO-SEC-007)
 MEDIA_PAYLOAD_BYTES = 1024
 
 
@@ -295,8 +297,8 @@ CLIENT_ID = "b1"
 AUTH2_OVERHEAD = len("AUTH2 ") + 2 + 1 + 10 + 1 + 64 + 1   # 85 bytes before the command
 
 
-def auth2_mac(robot_token, client, nonce, command):
-    """HMAC-SHA256(token, client || ' ' || nonce || ' ' || command), lowercase hex.
+def auth2_mac(robot_token, client, nonce, command, epoch=0):
+    """HMAC-SHA256(token, client ' ' nonce ' ' epoch ' ' command), lowercase hex.
 
     The device computes the same bytes (ego::auth::LanAuth::expectedMac) and
     compares them in constant time. tests/test_auth.cpp pins the device side and
@@ -304,12 +306,16 @@ def auth2_mac(robot_token, client, nonce, command):
     """
     if not robot_token:
         raise ValueError("no robot token: pair the robot first")
-    message = f"{client} {int(nonce)} {command}".encode("utf-8")
+    # v1.7.0 (EGO-SEC-008): the boot epoch is inside the MAC. The device only
+    # accepts a command whose MAC covers the epoch it is running now, so a frame
+    # captured before a reboot does not verify after it.
+    message = f"{client} {int(nonce)} {int(epoch)} {command}".encode("utf-8")
     return hmac.new(str(robot_token).encode("utf-8"), message, hashlib.sha256).hexdigest()
 
 
-def auth2_frame(robot_token, nonce, command, client=CLIENT_ID):
-    return f"AUTH2 {client} {int(nonce)} {auth2_mac(robot_token, client, nonce, command)} {command}"
+def auth2_frame(robot_token, nonce, command, client=CLIENT_ID, epoch=0):
+    return (f"AUTH2 {client} {int(nonce)} "
+            f"{auth2_mac(robot_token, client, nonce, command, epoch)} {command}")
 
 
 def stream_tag(key, counter, payload):
@@ -376,9 +382,14 @@ class Log:
         with self.lock:
             return [e for e in self.items if e["seq"] > after]
 
+    MAX_SUBSCRIBERS = 4   # EGO-SEC-005: one thread per stream, so cap them
+
     def subscribe(self):
+        """A queue for /api/events, or None when the cap is reached."""
         q = queue.Queue(maxsize=256)
         with self.lock:
+            if len(self.subscribers) >= self.MAX_SUBSCRIBERS:
+                return None
             self.subscribers.append(q)
         return q
 
@@ -567,6 +578,19 @@ class Bridge:
 
         # Every /api request needs this token; it lives in a 0600 file.
         self.api_token, self.token_generated = load_api_token(getattr(args, "api_token", None))
+        # Guards the one PONG lookup _frame() does when it does not know the
+        # device's boot epoch yet (EGO-SEC-008).
+        self._epoch_lookup = False
+        # EGO-SEC-009: a short-lived, single-use ticket for /api/events. The
+        # stream used to take ?token=<the API token>, which puts a long-lived
+        # credential in a URL: it lands in browser history, in any proxy log and
+        # in this process's own request log. A ticket is good for one stream and
+        # sixty seconds.
+        self._stream_tickets = {}
+        # EGO-SEC-004: the TLS control link. Off unless --link is given, because
+        # it needs a CA and a server certificate that only the owner can make
+        # (dashboard/tools/gen_link_certs.py).
+        self.link = None
         extra_hosts = {str(h).strip().lower() for h in (getattr(args, "provider_host", None) or [])}
         self.allowed_provider_hosts = set(DEFAULT_PROVIDER_HOSTS) | extra_hosts
         # The Host header and Origin must name this machine, which stops DNS
@@ -644,12 +668,17 @@ class Bridge:
 
         AUTH2 <client> <nonce> <hmac> <command>, where
         hmac = HMAC-SHA256(key = the 32 ASCII characters of the pairing token,
-                           message = client || ' ' || nonce || ' ' || command).
+                           message = client ' ' nonce ' ' epoch ' ' command),
+        where epoch is the device's boot epoch from PONG (v1.7.0, EGO-SEC-008).
 
         v1.5.2 sends the token itself nowhere: a LAN sniffer sees a nonce and a
         MAC, and a captured frame cannot be replayed because its nonce is spent.
         The firmware refuses the old AUTH envelope on every network channel.
         """
+        # PING is the one command the device answers without a token, and it is
+        # what tells us the epoch, so it must not need the epoch to be framed.
+        if command == "PING":
+            return command
         if self.token:
             self.nonce += 1
             # Keep the replay floor on disk, but not once per frame: every 64
@@ -657,7 +686,19 @@ class Bridge:
             if self.nonce - self.nonce_saved >= 64:
                 self.save_secrets()
                 self.nonce_saved = self.nonce
-            return auth2_frame(self.token, self.nonce, command)
+            epoch = (self.pong or {}).get("epoch")
+            if epoch is None and not self._epoch_lookup:
+                # The MAC binds to the device's boot epoch, and the only place to
+                # learn it is PONG. Ask once before the first command rather than
+                # guessing zero: a wrong epoch is a MAC the device refuses. The
+                # flag stops ping() from recursing through _frame().
+                self._epoch_lookup = True
+                try:
+                    self.ping(probe_status=False)
+                finally:
+                    self._epoch_lookup = False
+                epoch = (self.pong or {}).get("epoch")
+            return auth2_frame(self.token, self.nonce, command, epoch=epoch or 0)
         return command
 
     def send_command(self, command, record=True, transport="udp"):
@@ -700,10 +741,10 @@ class Bridge:
         self.log.add("udp", f"→ MEDIA frame type={frame_type} ({len(packet)} bytes)", "tx")
 
     def _parse_pong(self, text, rtt):
-        # "PONG EGO_ONE 0.9.0 192.168.1.50 MIC=1 SPK=0 SEC=1"
+        # "PONG EGO_ONE 0.9.0 192.168.1.50 MIC=1 SPK=0 SEC=0 BOOT=1a2b3c4d EPOCH=7"
         parts = text.split()
         data = {"raw": text, "version": None, "ip": None, "mic": None, "spk": None,
-                "sec": None, "boot": None}
+                "sec": None, "boot": None, "epoch": None}
         if len(parts) >= 3 and parts[0] == "PONG":
             data["device"] = parts[1]
             if len(parts) >= 4:
@@ -721,6 +762,15 @@ class Bridge:
                         data["boot"] = int(v, 16)
                     except ValueError:
                         data["boot"] = None
+                elif k == "epoch":
+                    # v1.7.0 (EGO-SEC-008): the boot epoch every AUTH2 MAC is
+                    # bound to. Without it the bridge cannot build a frame the
+                    # device accepts, so it asks for a PONG before the first
+                    # command.
+                    try:
+                        data["epoch"] = int(v, 10)
+                    except ValueError:
+                        data["epoch"] = None
         with self.lock:
             self.pong = data
             self.last_pong = time.time()
@@ -1141,6 +1191,28 @@ class Bridge:
         return {"sent_bytes": sent, "truncated": sent < len(body), "limit": limit}
 
     # ------------------------------------------------------------------- state
+    STREAM_TICKET_TTL_S = 60
+
+    def issue_stream_ticket(self):
+        """A single-use ticket for one event stream (EGO-SEC-009)."""
+        ticket = secrets.token_hex(32)
+        now = time.time()
+        # Drop expired tickets on every issue: the dict must not grow.
+        for key, expires in list(self._stream_tickets.items()):
+            if expires < now:
+                del self._stream_tickets[key]
+        self._stream_tickets[ticket] = now + self.STREAM_TICKET_TTL_S
+        return ticket, self.STREAM_TICKET_TTL_S
+
+    def consume_stream_ticket(self, ticket):
+        """True once per ticket, and only inside its lifetime."""
+        if not ticket:
+            return False
+        expires = self._stream_tickets.pop(ticket, None)
+        if expires is None:
+            return False
+        return expires >= time.time()
+
     def snapshot(self):
         now = time.time()
         with self.lock:
@@ -1162,6 +1234,7 @@ class Bridge:
                     "ip": self.robot_ip,
                     "udp_port": self.udp_port,
                     "token_set": bool(self.token),
+                    "link": (self.link.snapshot() if self.link else {"listening": False}),
                     "online": online,
                     "last_pong_age_s": round(now - self.last_pong, 1) if self.last_pong else None,
                     "rtt_ms": self.rtt_ms,
@@ -1198,13 +1271,63 @@ class BodyTooLarge(Exception):
     """A declared body too big to be read at all."""
 
 
+class BoundedHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer with a ceiling on concurrent requests.
+
+    EGO-SEC-005: ThreadingHTTPServer spawns a thread per connection and never
+    says no, so anything on the machine (or the LAN, if the bridge is exposed)
+    can exhaust it. Over the ceiling the request is refused with 503 instead of
+    being queued: a bounded failure beats an unbounded process.
+    """
+
+    daemon_threads = True
+
+    def __init__(self, address, handler, max_concurrent=16):
+        self.max_concurrent = max(1, int(max_concurrent))
+        self._slots = threading.BoundedSemaphore(self.max_concurrent)
+        self.refused = 0
+        super().__init__(address, handler)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            self.refused += 1
+            try:
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\n"
+                                b"Content-Length: 0\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+            try:
+                self.shutdown_request(request)
+            except OSError:
+                pass
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+
 class Handler(BaseHTTPRequestHandler):
     bridge: Bridge = None
     server_version = "EGO-Bridge/1.0"
 
     def log_message(self, fmt, *args):        # keep the console readable
-        if self.bridge.args.verbose:
-            sys.stderr.write("  http %s\n" % (fmt % args))
+        if not self.bridge.args.verbose:
+            return
+        # EGO-SEC-009: never write a query string to the log. A ticket or, before
+        # this change, a token, would sit in it.
+        text = fmt % args
+        if "?" in text:
+            head, tail = text.split("?", 1)
+            text = head + "?" + tail.split(" ", 1)[-1] if " " in tail else head
+        sys.stderr.write("  http %s\n" % text)
 
     # -- helpers
     def _json(self, obj, status=200):
@@ -1246,12 +1369,9 @@ class Handler(BaseHTTPRequestHandler):
             supplied = header[7:].strip()
         if not supplied:
             supplied = (self.headers.get("X-EGO-Token") or "").strip()
-        if not supplied and "?" in self.path:
-            query = self.path.split("?", 1)[1]
-            for pair in query.split("&"):
-                if pair.startswith("token="):
-                    supplied = urllib.parse.unquote(pair.split("=", 1)[1])
-                    break
+        # v1.7.0 (EGO-SEC-009): a token in the query string is refused. A URL
+        # ends up in logs, in history and in Referer headers; the API token is
+        # long-lived, so it must never be one. /api/events takes a ticket instead.
         expected = getattr(self.bridge, "api_token", "")
         return bool(supplied) and bool(expected) and hmac.compare_digest(supplied, expected)
 
@@ -1329,6 +1449,12 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         b = self.bridge
         try:
+            if path == "/api/events":
+                # The ticket is the credential here: EventSource cannot set a
+                # header, and the query string must not carry the API token.
+                if not self._client_host_ok():
+                    return self._error("host not allowed", 403)
+                return self._sse()
             if path.startswith("/api/") and not self._guard("GET"):
                 return
             if path == "/api/state":
@@ -1361,12 +1487,28 @@ class Handler(BaseHTTPRequestHandler):
 
     def _sse(self):
         b = self.bridge
+        ticket = ""
+        if "?" in self.path:
+            for pair in self.path.split("?", 1)[1].split("&"):
+                if pair.startswith("session="):
+                    ticket = urllib.parse.unquote(pair.split("=", 1)[1])
+                    break
+        if not b.consume_stream_ticket(ticket):
+            # A missing, expired or already-used ticket: ask for a new one.
+            return self._json({"ok": False, "error": "session ticket required",
+                               "hint": "POST /api/session with the token in the "
+                                       "Authorization header"}, 401)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Connection", "keep-alive")
         self.end_headers()
         q = b.log.subscribe()
+        if q is None:
+            # EGO-SEC-005: a page that opens stream after stream must not hold a
+            # thread per stream until the process dies.
+            self._error("too many event streams open", 429)
+            return
         try:
             self.wfile.write(b"retry: 2000\n\n")
             self.wfile.flush()
@@ -1396,6 +1538,23 @@ class Handler(BaseHTTPRequestHandler):
             if not self._guard("POST"):
                 return
             body = self._body()
+            if path == "/api/session":
+                # Exchange the API token (in a header, where it belongs) for a
+                # single-use ticket the browser's EventSource can carry in a URL.
+                ticket, ttl = b.issue_stream_ticket()
+                return self._json({"ok": True, "ticket": ticket, "expires_in": ttl})
+            if path == "/api/link/send":
+                if not b.link or not b.link.connections():
+                    return self._json({"ok": False, "error": "no robot on the link"}, 409)
+                command = str(body.get("command", "")).strip()
+                if not command or len(command) > 150:
+                    return self._error("command must be 1..150 characters")
+                # Same AUTH2 envelope as the UDP path: TLS protects the transport,
+                # the pairing token still authorizes the command.
+                framed = b._frame(command) if b.token else command
+                sent = b.link.send_all(framed)
+                b.log.add("link", f"sent {command!r} to {sent} robot(s)", "info")
+                return self._json({"ok": sent > 0, "sent": sent})
             if path == "/api/command":
                 cmd = body.get("command", "")
                 transport = (body.get("transport") or "udp").lower()
@@ -1544,11 +1703,35 @@ class Handler(BaseHTTPRequestHandler):
 # ------------------------------------------------------------------------ main
 
 
+def _on_link_line(bridge, connection, line):
+    """A line arrived from a robot over the TLS link: log it, and answer PING.
+
+    The device sends unsolicited status JSON and the answers to commands sent
+    with /api/link/send. Nothing here executes the line: the device is the one
+    that authorizes commands, and the host is the one that sends them.
+    """
+    bridge.log.add("link", f"{connection.peer_name}: {line[:200]}", "info")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="EGO One host bridge + dashboard")
     ap.add_argument("--robot", help="robot IPv4 address (or use discovery in the dashboard)")
     ap.add_argument("--udp-port", type=int, default=DEFAULT_UDP_PORT)
     ap.add_argument("--speaker-udp-port", type=int, default=4211)
+    ap.add_argument("--link", action="store_true",
+                    help="also accept TLS control links from robots (needs --link-ca, "
+                         "--link-cert and --link-key; see docs/control-link.md)")
+    ap.add_argument("--link-bind", default="0.0.0.0",
+                    help="address the TLS control link listens on (default 0.0.0.0)")
+    ap.add_argument("--link-port", type=int, default=4243,
+                    help="port for the TLS control link (default 4243)")
+    ap.add_argument("--link-ca", help="CA that signs the robot certificates")
+    ap.add_argument("--link-cert", help="this bridge's TLS certificate")
+    ap.add_argument("--link-key", help="this bridge's TLS private key")
+    ap.add_argument("--max-requests", type=int, default=16,
+                    help="how many HTTP requests may be in flight at once (default 16)")
+    ap.add_argument("--link-max-clients", type=int, default=4,
+                    help="how many robots may hold a link at once (default 4)")
     ap.add_argument("--token", help="pairing token; commands are sent as 'AUTH <token> <command>'")
     ap.add_argument("--serial", help="serial port for full telemetry and Wi-Fi setup (e.g. COM5, /dev/ttyUSB0)")
     ap.add_argument("--bind", default="127.0.0.1", help="HTTP bind address (0.0.0.0 to open the dashboard to your LAN)")
@@ -1576,8 +1759,25 @@ def main(argv=None):
         bridge.start_mqtt(args.mqtt_host, args.mqtt_port, args.mqtt_user, args.mqtt_pass,
                           not args.mqtt_plain, args.mqtt_insecure, args.mqtt_ca)
 
+    if args.link:
+        if not (args.link_ca and args.link_cert and args.link_key):
+            raise SystemExit("--link needs --link-ca, --link-cert and --link-key "
+                             "(python3 dashboard/tools/gen_link_certs.py makes them)")
+        bridge.link = link_tls.LinkServer(
+            args.link_bind, args.link_port, args.link_ca, args.link_cert, args.link_key,
+            on_line=lambda connection, line: _on_link_line(bridge, connection, line),
+            on_connect=lambda connection: bridge.log.add(
+                "link", f"{connection.peer_name} connected from {connection.address[0]}", "info"),
+            on_disconnect=lambda connection: bridge.log.add(
+                "link", f"{connection.peer_name} disconnected", "info"),
+            max_connections=args.link_max_clients,
+        )
+        bridge.link.start()
+        bridge.log.add("link", f"listening on {args.link_bind}:{bridge.link.port} (mutual TLS)", "info")
+
     Handler.bridge = bridge
-    httpd = ThreadingHTTPServer((args.bind, args.http_port), Handler)
+    httpd = BoundedHTTPServer((args.bind, args.http_port), Handler,
+                              max_concurrent=args.max_requests)
     httpd.daemon_threads = True
 
     print("EGO One bridge")

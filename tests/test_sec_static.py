@@ -96,13 +96,19 @@ class S37TokenNeverOnTheWire(unittest.TestCase):
 
     def test_serial_keeps_the_legacy_fallback(self):
         start = CODE.index('void processSerialCommand(const char* command) {')
-        body = CODE[start:start + 900]
+        body = CODE[start:start + 4000]
         self.assertIn('authorizeLine(command, millis(), &inner, true)', body)
+        # v1.7.0 (EGO-SEC-006): the legacy envelope only helps a console that is
+        # already unlocked; the sensitive commands need SERIAL AUTH first.
+        self.assertIn('serialGuard.check(command, pairToken, millis())', body)
 
-    def test_websocket_and_mqtt_use_auth2_only(self):
+    def test_every_network_channel_uses_auth2_only(self):
         for marker in ('[WS] command refused', '[MQTT] command refused'):
             self.assertIn(marker, CODE)
-        self.assertEqual(CODE.count('authorizeLine('), 4)
+        # UDP, MQTT, WebSocket, the TLS control link (v1.7.0) and the serial
+        # path. Only the serial one may accept the legacy envelope.
+        self.assertEqual(CODE.count('authorizeLine('), 5)
+        self.assertEqual(CODE.count('authorizeLine(command, millis(), &inner, true)'), 1)
 
     def test_bridge_sends_auth2(self):
         self.assertIn('def auth2_mac(', BRIDGE)
@@ -120,9 +126,11 @@ class S37TokenNeverOnTheWire(unittest.TestCase):
         self.assertNotIn('"AUTH " + token + " " + nextNonce()', ANDROID)
 
     def test_bridge_and_android_agree_with_the_firmware_rule(self):
-        # Same message shape in all three places: nonce, one space, command.
-        self.assertIn('f"{client} {int(nonce)} {command}"', BRIDGE)
-        self.assertIn('(client + " " + nonce + " " + command)', ANDROID)
+        # Same message shape in all three places: client, nonce, the boot epoch,
+        # then the command (v1.7.0, EGO-SEC-008).
+        self.assertIn('f"{client} {int(nonce)} {int(epoch)} {command}"', BRIDGE)
+        self.assertIn('(client + " " + nonce + " " + bootEpoch + " " + command)', ANDROID)
+        self.assertIn('EPOCH=', ANDROID)
         auth_cpp = module('ego_auth.cpp')
         self.assertIn("message[used++] = ' ';", auth_cpp)
 

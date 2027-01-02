@@ -14,6 +14,35 @@ android {
         versionName "1.0.0"
     }
 
+    // Release signing (EGO-SEC-003). The keystore and its password live outside
+    // this repository: a keystore in git is a keystore anyone can sign with, and
+    // an APK signed with the debug key can be replaced by anyone.
+    //
+    // android/keystore.properties (git-ignored) or these environment variables:
+    //   EGO_KEYSTORE, EGO_KEYSTORE_PASSWORD, EGO_KEY_ALIAS, EGO_KEY_PASSWORD
+    //
+    // A release build without them fails with a message that says what is
+    // missing, instead of quietly producing a debug-signed APK.
+    signingConfigs {
+        release {
+            def propertiesFile = rootProject.file("keystore.properties")
+            def properties = new Properties()
+            if (propertiesFile.exists()) {
+                propertiesFile.withInputStream { properties.load(it) }
+            }
+            def storePath = System.getenv("EGO_KEYSTORE") ?: properties.getProperty("storeFile")
+            def storePassword = System.getenv("EGO_KEYSTORE_PASSWORD") ?: properties.getProperty("storePassword")
+            def alias = System.getenv("EGO_KEY_ALIAS") ?: properties.getProperty("keyAlias")
+            def keyPassword = System.getenv("EGO_KEY_PASSWORD") ?: properties.getProperty("keyPassword")
+            if (storePath) {
+                storeFile file(storePath)
+                storePassword storePassword
+                keyAlias alias
+                keyPassword keyPassword
+            }
+        }
+    }
+
     buildTypes {
         debug {
             applicationIdSuffix ""
@@ -21,6 +50,9 @@ android {
         release {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            // No fallback to the debug key: a missing release keystore is a build
+            // error, not a silent downgrade.
+            signingConfig signingConfigs.release
         }
     }
 
@@ -30,6 +62,23 @@ android {
     }
 
     // No AndroidX dependencies: the app is a WebView plus a UDP bridge.
+}
+
+// Refuse to build a release without a real key. Gradle would otherwise fail
+// later with an opaque "storeFile is null" or, worse, an unsigned APK.
+gradle.taskGraph.whenReady { graph ->
+    def releaseRequested = graph.allTasks.any { it.name.toLowerCase().contains("release") }
+    if (!releaseRequested) {
+        return
+    }
+    def storePath = System.getenv("EGO_KEYSTORE") ?: android.signingConfigs.release.storeFile
+    if (!storePath) {
+        throw new GradleException(
+            "Release signing is not configured. Put android/keystore.properties in place " +
+            "(copy android/keystore.properties.example) or set EGO_KEYSTORE, " +
+            "EGO_KEYSTORE_PASSWORD, EGO_KEY_ALIAS and EGO_KEY_PASSWORD. " +
+            "See android/README.md.")
+    }
 }
 
 // The dashboard is the single source of truth for the UI; it is copied into the
