@@ -52,6 +52,7 @@ echo "== aapt2 compile/link"
   -o "$WORK/base.apk" \
   -I "$ANDROID_JAR" \
   --manifest "$PROJECT/app/src/main/AndroidManifest.xml" \
+  --rename-manifest-package "$APP_ID" \
   -R "$WORK/res/resources.zip" \
   -A "$PROJECT/app/src/main/assets" \
   --java "$WORK/gen" \

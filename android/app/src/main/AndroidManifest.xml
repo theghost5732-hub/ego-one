@@ -1,8 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="com.m19.egoone"
-    android:versionCode="1"
-    android:versionName="1.0.0">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- The package name, versionCode and versionName are set in
+         android/app/build.gradle (AGP 8 rejects a package attribute here).
+         android/build_apk.sh, which builds without Gradle, passes them to
+         aapt2 instead. -->
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
