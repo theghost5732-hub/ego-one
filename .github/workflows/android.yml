@@ -164,7 +164,9 @@ jobs:
           unzip -o -q "$APK" classes.dex -d "$RUNNER_TEMP/dex"
 
           # Strings the AUTH2 frame and the epoch handshake put in the dex.
-          for s in 'AUTH2 ' 'EPOCH='; do
+          # javac folds "AUTH2 " + CLIENT_ID, so the literal in the pool is
+          # "AUTH2 a1", not "AUTH2 ".
+          for s in 'AUTH2 a1' 'EPOCH='; do
             if ! grep -q -- "$s" "$RUNNER_TEMP/dex/classes.dex"; then
               echo "the dex has no '$s': this is not the 1.7.0 protocol"
               exit 1
@@ -174,14 +176,16 @@ jobs:
 
           # EGO-SEC-007: the media frame is 1 + 4 + 1024 + 16 = 1045 bytes.
           # javac emits `new byte[1045]` as const/16 with the literal 1045.
+          # dexdump prints an immediate as `#int 1045`, so match that rather
+          # than a bare number that could be an address or another constant.
           "$BT/dexdump" -d "$RUNNER_TEMP/dex/classes.dex" > "$RUNNER_TEMP/dex.txt"
-          if grep -q '1045' "$RUNNER_TEMP/dex.txt"; then
+          if grep -n '#int 1045' "$RUNNER_TEMP/dex.txt" | head -2 | tee /dev/stderr | grep -q .; then
             echo "dex allocates the 1045-byte media frame"
           else
             echo "no 1045-byte allocation in the dex: the media frame is not the v1.7.0 shape"
             exit 1
           fi
-          if grep -q '1037' "$RUNNER_TEMP/dex.txt"; then
+          if grep -q '#int 1037' "$RUNNER_TEMP/dex.txt"; then
             echo "the dex still contains the v1.6.0 1037-byte frame"
             exit 1
           fi
@@ -234,7 +238,7 @@ jobs:
       - name: android/build_apk.sh
         env:
           SDK_DIR: ${{ env.ANDROID_HOME }}
-        run: ./android/build_apk.sh
+        run: bash ./android/build_apk.sh
 
       - name: Upload the debug APK
         uses: actions/upload-artifact@v4
