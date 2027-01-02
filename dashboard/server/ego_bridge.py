@@ -297,8 +297,8 @@ CLIENT_ID = "b1"
 AUTH2_OVERHEAD = len("AUTH2 ") + 2 + 1 + 10 + 1 + 64 + 1   # 85 bytes before the command
 
 
-def auth2_mac(robot_token, client, nonce, command):
-    """HMAC-SHA256(token, client || ' ' || nonce || ' ' || command), lowercase hex.
+def auth2_mac(robot_token, client, nonce, command, epoch=0):
+    """HMAC-SHA256(token, client ' ' nonce ' ' epoch ' ' command), lowercase hex.
 
     The device computes the same bytes (ego::auth::LanAuth::expectedMac) and
     compares them in constant time. tests/test_auth.cpp pins the device side and
@@ -306,12 +306,16 @@ def auth2_mac(robot_token, client, nonce, command):
     """
     if not robot_token:
         raise ValueError("no robot token: pair the robot first")
-    message = f"{client} {int(nonce)} {command}".encode("utf-8")
+    # v1.7.0 (EGO-SEC-008): the boot epoch is inside the MAC. The device only
+    # accepts a command whose MAC covers the epoch it is running now, so a frame
+    # captured before a reboot does not verify after it.
+    message = f"{client} {int(nonce)} {int(epoch)} {command}".encode("utf-8")
     return hmac.new(str(robot_token).encode("utf-8"), message, hashlib.sha256).hexdigest()
 
 
-def auth2_frame(robot_token, nonce, command, client=CLIENT_ID):
-    return f"AUTH2 {client} {int(nonce)} {auth2_mac(robot_token, client, nonce, command)} {command}"
+def auth2_frame(robot_token, nonce, command, client=CLIENT_ID, epoch=0):
+    return (f"AUTH2 {client} {int(nonce)} "
+            f"{auth2_mac(robot_token, client, nonce, command, epoch)} {command}")
 
 
 def stream_tag(key, counter, payload):
@@ -569,6 +573,9 @@ class Bridge:
 
         # Every /api request needs this token; it lives in a 0600 file.
         self.api_token, self.token_generated = load_api_token(getattr(args, "api_token", None))
+        # Guards the one PONG lookup _frame() does when it does not know the
+        # device's boot epoch yet (EGO-SEC-008).
+        self._epoch_lookup = False
         # EGO-SEC-004: the TLS control link. Off unless --link is given, because
         # it needs a CA and a server certificate that only the owner can make
         # (dashboard/tools/gen_link_certs.py).
@@ -650,12 +657,17 @@ class Bridge:
 
         AUTH2 <client> <nonce> <hmac> <command>, where
         hmac = HMAC-SHA256(key = the 32 ASCII characters of the pairing token,
-                           message = client || ' ' || nonce || ' ' || command).
+                           message = client ' ' nonce ' ' epoch ' ' command),
+        where epoch is the device's boot epoch from PONG (v1.7.0, EGO-SEC-008).
 
         v1.5.2 sends the token itself nowhere: a LAN sniffer sees a nonce and a
         MAC, and a captured frame cannot be replayed because its nonce is spent.
         The firmware refuses the old AUTH envelope on every network channel.
         """
+        # PING is the one command the device answers without a token, and it is
+        # what tells us the epoch, so it must not need the epoch to be framed.
+        if command == "PING":
+            return command
         if self.token:
             self.nonce += 1
             # Keep the replay floor on disk, but not once per frame: every 64
@@ -663,7 +675,19 @@ class Bridge:
             if self.nonce - self.nonce_saved >= 64:
                 self.save_secrets()
                 self.nonce_saved = self.nonce
-            return auth2_frame(self.token, self.nonce, command)
+            epoch = (self.pong or {}).get("epoch")
+            if epoch is None and not self._epoch_lookup:
+                # The MAC binds to the device's boot epoch, and the only place to
+                # learn it is PONG. Ask once before the first command rather than
+                # guessing zero: a wrong epoch is a MAC the device refuses. The
+                # flag stops ping() from recursing through _frame().
+                self._epoch_lookup = True
+                try:
+                    self.ping(probe_status=False)
+                finally:
+                    self._epoch_lookup = False
+                epoch = (self.pong or {}).get("epoch")
+            return auth2_frame(self.token, self.nonce, command, epoch=epoch or 0)
         return command
 
     def send_command(self, command, record=True, transport="udp"):
@@ -706,10 +730,10 @@ class Bridge:
         self.log.add("udp", f"→ MEDIA frame type={frame_type} ({len(packet)} bytes)", "tx")
 
     def _parse_pong(self, text, rtt):
-        # "PONG EGO_ONE 0.9.0 192.168.1.50 MIC=1 SPK=0 SEC=1"
+        # "PONG EGO_ONE 0.9.0 192.168.1.50 MIC=1 SPK=0 SEC=0 BOOT=1a2b3c4d EPOCH=7"
         parts = text.split()
         data = {"raw": text, "version": None, "ip": None, "mic": None, "spk": None,
-                "sec": None, "boot": None}
+                "sec": None, "boot": None, "epoch": None}
         if len(parts) >= 3 and parts[0] == "PONG":
             data["device"] = parts[1]
             if len(parts) >= 4:
@@ -727,6 +751,15 @@ class Bridge:
                         data["boot"] = int(v, 16)
                     except ValueError:
                         data["boot"] = None
+                elif k == "epoch":
+                    # v1.7.0 (EGO-SEC-008): the boot epoch every AUTH2 MAC is
+                    # bound to. Without it the bridge cannot build a frame the
+                    # device accepts, so it asks for a PONG before the first
+                    # command.
+                    try:
+                        data["epoch"] = int(v, 10)
+                    except ValueError:
+                        data["epoch"] = None
         with self.lock:
             self.pong = data
             self.last_pong = time.time()

@@ -103,7 +103,8 @@ public class NativeBridge {
     /**
      * v1.5.2 envelope: AUTH2 &lt;client&gt; &lt;nonce&gt; &lt;hmac&gt; &lt;command&gt;, where
      * hmac = HMAC-SHA256(key = the 32 ASCII characters of the pairing token,
-     *                    message = client + " " + nonce + " " + command).
+     *                    message = client + " " + nonce + " " + epoch + " " + command),
+     * where epoch is the robot's boot epoch from its PONG (v1.7.0, EGO-SEC-008).
      *
      * The client id is this app's own ("a1"); the device keeps a replay floor
      * per client, so the phone's commands are not refused because the PC
@@ -115,6 +116,37 @@ public class NativeBridge {
      */
     /** This app's client id on the robot's per-client replay floor. */
     static final String CLIENT_ID = "a1";
+
+    /**
+     * v1.7.0 (EGO-SEC-008): the robot's boot epoch, taken from its PONG
+     * ("EPOCH=<n>"). Every AUTH2 MAC is bound to it, so a command captured
+     * before a reboot does not verify after it. Zero until the first PONG
+     * arrives, which is why discovery runs before the first command.
+     */
+    private static volatile long bootEpoch = 0;
+
+    static void setBootEpoch(long epoch) {
+        if (epoch >= 0) bootEpoch = epoch;
+    }
+
+    static long bootEpoch() {
+        return bootEpoch;
+    }
+
+    /** Reads "EPOCH=<n>" out of a PONG line, or -1 when it is not there. */
+    static long parseEpoch(String pong) {
+        if (pong == null) return -1;
+        for (String part : pong.split("\\s+")) {
+            if (part.startsWith("EPOCH=")) {
+                try {
+                    return Long.parseLong(part.substring(6));
+                } catch (NumberFormatException bad) {
+                    return -1;
+                }
+            }
+        }
+        return -1;
+    }
 
     private String frame(String token, String command) {
         if (token == null || token.isEmpty()) {
@@ -131,12 +163,13 @@ public class NativeBridge {
         return "AUTH2 " + CLIENT_ID + " " + nonce + " " + mac + " " + command;
     }
 
-    /** HMAC-SHA256(token, client + " " + nonce + " " + command) as lowercase hex. */
+    /** HMAC-SHA256(token, client + " " + nonce + " " + bootEpoch + " " + command). */
     static String authMac(String token, String client, String nonce, String command) throws Exception {
         if (token == null || token.length() != 32) throw new Exception("no robot token");
         Mac mac = Mac.getInstance("HmacSHA256");
         mac.init(new SecretKeySpec(token.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
-        byte[] digest = mac.doFinal((client + " " + nonce + " " + command).getBytes(StandardCharsets.UTF_8));
+        byte[] digest = mac.doFinal((client + " " + nonce + " " + bootEpoch + " " + command)
+                .getBytes(StandardCharsets.UTF_8));
         StringBuilder hex = new StringBuilder(digest.length * 2);
         for (byte b : digest) hex.append(String.format("%02x", b & 0xFF));
         return hex.toString();
@@ -255,7 +288,8 @@ public class NativeBridge {
      *  robot makes old frames useless instead of requiring persisted state. */
     private final AtomicInteger mediaCounter = new AtomicInteger(0);
 
-    /** 8-byte tag over counter||payload with key = HMAC-SHA256(token, boot id). */
+    /** 16-byte tag over counter||payload with key = HMAC-SHA256(token, boot id).
+     *  v1.7.0 (EGO-SEC-007): the tag was 8 bytes; the firmware now wants 16. */
     private static byte[] streamTag(String token, String bootHex, int counter, byte[] payload)
             throws Exception {
         if (token == null || token.length() != 32) throw new Exception("no robot token");
@@ -279,8 +313,8 @@ public class NativeBridge {
         System.arraycopy(payload, 0, message, 4, payload.length);
         mac.init(new SecretKeySpec(key, "HmacSHA256"));
         byte[] full = mac.doFinal(message);
-        byte[] tag = new byte[8];
-        System.arraycopy(full, 0, tag, 0, 8);
+        byte[] tag = new byte[16];
+        System.arraycopy(full, 0, tag, 0, 16);
         return tag;
     }
 
@@ -353,6 +387,8 @@ public class NativeBridge {
                 String raw = new String(in.getData(), 0, in.getLength(), StandardCharsets.UTF_8).trim();
                 if (raw.startsWith("PONG")) {
                     found.put(in.getAddress().getHostAddress(), raw);
+                    long epoch = parseEpoch(raw);
+                    if (epoch >= 0) setBootEpoch(epoch);
                 }
             }
             JSONArray arr = new JSONArray();

@@ -3942,6 +3942,9 @@ void setup() {
   // One boot, one epoch. It only ever goes up, so a command captured before a
   // reboot cannot be replayed after it once the MAC binds to it.
   ++egoBootEpoch;
+  // EGO-SEC-008: the MAC binds to this epoch, so a command captured before this
+  // boot cannot verify in it.
+  lanAuth.setBootEpoch(egoBootEpoch);
   if (storedToken.length() == 32 && lanAuth.setToken(storedToken.c_str())) {
     strncpy(pairToken, storedToken.c_str(), sizeof(pairToken) - 1);
     pairToken[32] = '\0';

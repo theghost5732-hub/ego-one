@@ -126,9 +126,11 @@ class S37TokenNeverOnTheWire(unittest.TestCase):
         self.assertNotIn('"AUTH " + token + " " + nextNonce()', ANDROID)
 
     def test_bridge_and_android_agree_with_the_firmware_rule(self):
-        # Same message shape in all three places: nonce, one space, command.
-        self.assertIn('f"{client} {int(nonce)} {command}"', BRIDGE)
-        self.assertIn('(client + " " + nonce + " " + command)', ANDROID)
+        # Same message shape in all three places: client, nonce, the boot epoch,
+        # then the command (v1.7.0, EGO-SEC-008).
+        self.assertIn('f"{client} {int(nonce)} {int(epoch)} {command}"', BRIDGE)
+        self.assertIn('(client + " " + nonce + " " + bootEpoch + " " + command)', ANDROID)
+        self.assertIn('EPOCH=', ANDROID)
         auth_cpp = module('ego_auth.cpp')
         self.assertIn("message[used++] = ' ';", auth_cpp)
 

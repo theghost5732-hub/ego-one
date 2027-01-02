@@ -128,7 +128,7 @@ bool nonceSaveDue(uint32_t commandsSinceSave, uint32_t nowMs, uint32_t lastSaveA
 
 // ------------------------------------------------------------------ LanAuth
 
-LanAuth::LanAuth() : policy_(), failures_(0), lockUntil_(0) {
+LanAuth::LanAuth() : bootEpoch_(0), policy_(), failures_(0), lockUntil_(0) {
   token_[0] = '\0';
   for (size_t i = 0; i < kClientSlots; ++i) {
     floors_[i].client = 0;
@@ -325,14 +325,18 @@ bool LanAuth::expectedMac(const char* client, const char* nonce, const char* com
       out == nullptr) {
     return false;
   }
-  // message = client || ' ' || nonce || ' ' || command. The spaces are what
-  // keep the encoding unambiguous: neither field contains a space, and there is
-  // exactly one separator between them, so two different field triples cannot
-  // produce the same bytes.
-  uint8_t message[kMaxLine + kMaxNonceDigits + kMaxClientDigits + 4];
+  // message = client || ' ' || nonce || ' ' || epoch || ' ' || command. The
+  // spaces are what keep the encoding unambiguous: none of the fields contains a
+  // space, and there is exactly one separator between them, so two different
+  // field sets cannot produce the same bytes. The epoch is decimal, no leading
+  // zeros, and comes from this device's own record, so a captured command from
+  // an earlier boot cannot verify in this one.
+  uint8_t message[kMaxLine + kMaxNonceDigits + kMaxClientDigits + 16];
   size_t used = 0;
-  const char* parts[3] = {client, nonce, command};
-  for (size_t p = 0; p < 3; ++p) {
+  char epochText[12];
+  snprintf(epochText, sizeof(epochText), "%lu", (unsigned long)bootEpoch_);
+  const char* parts[4] = {client, nonce, epochText, command};
+  for (size_t p = 0; p < 4; ++p) {
     if (p != 0) {
       if (used >= sizeof(message)) return false;
       message[used++] = ' ';

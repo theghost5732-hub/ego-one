@@ -16,7 +16,8 @@
 //   nonce  : decimal, 1-10 digits, no leading zero ("0" itself is allowed).
 //            Strictly greater than the last nonce accepted FROM THAT CLIENT.
 //   hmac   : 64 hex chars = HMAC-SHA256(key = the 32 ASCII characters of the
-//            pairing token, message = client || ' ' || nonce || ' ' || command),
+//            pairing token,
+//            message = client || ' ' || nonce || ' ' || epoch || ' ' || command),
 //            where `command` is everything after the third space, with no
 //            trailing newline. The 32 raw bytes are compared with
 //            ego::constantTimeEqual, so nothing about the MAC leaks through
@@ -116,6 +117,13 @@ class LanAuth {
   bool expectedMac(const char* client, const char* nonce, const char* command,
                    uint8_t out[kMacLength]) const;
 
+  // v1.7.0 (EGO-SEC-008): the boot epoch is part of every MAC. It only ever
+  // goes up, so a command captured before a reboot cannot verify after it, even
+  // if the saved nonce floor were rolled back. The device sets it from its
+  // two-slot record in setup(); the host learns it from PONG ("EPOCH=<n>").
+  void setBootEpoch(uint32_t epoch) { bootEpoch_ = epoch; }
+  uint32_t bootEpoch() const { return bootEpoch_; }
+
   bool locked(uint32_t nowMs) const;
   uint32_t failures() const { return failures_; }
   uint32_t lastNonce() const { return clientFloor(0); }
@@ -158,6 +166,7 @@ class LanAuth {
   Floor* findOrCreateFloor(uint32_t client);
 
   char token_[kTokenCapacity];
+  uint32_t bootEpoch_;
   Policy policy_;
   Floor floors_[kClientSlots];
   uint32_t failures_;

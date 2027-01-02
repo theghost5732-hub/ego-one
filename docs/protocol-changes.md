@@ -243,3 +243,31 @@ than streaming plaintext.
 
 `LINK ON <host> <port>` opens a mutual-TLS control channel to the bridge. See
 `docs/control-link.md`. The UDP channel still works; nothing about it changed.
+
+## v1.7.0 — the boot epoch is inside the AUTH2 MAC
+
+The MAC message grew one field:
+
+```
+before   client || ' ' || nonce || ' ' || command
+after    client || ' ' || nonce || ' ' || epoch || ' ' || command
+```
+
+`epoch` is decimal, no leading zeros, and is the device's own boot epoch: a
+counter in the two-slot NVS record that goes up once per boot
+(`docs/security-notes` -> `ego_nvs.h`). It is **not** on the wire in the AUTH2
+line; both ends already know it.
+
+- The device takes it from its record in `setup()` and advertises it as
+  `EPOCH=<n>` in PONG and `boot_epoch` in STATUS.
+- The bridge reads it from PONG and, if it has not seen one yet, sends a PING
+  before its first command rather than guessing zero. PING itself is never
+  framed (it is the one command an unpaired device answers), so there is no
+  circular dependency.
+- The Android app parses `EPOCH=` during discovery and binds its MACs to it.
+- A command captured in boot N and replayed in boot N+1 is refused with
+  `BAD_MAC`, even with a nonce that would otherwise be fresh. Combined with
+  saving the nonce floor on every accepted command, the post-reboot replay
+  window is closed rather than merely narrowed.
+- A v1.6.0 host and a v1.7.0 device refuse each other, which is the safe
+  direction to fail. Both sides must be updated together.
